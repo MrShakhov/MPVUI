@@ -372,6 +372,18 @@ public final class MPVPlayer {
         return await engine?.audioPositionReading()
     }
 
+    /// Pauses playback and returns where it stopped, as mpv reads it right after the pause: the
+    /// time of the video frame the pause ends on, which can be up to a frame before
+    /// ``position``. `nil` with external playback or when no file plays.
+    public func pauseReadingPosition() async -> Duration? {
+        if isUsingExternalPlayback {
+            storedExternalPlayback?.setPlaying(false)
+            return nil
+        }
+
+        return await engine?.pauseReadingPosition()
+    }
+
     /// Pauses playback.
     public func pause() {
         if isUsingExternalPlayback {

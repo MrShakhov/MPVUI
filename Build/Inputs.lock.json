@@ -1345,6 +1345,14 @@
           "sha256": "3ccc79062a2b4d7c2471ef083287347e1870b7ab606c695c8c165bbeca6599bf"
         },
         {
+          "id": "0038-pause-stops-on-shown-frame",
+          "path": "Build/Patches/mpv/0038-pause-stops-on-shown-frame.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "10393d23d285e0defc6995f13b7d2889e3edf105cdda3dd6c838909328dd8c19"
+        },
+        {
           "id": "0039-avfoundation-copy-buffer-attachments",
           "path": "Build/Patches/mpv/0039-avfoundation-copy-buffer-attachments.patch",
           "platforms": [

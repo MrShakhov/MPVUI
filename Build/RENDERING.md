@@ -35,6 +35,10 @@ Matching distinguishes fractional rates such as 23.976 from 24 fps. Hints wait f
 
 Display matching is tvOS-only. When unavailable, native HDR presentation continues unchanged. Display hints don't confirm the TV's actual signal. Check the TV's status display.
 
+### Coordinated playback
+
+Hosts that keep several players in step start them at one host clock time with `play(atHostTime:)`. Sample-buffer video, PCM audio and AC3/E-AC3 passthrough start at that time. With Metal output, or a time that has passed, playback starts at once and mpv logs why. `setPreparesStartWhilePaused(true)` makes a paused load or seek prepare passthrough audio before it reports ready, so a later start is on time too. In tvOS host presentation a pause stops on the frame on screen, and `pauseReadingPosition()` returns that frame's time for the other players.
+
 ### Subtitles and fonts
 
 Use the text-subtitle APIs for app-rendered plain text. mpv renders styled ASS and bitmap subtitles. `subtitleLuminance` controls HDR subtitle white.

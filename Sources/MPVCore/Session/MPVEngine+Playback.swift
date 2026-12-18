@@ -181,6 +181,28 @@ package extension MPVSession {
         }
     }
 
+    /// Pauses and returns where mpv stopped, read right after the pause on the engine's queue,
+    /// so no later report moves it: the frame a scheduled pause ends on (`pause-stop-pts`), the
+    /// frame on screen (`video-pts-on-screen`; time-pos runs on between frames), or time-pos
+    /// where mpv can't tell. `nil` when no file plays.
+    func pauseReadingPosition() async -> Duration? {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self, !self.isClosed else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                self.setPlayingImmediately(false)
+                let position = self.handle != nil && self.isFileLoaded
+                    ? (self.getDouble("pause-stop-pts") ?? self.getDouble("video-pts-on-screen") ?? self.getDouble("time-pos"))
+                    .flatMap(Duration.init(mpvSeconds:))
+                    : nil
+                continuation.resume(returning: position)
+            }
+        }
+    }
+
     /// The audio position heard now (mpv's `audio-pts`, which counts the output's delay), with
     /// the host clock time it was read at in nanoseconds. `nil` while no audio plays.
     func audioPositionReading() async -> (position: Duration, hostNanoseconds: UInt64)? {
