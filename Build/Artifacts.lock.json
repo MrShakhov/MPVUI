@@ -3,13 +3,13 @@
   "dependencies" : [
 
   ],
-  "nativeInputFingerprint" : "047cd2ec974255d1b94ceefa2f116ecdcbc1476db3029e7ba873d93cfaf6766d",
+  "nativeInputFingerprint" : "5bf982eacc8d99760787cadace4c4b95247d664adfed612d8ecb269ec41c05f8",
   "products" : [
     {
       "archive" : "Libmpv.xcframework.zip",
       "framework" : "Libmpv",
       "module" : "Libmpv",
-      "sha256" : "216cbe7f5cfba5880f753c62dd95769fc9acc1e8b9a6c83c38aed0e073eb5b6e",
+      "sha256" : "c7256048e92fe67a52d41e8deb6dc1475577678f38a6f129ac384a4b080daa0a",
       "slices" : [
         {
           "architectures" : [
