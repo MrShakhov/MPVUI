@@ -53,6 +53,29 @@ struct MPVDisplayMatchingLifecycleTests {
     }
 
     @Test
+    func `criteria wait for the decoded signal instead of the container's tags`() {
+        let endpoint = Endpoint()
+        endpoint.startsSwitchOnApply = true
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        // Tracks and frame rate are known before the first frame decodes. The
+        // container's tags lack the range and bit depth the decoder reports.
+        update(coordinator, endpoint: endpoint, state: .loading, decoded: .unknown)
+        update(coordinator, endpoint: endpoint, state: .paused, decoded: .unknown)
+
+        #expect(endpoint.requests.isEmpty)
+        update(coordinator, endpoint: endpoint, state: .paused)
+
+        #expect(endpoint.requests.count == 1)
+        #expect(coordinator.content?.signal.bitDepth == 10)
+        endpoint.switching = false
+        endpoint.notify()
+        update(coordinator, endpoint: endpoint, state: .paused)
+
+        #expect(endpoint.requests.count == 1, "One switch per item.")
+    }
+
+    @Test
     func `switch and preference events drive the shared lifecycle`() {
         let endpoint = Endpoint()
         let coordinator = MPVDisplayMatchingCoordinator()
@@ -635,7 +658,8 @@ struct MPVDisplayMatchingLifecycleTests {
         isPaused: Bool? = nil,
         tracks: [MPVMediaTrack] = [],
         generation: UInt64 = 1,
-        hasVideoFrame: Bool = false
+        hasVideoFrame: Bool = false,
+        decoded: MPVVideoSignal = .init(primaries: "bt.2020", transferFunction: .pq, range: "limited", bitDepth: 10)
     ) {
         coordinator.update(
             target: endpoint.map(Target.init),
@@ -644,7 +668,7 @@ struct MPVDisplayMatchingLifecycleTests {
                 dimensions: .init(width: 3840, height: 2160),
                 framesPerSecond: fps,
                 tracks: tracks,
-                hdr: .init(source: .init(primaries: "bt.2020", transferFunction: .pq))
+                hdr: .init(source: .init(primaries: "bt.2020", transferFunction: .pq), decoded: decoded)
             ),
             mediaGeneration: generation,
             playbackRate: playbackRate,

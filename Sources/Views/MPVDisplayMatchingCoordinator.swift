@@ -333,7 +333,12 @@ final class MPVDisplayMatchingCoordinator {
             }
         }
 
-        let candidate = MPVDisplayMatchingContent(
+        // Criteria come from the decoded signal. Until the first frame decodes
+        // only the container's tags are known, which may lack the range, bit
+        // depth or matrix, and criteria built from them would be replaced once
+        // it decodes: a second mode switch. Decoding ahead (vd-queue) widens
+        // that gap.
+        let candidate = input.media.hdr.decoded == .unknown ? nil : MPVDisplayMatchingContent(
             media: input.media,
             playbackRate: input.playbackRate,
             outputUsesHDR: input.outputUsesHDR,
