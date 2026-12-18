@@ -122,7 +122,7 @@ struct MPVTVDisplayMatchingTests {
     }
 
     @Test
-    func `surface handoff retains criteria until the current owner stops`() {
+    func `surface handoff retains criteria until the current owner detaches`() {
         let manager = DisplayManager()
         let old = MPVDisplayMatchingCoordinator()
         let current = MPVDisplayMatchingCoordinator()
@@ -137,7 +137,11 @@ struct MPVTVDisplayMatchingTests {
 
         #expect(manager.assignments.count == 1)
         #expect(manager.preferredDisplayCriteria != nil)
+        // A stop keeps the criteria for the next item; leaving releases them.
         update(current, manager: manager, state: .stopped)
+
+        #expect(manager.assignments.count == 1)
+        current.detach()
 
         #expect(manager.assignments.count == 2)
         #expect(manager.preferredDisplayCriteria == nil)
@@ -157,13 +161,17 @@ struct MPVTVDisplayMatchingTests {
                 videoCodec: "hevc",
                 dimensions: .init(width: 3840, height: 1606),
                 framesPerSecond: fps,
-                hdr: .init(source: .init(
-                    primaries: "bt.2020",
-                    transferFunction: .pq,
-                    dolbyVisionProfile: 8,
-                    dolbyVisionLevel: 6,
-                    dolbyVisionBaseLayerCompatibilityID: 1
-                ))
+                hdr: .init(
+                    source: .init(
+                        primaries: "bt.2020",
+                        transferFunction: .pq,
+                        dolbyVisionProfile: 8,
+                        dolbyVisionLevel: 6,
+                        dolbyVisionBaseLayerCompatibilityID: 1
+                    ),
+                    // Criteria wait for the decoded signal.
+                    decoded: .init(primaries: "bt.2020", transferFunction: .pq, range: "limited", bitDepth: 10)
+                )
             ),
             mediaGeneration: 1,
             playbackRate: 1,
