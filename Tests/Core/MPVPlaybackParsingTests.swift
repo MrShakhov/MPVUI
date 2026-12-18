@@ -44,6 +44,20 @@ struct MPVPlaybackParsingTests {
         #expect(values[2].externalURL == URL(fileURLWithPath: "/tmp/captions.srt") && values[2].sourceStreamIndex == 0)
     }
 
+    @Test
+    func `embedded cover art is marked on its video track`() {
+        let values = MPVSession.parseTracks(
+            .array(
+                [
+                    .map(["id": .integer(1), "type": .string("video"), "codec": .string("mjpeg"), "albumart": .bool(true)]),
+                    .map(["id": .integer(2), "type": .string("video"), "codec": .string("hevc")])
+                ]
+            )
+        )
+
+        #expect(values.map(\.isAlbumArt) == [true, false])
+    }
+
     @Test(arguments: ["subrip", "SRT", "webvtt", "webvtt-webm", "ttml", "mov_text", "text"])
     func `query formats also support live semantic text`(codec: String) {
         let capabilities = MPVMediaTrack(id: 1, type: .subtitle, codec: codec).subtitleCapabilities

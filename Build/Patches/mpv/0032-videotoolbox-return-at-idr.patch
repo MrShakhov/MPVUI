@@ -1,0 +1,405 @@
+Subject: [PATCH] Return to VideoToolbox at the next IDR after a fallback
+
+Some VideoToolbox decoders (A10X on tvOS) cannot start at an open-GOP
+recovery point, such as a non-IDR H.264 I-frame after a seek, and fail on
+every frame until the next IDR, so mpv falls back to software for the
+rest of the file. After a VideoToolbox fallback caused by decode errors,
+software decodes until a packet whose first picture is IDR (H.264 NAL 5,
+HEVC IDR_W_RADL/IDR_N_LP; CRA and BLA are excluded because their leading
+pictures may reference earlier ones). The software decoder drains its
+delayed frames, then the configured hwdec is reinitialized and gets that
+packet. A return that fails before a hardware frame waits for the next
+seek, and three failed returns keep software for the decoder's lifetime.
+NAL length prefixes come from avcC/hvcC extradata, otherwise Annex B.
+Fallback, return and outcome are logged as warnings.
+
+On a hardware decoder a seek now keeps its packets until the first frame,
+as after the decoder's creation, so a fallback replays them from the
+seek's keyframe. Without that, once a return has put VideoToolbox back,
+every seek onto an open-GOP keyframe falls back again, and the software
+decoder starts at the packet after the keyframe: the seek lands up to a
+GOP late, and frames with missing references can show.
+
+diff --git a/video/decode/hwdec_return.h b/video/decode/hwdec_return.h
+new file mode 100644
+--- /dev/null
++++ b/video/decode/hwdec_return.h
+@@ -0,0 +1,173 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MP_HWDEC_RETURN_H
++#define MP_HWDEC_RETURN_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++// Some hardware decoders cannot start at an open-GOP recovery point, such as
++// a non-IDR H.264 I-frame, and fail until the next IDR. After such a decode
++// error fallback, software decodes until a packet that starts an IDR picture,
++// then the original hardware decoder is reinitialized at that packet.
++
++// Failed returns allowed per decoder lifetime (one file) before staying on
++// software. A return fails when hardware decoding falls back again before it
++// produced a frame. After a failed return, the next one waits for a seek.
++#define MP_HWDEC_RETURN_MAX_FAILED 3
++
++enum mp_hwdec_return_codec {
++    MP_HWDEC_RETURN_NONE,
++    MP_HWDEC_RETURN_H264,
++    MP_HWDEC_RETURN_HEVC,
++};
++
++struct mp_hwdec_return {
++    bool armed;           // on software, waiting for an IDR packet
++    bool pending_frame;   // returned, no hardware frame yet
++    bool wait_for_seek;   // last return failed; re-arm at the next seek
++    int failed;
++};
++
++// NAL length size from avcC/hvcC extradata, or 0 for Annex B.
++static inline int mp_hwdec_return_nal_length_size(enum mp_hwdec_return_codec codec,
++                                                  const uint8_t *extradata,
++                                                  int size)
++{
++    if (!extradata || size < 1 || extradata[0] != 1)
++        return 0;
++    if (codec == MP_HWDEC_RETURN_H264 && size >= 5)
++        return (extradata[4] & 3) + 1;
++    if (codec == MP_HWDEC_RETURN_HEVC && size >= 23)
++        return (extradata[21] & 3) + 1;
++    return 0;
++}
++
++// Classifies one NAL unit header. Returns 1 for an IDR picture, 0 for another
++// picture (VCL) NAL, -1 for a non-VCL NAL. HEVC CRA and BLA pictures are not
++// IDR: their leading pictures may reference what precedes them.
++static inline int mp_hwdec_return_nal(enum mp_hwdec_return_codec codec,
++                                      const uint8_t *nal, size_t size)
++{
++    if (size < 1)
++        return -1;
++    if (codec == MP_HWDEC_RETURN_H264) {
++        int type = nal[0] & 0x1f;
++        if (type == 5)
++            return 1;
++        return type >= 1 && type <= 4 ? 0 : -1;
++    }
++    if (codec == MP_HWDEC_RETURN_HEVC) {
++        int type = (nal[0] >> 1) & 0x3f;
++        if (type == 19 || type == 20) // IDR_W_RADL, IDR_N_LP
++            return 1;
++        return type <= 31 ? 0 : -1;
++    }
++    return -1;
++}
++
++// Whether a packet's first picture is an IDR picture. length_size is the NAL
++// length prefix size (1-4), or 0 for Annex B start codes.
++static inline bool mp_hwdec_return_idr_packet(enum mp_hwdec_return_codec codec,
++                                              int length_size,
++                                              const uint8_t *data, size_t size)
++{
++    size_t pos = 0;
++    while (pos < size) {
++        size_t start, end;
++        if (length_size > 0) {
++            if (size - pos < (size_t)length_size)
++                return false;
++            size_t len = 0;
++            for (int n = 0; n < length_size; n++)
++                len = (len << 8) | data[pos + n];
++            start = pos + length_size;
++            if (len > size - start)
++                return false;
++            end = start + len;
++            pos = end;
++        } else {
++            // Find the next 00 00 01 start code, then the one after it.
++            size_t sc = pos;
++            while (sc + 3 <= size &&
++                   !(data[sc] == 0 && data[sc + 1] == 0 && data[sc + 2] == 1))
++                sc++;
++            if (sc + 3 > size)
++                return false;
++            start = sc + 3;
++            end = start;
++            while (end + 3 <= size &&
++                   !(data[end] == 0 && data[end + 1] == 0 && data[end + 2] == 1))
++                end++;
++            if (end + 3 > size)
++                end = size;
++            pos = end;
++        }
++        int kind = mp_hwdec_return_nal(codec, data + start, end - start);
++        if (kind >= 0)
++            return kind == 1;
++    }
++    return false;
++}
++
++// A hardware decoder fell back to software. decode_errors: the fallback came
++// from decode errors, not from initialization or format negotiation.
++static inline void mp_hwdec_return_fallback(struct mp_hwdec_return *state,
++                                            bool decode_errors, bool supported)
++{
++    if (state->pending_frame) {
++        state->pending_frame = false;
++        state->failed++;
++        state->armed = false;
++        state->wait_for_seek = state->failed < MP_HWDEC_RETURN_MAX_FAILED;
++        return;
++    }
++    state->armed = decode_errors && supported &&
++                   state->failed < MP_HWDEC_RETURN_MAX_FAILED;
++}
++
++static inline void mp_hwdec_return_seek(struct mp_hwdec_return *state)
++{
++    if (state->wait_for_seek) {
++        state->wait_for_seek = false;
++        state->armed = true;
++    }
++}
++
++static inline bool mp_hwdec_return_due(const struct mp_hwdec_return *state,
++                                       bool on_software, bool idr)
++{
++    return state->armed && on_software && idr;
++}
++
++static inline void mp_hwdec_return_started(struct mp_hwdec_return *state)
++{
++    state->armed = false;
++    state->pending_frame = true;
++}
++
++// Returns true for the first hardware frame after a return.
++static inline bool mp_hwdec_return_frame(struct mp_hwdec_return *state)
++{
++    bool first = state->pending_frame;
++    state->pending_frame = false;
++    return first;
++}
++
++#endif
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -58,6 +58,7 @@
+ #include "options/m_option.h"
+ #include "osdep/timer.h"
+ #include "hwdec_recovery.h"
++#include "hwdec_return.h"
+ 
+ static void init_avctx(struct mp_filter *vd);
+ static void uninit_avctx(struct mp_filter *vd);
+@@ -241,6 +242,13 @@ typedef struct lavc_ctx {
+     bool hwdec_request_reinit;
+     struct mp_hwdec_recovery hwdec_recovery;
+ 
++    // Return from a VideoToolbox decode-error fallback at the next IDR.
++    struct mp_hwdec_return hwdec_return;
++    enum mp_hwdec_return_codec hwdec_return_codec;
++    int hwdec_return_length_size;
++    bool hwdec_return_draining;              // software drains before the IDR
++    struct demux_packet *hwdec_return_pkt;   // the IDR, held while draining
++
+     struct mp_image_pool *hwdec_swpool;
+ 
+     AVBufferRef *cached_hw_frames_ctx;
+@@ -1196,6 +1204,26 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+     if (!ctx->avctx)
+         return AVERROR_EOF;
+ 
++    if (ctx->hwdec_return_draining)
++        return AVERROR(EAGAIN);
++
++    bool requeued = ctx->num_requeue_packets && ctx->requeue_packets[0] == pkt;
++    // Classify only while a return is armed.
++    if (pkt && !requeued && pkt->buffer && pkt->len &&
++        ctx->hwdec_return.armed && !ctx->use_hwdec &&
++        mp_hwdec_return_due(&ctx->hwdec_return, !ctx->use_hwdec,
++            mp_hwdec_return_idr_packet(ctx->hwdec_return_codec,
++                                       ctx->hwdec_return_length_size,
++                                       pkt->buffer, pkt->len)))
++    {
++        // Output the software decoder's remaining frames first; receive_frame()
++        // switches decoders once it reports EOF.
++        ctx->hwdec_return_pkt = demux_copy_packet(vd->packet_pool, pkt);
++        ctx->hwdec_return_draining = true;
++        avcodec_send_packet(avctx, NULL);
++        return 0;
++    }
++
+     prepare_decoding(vd);
+ 
+     if (avctx->skip_frame == AVDISCARD_ALL)
+@@ -1293,6 +1321,8 @@ static int decode_frame(struct mp_filter *vd)
+             MP_VERBOSE(vd, "Hardware decoding recovered after %d errors.\n",
+                        ctx->hwdec_recovery.errors);
+         mp_hwdec_recovery_frame(&ctx->hwdec_recovery);
++        if (mp_hwdec_return_frame(&ctx->hwdec_return))
++            MP_WARN(vd, "Hardware decoding resumed at IDR.\n");
+     }
+ 
+     mpi->pts = mp_pts_from_av(ctx->pic->pts, &ctx->codec_timebase);
+@@ -1305,12 +1335,52 @@ static int decode_frame(struct mp_filter *vd)
+     return ret;
+ }
+ 
++// The software decoder has drained up to a held IDR packet: reinitialize the
++// configured hardware decoder and give it the IDR.
++static void return_to_hwdec(struct mp_filter *vd)
++{
++    vd_ffmpeg_ctx *ctx = vd->priv;
++    struct demux_packet *pkt = ctx->hwdec_return_pkt;
++
++    ctx->hwdec_return_pkt = NULL;
++    ctx->hwdec_return_draining = false;
++    MP_WARN(vd, "Returning to hardware decoding at IDR (pts %.3f).\n",
++            pkt && pkt->pts != MP_NOPTS_VALUE ? pkt->pts : -1.0);
++
++    reinit(vd);
++    if (ctx->use_hwdec) {
++        mp_hwdec_return_started(&ctx->hwdec_return);
++    } else {
++        MP_WARN(vd, "Hardware decoding unavailable; staying on software.\n");
++        ctx->hwdec_return.armed = false;
++    }
++
++    if (pkt)
++        MP_TARRAY_APPEND(ctx, ctx->requeue_packets, ctx->num_requeue_packets, pkt);
++}
++
++static void hwdec_return_cancel(struct mp_filter *vd)
++{
++    vd_ffmpeg_ctx *ctx = vd->priv;
++
++    talloc_free(ctx->hwdec_return_pkt);
++    ctx->hwdec_return_pkt = NULL;
++    ctx->hwdec_return_draining = false;
++}
++
+ static int receive_frame(struct mp_filter *vd, struct mp_frame *out_frame)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+ 
+     int ret = decode_frame(vd);
+ 
++    if (ctx->hwdec_return_draining && ret == AVERROR_EOF &&
++        !ctx->num_delay_queue)
++    {
++        return_to_hwdec(vd);
++        return 0; // force retry; decode_frame() sends the held IDR
++    }
++
+     // Successful output clears recovery debt in decode_frame(). Check stalls
+     // here as well as errors, without waking a paused or input-starved decoder.
+     if (ctx->use_hwdec && ctx->hwdec_opts->software_fallback == -1 &&
+@@ -1320,6 +1390,16 @@ static int receive_frame(struct mp_filter *vd, struct mp_frame *out_frame)
+                                 can_recover_hwdec(vd), mp_time_ns());
+ 
+     if (ctx->hwdec_failed) {
++        // Fallback clears these; keep them for the return decision and log.
++        int errors = ctx->hwdec_recovery.errors;
++        bool returnable = ctx->use_hwdec &&
++            ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_VIDEOTOOLBOX &&
++            ctx->hwdec_return_codec != MP_HWDEC_RETURN_NONE;
++        bool returned = ctx->hwdec_return.pending_frame;
++        char method[sizeof(ctx->hwdec.method_name)];
++        snprintf(method, sizeof(method), "%s",
++                 ctx->use_hwdec ? ctx->hwdec.method_name : "");
++
+         // Failed hardware decoding? Try the next one, and eventually software.
+         struct demux_packet **pkts = ctx->sent_packets;
+         int num_pkts = ctx->num_sent_packets;
+@@ -1343,6 +1423,21 @@ static int receive_frame(struct mp_filter *vd, struct mp_frame *out_frame)
+         ctx->requeue_packets = pkts;
+         ctx->num_requeue_packets = num_pkts;
+ 
++        if (!ctx->use_hwdec && (returnable || returned)) {
++            mp_hwdec_return_fallback(&ctx->hwdec_return, errors > 0,
++                                     returnable);
++            if (returned) {
++                MP_WARN(vd, "Hardware decoding failed again after returning at "
++                        "IDR (%d of %d failed); software until %s.\n",
++                        ctx->hwdec_return.failed, MP_HWDEC_RETURN_MAX_FAILED,
++                        ctx->hwdec_return.wait_for_seek ? "the next seek"
++                                                        : "the end of the file");
++            } else if (ctx->hwdec_return.armed) {
++                MP_WARN(vd, "Hardware decoding (%s) failed after %d errors; "
++                        "software until the next IDR.\n", method, errors);
++            }
++        }
++
+         return 0; // force retry
+     }
+ 
+@@ -1427,6 +1522,8 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
+         }
+         return CONTROL_FALSE;
+     case VDCTRL_REINIT:
++        hwdec_return_cancel(vd);
++        ctx->hwdec_return = (struct mp_hwdec_return){0};
+         reinit(vd);
+         return CONTROL_TRUE;
+     }
+@@ -1445,6 +1542,14 @@ static void vd_lavc_reset(struct mp_filter *vd)
+     vd_ffmpeg_ctx *ctx = vd->priv;
+ 
+     flush_all(vd);
++    hwdec_return_cancel(vd);
++    mp_hwdec_return_seek(&ctx->hwdec_return);
++    // A seek restarts decoding at a keyframe the hardware decoder may reject
++    // (VideoToolbox on some devices can't start at a non-IDR I-frame). Keep
++    // the packets until the first frame, as after the decoder's creation, so
++    // a fallback replays them from that keyframe instead of starting the
++    // software decoder at the packet after it.
++    ctx->hw_probing = ctx->use_hwdec;
+ 
+     ctx->state = (struct lavc_state){0};
+     ctx->framedrop_flags = 0;
+@@ -1455,6 +1560,7 @@ static void vd_lavc_destroy(struct mp_filter *vd)
+     vd_ffmpeg_ctx *ctx = vd->priv;
+ 
+     uninit_avctx(vd);
++    hwdec_return_cancel(vd);
+ 
+     mp_mutex_destroy(&ctx->dr_lock);
+ }
+@@ -1488,6 +1594,19 @@ static struct mp_decoder *create(struct mp_filter *parent,
+     ctx->hwdec_opts = ctx->hwdec_opts_cache->opts;
+     ctx->codec = codec;
+     ctx->decoder = talloc_strdup(ctx, decoder);
++
++    int codec_id = mp_codec_to_av_codec_id(codec->codec);
++    ctx->hwdec_return_codec = codec_id == AV_CODEC_ID_H264 ? MP_HWDEC_RETURN_H264 :
++                              codec_id == AV_CODEC_ID_HEVC ? MP_HWDEC_RETURN_HEVC :
++                                                             MP_HWDEC_RETURN_NONE;
++    const uint8_t *extradata = codec->extradata;
++    int extradata_size = codec->extradata_size;
++    if (!extradata && codec->lav_codecpar) {
++        extradata = codec->lav_codecpar->extradata;
++        extradata_size = codec->lav_codecpar->extradata_size;
++    }
++    ctx->hwdec_return_length_size = mp_hwdec_return_nal_length_size(
++        ctx->hwdec_return_codec, extradata, extradata_size);
+     ctx->hwdec_swpool = mp_image_pool_new(ctx);
+     ctx->dr_pool = mp_image_pool_new(ctx);
+ 

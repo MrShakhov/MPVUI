@@ -1,0 +1,553 @@
+Subject: [PATCH] avfoundation: queue host-mode samples further ahead and
+ stop the timebase at the core's pauses
+
+The renderer behind the display layer on tvOS needs a sample about 121 ms
+before its target refresh (Apple TV 4K, 23.976 Hz). The 128 ms queue lead
+left ~7 ms of margin, so mpv's per-frame wake-up jitter decided at each
+start or seek whether frames made their refresh: a repeat, then a drop,
+every few seconds. The default queue-lead-ms goes to 250.
+
+In host presentation samples carry mpv's host-time deadlines and the
+layers' timebase runs on the host clock. Frames are queued up to the
+queue lead ahead, so on pause the queued frames kept playing (now up to
+250 ms past the pause), and after a resume every deadline is later by the
+pause's length (playloop.c ignores time spent paused).
+
+vo.c keeps a pause clock on the core thread (vo_pause_clock.h): it is
+updated in vo_set_paused and copied into every frame in vo_queue_frame
+and do_redraw. Clock time is host time minus the time paused so far and
+stands still while paused. A frame's sample time is its deadline on the
+clock it was queued with, so it doesn't depend on when the VO thread
+learns of a pause or resume. The VO loop now sends resets and pause
+changes before rendering the next frame: the first frame after a seek
+can't reach the VO before the flush, and a resume no longer waits for a
+frame's flip time.
+
+vo_avfoundation anchors its timebase at the core's own pause or resume
+time (VOCTRL_PAUSE/RESUME carry the clock), and no longer moves it on
+reset, which raced the asynchronous flush and showed flushed samples. A
+frame queued while paused (a paused seek, a redraw) replaces the paused
+picture at the paused time, unless frames queued for after the resume
+already cover it.
+
+The core thread stops the timebase the moment it pauses: vo gets an
+optional driver hook, pause_now, called on the pausing thread under the
+VO's lock. vo_avfoundation's host mode stops its timebase there, at the
+core's pause time, instead of when the VO thread gets to VOCTRL_PAUSE: the
+VO thread can be waiting in render_frame for a flip, and the layer showed
+the frames due meanwhile (16-71 ms past the stop on an Apple TV), then
+stepped back to the pause point.
+
+diff --git a/video/out/vo.c b/video/out/vo.c
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -161,6 +161,7 @@ struct vo_internal {
+     int64_t num_successive_vsyncs;
+ 
+     int64_t flip_queue_offset; // queue flip events at most this much in advance
++    struct mp_pause_clock pause_clock; // core thread's pauses, see vo_pause_clock.h
+     int64_t timing_offset;     // same (but from options; not VO configured)
+ 
+     int64_t delayed_count;
+@@ -902,6 +903,7 @@ void vo_queue_frame(struct vo *vo, struct vo_frame *frame)
+            (!in->current_frame || in->current_frame->num_vsyncs < 1));
+     in->hasframe = true;
+     frame->frame_id = ++(in->current_frame_id);
++    frame->pause_clock = in->pause_clock;
+     in->frame_queued = frame;
+     in->wakeup_pts = frame->display_synced
+                    ? 0 : frame->pts + MPMAX(frame->duration, 0);
+@@ -1120,6 +1122,7 @@ static void do_redraw(struct vo *vo)
+     frame->still = true;
+     frame->pts = 0;
+     frame->duration = -1;
++    frame->pause_clock = in->pause_clock;
+     mp_mutex_unlock(&in->lock);
+ 
+     vo->driver->draw_frame(vo, frame);
+@@ -1140,7 +1143,7 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+ {
+     struct vo *vo = ptr;
+     struct vo_internal *in = vo->in;
+-    bool vo_paused = false;
++    uint64_t pause_seq = 0;
+ 
+     mp_thread_set_name("vo");
+ 
+@@ -1164,6 +1167,22 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+             break;
+         stats_event(in->stats, "iterations");
+         vo->driver->control(vo, VOCTRL_CHECK_EVENTS, NULL);
++        // Resets and pause changes go out before the next frame is rendered:
++        // the frame after a seek must not reach the VO before the flush, and
++        // waiting for a frame's flip time must not delay a resume.
++        mp_mutex_lock(&in->lock);
++        bool send_reset = in->send_reset;
++        in->send_reset = false;
++        bool send_pause = in->pause_clock.seq != pause_seq;
++        pause_seq = in->pause_clock.seq;
++        struct mp_pause_clock pause_clock = in->pause_clock;
++        mp_mutex_unlock(&in->lock);
++        if (send_reset)
++            vo->driver->control(vo, VOCTRL_RESET, NULL);
++        if (send_pause) {
++            vo->driver->control(vo, pause_clock.paused ? VOCTRL_PAUSE : VOCTRL_RESUME,
++                                &pause_clock);
++        }
+         bool working = render_frame(vo);
+         int64_t now = mp_time_ns();
+         int64_t wait_until = now + MP_TIME_S_TO_NS(working ? 0 : 1000);
+@@ -1194,16 +1213,9 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+         }
+         vo->want_redraw = false;
+         bool redraw = in->request_redraw;
+-        bool send_reset = in->send_reset;
+-        in->send_reset = false;
+-        bool send_pause = in->paused != vo_paused;
+-        vo_paused = in->paused;
++        bool reset_pending = in->send_reset;
+         mp_mutex_unlock(&in->lock);
+ 
+-        if (send_reset)
+-            vo->driver->control(vo, VOCTRL_RESET, NULL);
+-        if (send_pause)
+-            vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
+         if (wait_until > now && redraw) {
+             // Allow manual redraws at most at slightly over display fps.
+             int64_t max_interval = (MP_TIME_S_TO_NS(1) / MPMAX(in->display_fps, 10)) / 1.1;
+@@ -1218,7 +1230,8 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+             }
+             continue;
+         }
+-        if (vo->want_redraw) // might have been set by VOCTRLs
++        // might have been set by VOCTRLs; a reset is sent at the loop's top
++        if (vo->want_redraw || reset_pending)
+             wait_until = 0;
+ 
+         if (wait_until <= now)
+@@ -1252,6 +1265,9 @@ void vo_set_paused(struct vo *vo, bool paused)
+     mp_mutex_lock(&in->lock);
+     if (in->paused != paused) {
+         in->paused = paused;
++        mp_pause_clock_set(&in->pause_clock, paused, mp_time_ns());
++        if (paused && vo->driver->pause_now)
++            vo->driver->pause_now(vo, &in->pause_clock);
+         if (in->paused && in->dropped_frame) {
+             in->request_redraw = true;
+             wakeup_core(vo);
+diff --git a/video/out/vo.h b/video/out/vo.h
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -26,6 +26,7 @@
+ #include <inttypes.h>
+ #include <stdbool.h>
+ 
++#include "vo_pause_clock.h"
+ #include "video/img_format.h"
+ #include "common/common.h"
+ #include "options/options.h"
+@@ -62,9 +63,9 @@ enum mp_voctrl {
+     VOCTRL_RESET = 1,
+     /* Handle input and redraw events, called by vo_check_events() */
+     VOCTRL_CHECK_EVENTS,
+-    /* signal a device pause */
++    /* signal a device pause (data: const struct mp_pause_clock *) */
+     VOCTRL_PAUSE,
+-    /* start/resume playback */
++    /* start/resume playback (data: const struct mp_pause_clock *) */
+     VOCTRL_RESUME,
+     /* signal a redraw occurred */
+     VOCTRL_REDRAW,
+@@ -277,6 +278,8 @@ struct vo_frame {
+     bool redraw, repeat;
+     // The frame is not in movement - e.g. redrawing while paused.
+     bool still;
++    // The core's pause clock when the frame was queued (or redrawn).
++    struct mp_pause_clock pause_clock;
+     // Frames are output as fast as possible, with implied vsync blocking.
+     bool display_synced;
+     // Dropping the frame is allowed if the VO is behind.
+@@ -432,6 +435,15 @@ struct vo_driver {
+      */
+     void (*flip_page)(struct vo *vo);
+ 
++    /*
++     * Optional. Called on the thread that pauses (the core's), under the VO's
++     * lock, the moment playback pauses, with the new pause clock: a VO that
++     * runs a presentation clock stops it here rather than when its own thread
++     * gets to VOCTRL_PAUSE, which can be a frame's wait later. Must only touch
++     * what is safe from another thread. VOCTRL_PAUSE follows as usual.
++     */
++    void (*pause_now)(struct vo *vo, const struct mp_pause_clock *c);
++
+     /*
+      * Return presentation feedback. The implementation should not touch fields
+      * it doesn't support; the info fields are preinitialized to neutral values.
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -61,10 +61,11 @@
+ 
+ // Sample timing modes.
+ //
+-// Host: frame->pts carries mpv's scheduled display time; host timebase runs
+-// at 1.0. Audio-slaved scheduling absorbs clock skew through microsecond
+-// frame adjustments; VO accumulates no timing state. Layer cannot pause
+-// itself: queued frames may continue for queue-lead-ms.
++// Host: frame->pts carries mpv's scheduled display time; the timebase follows
++// the host clock minus the time spent paused (vo_pause_clock.h) and
++// stops while paused, so the queue-lead-ms of queued frames stays queued and
++// shows on resume. Audio-slaved scheduling absorbs clock skew through
++// microsecond frame adjustments.
+ //
+ // Media: container PTS uses anchored, rate-servoed timebase following mpv.
+ // Required for PiP's time/rate UI. Clock-domain error needs rate slewing or
+@@ -257,6 +258,19 @@ static double avf_servo_rate(int64_t error_ns, double nominal_rate,
+     // correction.
+     double timebase_applied_rate;
+     int64_t last_rate_update_ns;
++    // Host mode: the layer's clock, and the sample time of the frame being
++    // drawn in that clock.
++    struct mp_pause_clock host_clock; // last applied to the timebase
++    int64_t next_sample_pts_ns;
++    // Paused redraw or first frame after a flush, shown at the paused time.
++    bool host_replace_paused;
++    // Sample times of recent enqueues, to count what is queued ahead.
++    int64_t host_enq_pts[64];
++    int host_enq_count, host_enq_next;
++    // The pause clock seq of the last pause the core thread applied at once
++    // (pause_now): the VO thread doesn't run the timebase on for an older
++    // resume it gets to later.
++    _Atomic uint64_t host_now_paused_seq;
+     // PI state; zero on hard anchor.
+     double servo_integral;
+     int64_t last_servo_eval_ns;
+@@ -469,11 +483,37 @@ static int64_t current_media_time_ns(struct priv *p)
+ static int64_t sample_presentation_pts_ns(struct priv *p)
+ {
+     if (p->presentation_host)
+-        return p->next_present_host_ns > 0 ? p->next_present_host_ns
+-                                           : mp_time_ns();
++        return p->next_sample_pts_ns;
+     return current_media_time_ns(p);
+ }
+ 
++static void host_clear_enqueued(struct priv *p)
++{
++    p->host_enq_count = p->host_enq_next = 0;
++}
++
++static void host_note_enqueued(struct priv *p, int64_t pts)
++{
++    p->host_enq_pts[p->host_enq_next] = pts;
++    p->host_enq_next = (p->host_enq_next + 1) % (int)MP_ARRAY_SIZE(p->host_enq_pts);
++    if (p->host_enq_count < (int)MP_ARRAY_SIZE(p->host_enq_pts))
++        p->host_enq_count++;
++}
++
++// Samples enqueued with a time after `t`, and the latest sample time.
++static int host_queued_after(struct priv *p, int64_t t, int64_t *last)
++{
++    int n = 0;
++    *last = 0;
++    for (int i = 0; i < p->host_enq_count; i++) {
++        int64_t pts = p->host_enq_pts[i];
++        n += pts > t;
++        if (!*last || pts > *last)
++            *last = pts;
++    }
++    return n;
++}
++
+ static void reset_media_timing(struct priv *p)
+ {
+     p->next_present_host_ns = 0;
+@@ -609,6 +649,70 @@ static void set_media_timebase_paused(struct vo *vo, bool paused)
+     p->timebase_anchor_valid = false;
+ }
+ 
++// Host mode, on the core thread: stops the timebase the moment the core
++// pauses, at the core's pause time. The VO thread can be a frame's wait away
++// from VOCTRL_PAUSE, and the layer shows the frames due meanwhile (16-71 ms
++// past the stop on an Apple TV). Only the timebase (thread-safe) and atomics.
++static void pause_now(struct vo *vo, const struct mp_pause_clock *c)
++{
++    struct priv *p = vo->priv;
++    if (!p->presentation_host || !p->timebase)
++        return;
++    atomic_store(&p->host_now_paused_seq, c->seq);
++    CMTimebaseSetRateAndAnchorTime(p->timebase, 0.0,
++        cm_time_from_ns(mp_pause_clock_time(c, c->changed_ns)),
++        source_time_for_mp_time(p, c->changed_ns));
++}
++
++// Host mode: points the layer's timebase at the core's pause clock (stopped
++// at the pause point, or running again from it since the resume), so queued
++// samples neither run on during a pause nor go stale on resume. The anchor is
++// the core's own pause or resume time, so the VO learning of it late doesn't
++// shift anything.
++static void apply_host_pause_clock(struct vo *vo, const struct mp_pause_clock *c)
++{
++    struct priv *p = vo->priv;
++    if (!p->timebase || c->seq <= p->host_clock.seq)
++        return;
++    if (!c->paused && atomic_load(&p->host_now_paused_seq) > c->seq) {
++        // The core paused again already and stopped the timebase (pause_now).
++        p->host_clock = *c;
++        return;
++    }
++    p->host_clock = *c;
++
++    int64_t value = mp_pause_clock_time(c, c->changed_ns);
++    OSStatus err = CMTimebaseSetRateAndAnchorTime(
++        p->timebase, c->paused ? 0.0 : 1.0, cm_time_from_ns(value),
++        source_time_for_mp_time(p, c->changed_ns));
++    if (err != noErr)
++        MP_WARN(vo, "Failed to %s host timebase: %d\n",
++                c->paused ? "pause" : "resume", (int)err);
++}
++
++// Host mode: the sample time of the frame being drawn, from the pause clock
++// it was queued with. A frame queued while paused (the first frame after a
++// seek while paused, a redraw) replaces the paused picture; while frames
++// queued for after the resume cover the picture, it is skipped instead.
++static void prepare_host_sample_time(struct vo *vo, struct vo_frame *frame)
++{
++    struct priv *p = vo->priv;
++    p->host_replace_paused = false;
++    p->next_sample_pts_ns = mp_pause_clock_sample_time(&frame->pause_clock,
++                                                       p->next_present_host_ns);
++    if (!frame->pause_clock.paused)
++        return;
++
++    int64_t last = 0;
++    if (host_queued_after(p, p->next_sample_pts_ns, &last) > 0) {
++        // Replacing the picture would mean dropping the queued frames. A
++        // changed OSD shows on resume.
++        mp_image_unrefp(&p->next_image);
++        return;
++    }
++    p->host_replace_paused = true;
++}
++
+ static void sample_buffer_renderer_flush(AVSampleBufferDisplayLayer *displayLayer,
+                                          bool remove_image)
+ {
+@@ -688,6 +792,7 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+ 
+         sample_buffer_renderer_flush(displayLayer, false);
+         sample_buffer_renderer_flush(osdLayer, false);
++        host_clear_enqueued(p);
+     }
+ 
+     MP_WARN(vo, "Recovered AVFoundation display layer after %s "
+@@ -1035,7 +1140,8 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+     // Paused equal-PTS replacement displays immediately; ignore old deadline.
+     // Flush may briefly block readiness. Bound retries so shutdown never
+     // waits on async callbacks.
+-    int64_t give_up = p->playback_paused && !p->presentation_host
++    int64_t give_up = (p->playback_paused && !p->presentation_host) ||
++                      p->host_replace_paused
+         ? start + MP_TIME_MS_TO_NS(20)
+         : present_host_ns > 0
+             ? present_host_ns - MP_TIME_MS_TO_NS(4)
+@@ -1049,6 +1155,12 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+     }
+ 
+     while (!sample_buffer_renderer_is_ready(p->displayLayer)) {
++        // The core paused meanwhile and stopped the timebase (pause_now): the
++        // layer won't drain, and VOCTRL_PAUSE must not wait for this frame's
++        // deadline. The frame goes in anyway.
++        if (p->presentation_host &&
++            atomic_load(&p->host_now_paused_seq) > p->host_clock.seq)
++            return true;
+         if (mp_time_ns() >= give_up) {
+             MP_VERBOSE(vo, "Display layer not ready at PTS deadline; dropping frame\n");
+             record_deadline_drop(vo);
+@@ -1216,7 +1328,8 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
+         return status;
+ 
+     int64_t start = mp_time_ns();
+-    int64_t deadline = p->playback_paused && !p->presentation_host
++    int64_t deadline = (p->playback_paused && !p->presentation_host) ||
++                       p->host_replace_paused
+         ? start + MP_TIME_MS_TO_NS(20)
+         : p->next_present_host_ns > 0
+             ? p->next_present_host_ns - MP_TIME_MS_TO_NS(4)
+@@ -3598,7 +3711,7 @@ static void flip_page(struct vo *vo)
+     report_presentation_diagnostics(vo);
+ 
+     if (p->next_image) {
+-        if (p->playback_paused && !p->presentation_host) {
++        if ((p->playback_paused && !p->presentation_host) || p->host_replace_paused) {
+             // Retire future samples before readiness check: rate-zero queue
+             // cannot drain. Replace equal-PTS image without blanking.
+             sample_buffer_renderer_flush(p->displayLayer, false);
+@@ -3656,6 +3769,11 @@ static void flip_page(struct vo *vo)
+             }
+ 
+             bool video_enqueued = enqueue_video_sample(vo, video_buf);
++            if (video_enqueued && p->presentation_host) {
++                if (p->host_replace_paused)
++                    host_clear_enqueued(p);
++                host_note_enqueued(p, p->next_sample_pts_ns);
++            }
+             // Do not acknowledge a PiP subtitle composition that preserved
+             // Dolby Vision pixels deliberately rejected. The host restores
+             // inline mode instead of starting PiP with missing subtitles.
+@@ -3710,6 +3828,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     if (!frame->current || (frame->repeat && !frame->redraw)) {
+         p->next_pts = MP_NOPTS_VALUE;
+         p->next_present_host_ns = mp_time_ns();
++        p->next_sample_pts_ns = mp_pause_clock_time(&frame->pause_clock, mp_time_ns());
++        p->host_replace_paused = false;
+         p->next_media_pts_valid = false;
+         p->next_timebase_rate_valid = false;
+         return true;
+@@ -3741,6 +3861,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     // Preserve the last scheduled interval for paused redraws and seeks.
+     if (frame_duration_ns > 0)
+         p->pool_frame_duration_ns = frame_duration_ns;
++    if (p->presentation_host)
++        prepare_host_sample_time(vo, frame);
+     return true;
+ }
+ 
+@@ -3909,10 +4031,23 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         sample_buffer_renderer_flush(p->displayLayer, false);
+         clear_osd_display_image(vo);
+         if (p->presentation_host && p->timebase) {
+-            // Fresh host samples have future timestamps. Free-running clock
+-            // needs only reseed if CoreMedia clamped it between videos.
+-            CMTimebaseSetTime(p->timebase, cm_time_from_ns(mp_time_ns()));
+-            CMTimebaseSetRate(p->timebase, 1.0);
++            // The timebase keeps following the pause clock: moving it here
++            // would race the asynchronous flush and briefly show flushed
++            // samples. Reassert it only if CoreMedia moved it (clamped between
++            // videos).
++            host_clear_enqueued(p);
++            int64_t now = mp_time_ns();
++            int64_t want = mp_pause_clock_time(&p->host_clock, now);
++            int64_t have = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
++            double want_rate = p->host_clock.paused ? 0.0 : 1.0;
++            if (llabs(have - want) > MP_TIME_MS_TO_NS(5) ||
++                CMTimebaseGetRate(p->timebase) != want_rate)
++            {
++                MP_VERBOSE(vo, "host timebase reasserted on reset: %.3f s -> %.3f s\n",
++                           have / 1e9, want / 1e9);
++                CMTimebaseSetRateAndAnchorTime(p->timebase, want_rate,
++                    cm_time_from_ns(want), source_time_for_mp_time(p, now));
++            }
+         } else if (p->timebase) {
+             // Keep clock aligned to held image until next frame anchors it.
+             // RESET can follow first post-seek draw; zeroing would strand
+@@ -3924,13 +4059,14 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         vo->want_redraw = true;
+         return VO_TRUE;
+     case VOCTRL_PAUSE:
++    case VOCTRL_RESUME: {
++        bool paused = request == VOCTRL_PAUSE;
+         if (!p->presentation_host)
+-            set_media_timebase_paused(vo, true);
+-        return VO_TRUE;
+-    case VOCTRL_RESUME:
+-        if (!p->presentation_host)
+-            set_media_timebase_paused(vo, false);
++            set_media_timebase_paused(vo, paused);
++        else if (data)
++            apply_host_pause_clock(vo, data);
+         return VO_TRUE;
++    }
+     case VOCTRL_REDRAW:
+         p->osd_change_id = 0;
+         p->osd_cache_valid = false;
+@@ -3982,7 +4118,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         .composite_osd = false,
+         .osd_max_height = 1080,
+         .pip_composite_osd = true,
+-        .queue_lead_ms = 128,
++        .queue_lead_ms = 250,
+         .subtitle_luminance = 203,
+         // tvOS has no PiP. Use host timebase to avoid accumulated drift
+         // against mpv's audio-slaved schedule (plezy#1776).
+@@ -4000,6 +4136,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     .control = control,
+     .draw_frame = draw_frame,
+     .flip_page = flip_page,
++    .pause_now = pause_now,
+     .reconfig = reconfig,
+     .uninit = uninit,
+     .priv_size = sizeof(struct priv),
+diff --git a/video/out/vo_pause_clock.h b/video/out/vo_pause_clock.h
+new file mode 100644
+--- /dev/null
++++ b/video/out/vo_pause_clock.h
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MP_VO_PAUSE_CLOCK_H
++#define MP_VO_PAUSE_CLOCK_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++// mpv's frame timer ignores the time spent paused (playloop.c), so frame
++// deadlines after a resume are later by the pause's length. A VO that hands
++// frames to a presentation clock ahead of time (vo_avfoundation's host mode)
++// stops that clock over the same intervals: clock time is host time minus the
++// time paused so far, and stands still while paused.
++//
++// The core thread updates the clock when it pauses or resumes and copies it
++// into each frame it queues, so every frame carries the state that was in
++// force when it was scheduled, whenever the VO thread gets to it.
++struct mp_pause_clock {
++    bool paused;
++    int64_t changed_ns; // mp_time_ns() of the last pause or resume
++    int64_t paused_ns;  // total time paused before changed_ns
++    uint64_t seq;       // number of pauses and resumes so far
++};
++
++static inline void mp_pause_clock_set(struct mp_pause_clock *c, bool paused,
++                                      int64_t now)
++{
++    if (c->paused == paused)
++        return;
++    if (c->paused)
++        c->paused_ns += now - c->changed_ns;
++    c->paused = paused;
++    c->changed_ns = now;
++    c->seq++;
++}
++
++// Clock time at host time t (t >= changed_ns).
++static inline int64_t mp_pause_clock_time(const struct mp_pause_clock *c,
++                                          int64_t t)
++{
++    return (c->paused ? c->changed_ns : t) - c->paused_ns;
++}
++
++// Clock time for a frame due at host time `deadline`, given the clock the
++// frame was queued with. A frame queued while paused (the first frame after
++// a seek while paused, a redraw) is meant for now: the paused clock time.
++static inline int64_t mp_pause_clock_sample_time(const struct mp_pause_clock *c,
++                                                 int64_t deadline)
++{
++    return mp_pause_clock_time(c, deadline);
++}
++
++#endif

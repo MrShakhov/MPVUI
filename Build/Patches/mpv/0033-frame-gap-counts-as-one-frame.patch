@@ -1,0 +1,135 @@
+Subject: [PATCH] player: a frame gap counts as one frame in estimated-vf-fps
+
+estimated-vf-fps averages up to 100 frame durations, each the step to the
+next decoded frame's timestamp. A step that matches no frame before it,
+such as two frames when a decoder loses one after a seek, entered that
+average as it was. Right after a seek the history is empty, so a single
+such step read as half the rate (23.976 -> 11.905 on an Apple TV), and it
+took 100 frames to leave the average; anything that follows the estimate
+(display matching) followed the error.
+
+The estimate now uses a cadence duration per frame: the existing
+approximate duration, except that an unmatched step of two or more whole
+cadence frames (the previous frame's cadence, or the container's frame
+duration right after a seek) counts as one frame (frame_gap.h). Frame
+timing, dropping and display sync keep using approx_duration. A step over
+missing frames also no longer ends the run of matching durations that
+approx_duration averages, so the frames after a dropped one keep the
+unrounded Matroska duration instead of averaging only the few since it
+(off by up to 1 ms for 16 frames).
+
+Mac harness, host presentation, 23.976 fps MKV with two missing frames
+(estimated-vf-fps range, distinct values): a seek, paused or playing, onto
+the frame before a gap 12.048..23.976 and 101 values before, 23.976 and
+none after; the dropped frame while playing 23.351..23.976 and 64 before,
+23.976 and none after; a pause and resume, and a seek with no gap, didn't
+move it before or after.
+
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -97,6 +97,8 @@ struct frame_info {
+     double pts;
+     double duration;        // PTS difference to next frame
+     double approx_duration; // possibly fixed/smoothed out duration
++    double cadence_duration; // approx_duration with a gap of missing frames
++                             // counted as one frame (estimated-vf-fps)
+     double av_diff;         // A/V diff at time of scheduling
+     int num_vsyncs;         // scheduled vsyncs, if using display-sync
+ };
+diff --git a/player/frame_gap.h b/player/frame_gap.h
+new file mode 100644
+--- /dev/null
++++ b/player/frame_gap.h
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MP_FRAME_GAP_H
++#define MP_FRAME_GAP_H
++
++#include <math.h>
++
++// The duration a frame counts for in the cadence estimate (estimated-vf-fps),
++// when its timestamp step matches none of the frames before it. A step of two
++// or more whole cadence frames (the previous frames' duration, or the
++// container's right after a seek) is frames missing: a decoder that lost one
++// after a seek, a dropped frame, a gap in the timestamps. It counts as one
++// frame, so the estimate, an average over up to 100 frames, doesn't read half
++// the rate for seconds after it. Any other step is a real change and counts
++// as it is.
++static inline double mp_unmatched_frame_duration(double duration,
++                                                 double cadence_duration,
++                                                 double tolerance)
++{
++    if (cadence_duration <= 0 || duration <= 0)
++        return duration;
++    double frames = rint(duration / cadence_duration);
++    if (frames >= 2 && fabs(duration - frames * cadence_duration) < tolerance * frames)
++        return cadence_duration;
++    return duration;
++}
++
++#endif
+diff --git a/player/video.c b/player/video.c
+--- a/player/video.c
++++ b/player/video.c
+@@ -42,6 +42,7 @@
+ #include "video/out/vo.h"
+ 
+ #include "core.h"
++#include "frame_gap.h"
+ #include "command.h"
+ #include "screenshot.h"
+ 
+@@ -664,7 +665,7 @@ double calc_average_frame_duration(struct MPContext *mpctx)
+     double total = 0;
+     int num = 0;
+     for (int n = 0; n < mpctx->num_past_frames; n++) {
+-        double dur = mpctx->past_frames[n].approx_duration;
++        double dur = mpctx->past_frames[n].cadence_duration;
+         if (dur <= 0)
+             continue;
+         total += dur;
+@@ -995,6 +996,11 @@ static void calculate_frame_duration(struct MPContext *mpctx)
+     for (int n = 1; n < mpctx->num_past_frames; n++) {
+         // Eliminate likely outliers using a really dumb heuristic.
+         double dur = mpctx->past_frames[n].duration;
++        // A step over missing frames doesn't end the run: without this, the
++        // frames after a dropped one average only the few since it, and the
++        // Matroska unrounding is off by up to 1 ms for the next 16 frames.
++        if (dur > 0 && mp_unmatched_frame_duration(dur, duration, tolerance) != dur)
++            continue;
+         if (dur <= 0 || fabs(dur - duration) >= tolerance)
+             break;
+         total += dur;
+@@ -1016,6 +1022,15 @@ static void calculate_frame_duration(struct MPContext *mpctx)
+ 
+     mpctx->past_frames[0].duration = duration;
+     mpctx->past_frames[0].approx_duration = approx_duration;
++    // A step that matches no frame before it and is a whole number of the
++    // cadence frames is missing frames, not a slower rate: count it as one
++    // frame in the cadence estimate, or one such step right after a seek
++    // reads as half the rate until 100 frames have passed.
++    double cadence = demux_duration;
++    if (mpctx->num_past_frames > 1 && mpctx->past_frames[1].cadence_duration > 0)
++        cadence = mpctx->past_frames[1].cadence_duration;
++    mpctx->past_frames[0].cadence_duration = num_dur > 0 ? approx_duration
++        : mp_unmatched_frame_duration(approx_duration, cadence, tolerance);
+ 
+     MP_STATS(mpctx, "value %f frame-duration", MPMAX(0, duration));
+     MP_STATS(mpctx, "value %f frame-duration-approx", MPMAX(0, approx_duration));

@@ -30,7 +30,7 @@ struct MPVRenderingOptionsTests {
             == (output == .metal ? "videotoolbox,auto-safe" : "auto-safe"))
 
         #expect(MPVRenderingOptions.hardwareDecodingOptions(.videoToolbox, backend: output.coreValue)["hwdec"] == "videotoolbox")
-        #expect(MPVRenderingOptions.hardwareDecodingOptions(.disabled, backend: output.coreValue) == ["hwdec": "no"])
+        #expect(MPVRenderingOptions.hardwareDecodingOptions(.disabled, backend: output.coreValue)["hwdec"] == "no")
     }
 
     @Test(arguments: MPVPlayerConfiguration.VideoOutput.allCases)
@@ -41,6 +41,19 @@ struct MPVRenderingOptionsTests {
         }
 
         #expect(!MPVOptionOwnership.isManaged("hwdec-threads", deinterlace: .init()))
+    }
+
+    @Test(arguments: MPVPlayerConfiguration.VideoOutput.allCases)
+    func `sample buffer output decodes ahead`(output: MPVPlayerConfiguration.VideoOutput) {
+        for decoding in MPVPlayerConfiguration.HardwareDecoding.allCases {
+            let options = MPVRenderingOptions.hardwareDecodingOptions(decoding.coreValue, backend: output.coreValue)
+            let ahead = output == .sampleBuffer
+            #expect(options["vd-queue-enable"] == (ahead ? "yes" : nil))
+            #expect(options["vd-queue-max-secs"] == (ahead ? "0.35" : nil))
+            #expect(options["vd-queue-max-samples"] == (ahead ? "8" : nil))
+        }
+
+        #expect(!MPVOptionOwnership.isManaged("vd-queue-enable", deinterlace: .init()))
     }
 
     @Test(arguments: MPVRenderingQuality.Preset.allCases)

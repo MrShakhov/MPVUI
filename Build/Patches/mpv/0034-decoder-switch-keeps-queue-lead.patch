@@ -1,0 +1,108 @@
+Subject: [PATCH] video: keep the queue lead across a decoder switch
+
+A decoder switch between software and hardware frames changes the image
+format, and the core waited for the VO to show every frame it had drawn
+before reconfiguring it. With a queue lead that emptied the lead, so the
+first frames after the switch reached the display layer at their deadline
+and missed it (4-6 dropped frames at each return to VideoToolbox, more
+with a longer lead). A VO that keeps what it drew through a reconfig sets
+reconfig_keeps_drawn (vo_avfoundation: its reconfig doesn't flush the
+layer), and the core waits for it only until its queued frame is drawn.
+
+diff --git a/player/video.c b/player/video.c
+--- a/player/video.c
++++ b/player/video.c
+@@ -1185,8 +1185,11 @@ void write_video(struct MPContext *mpctx)
+     // Filter output is different from VO input?
+     struct mp_image_params *p = &mpctx->next_frames[0]->params;
+     if (!vo->params || !mp_image_params_static_equal(p, vo->params)) {
+-        // Changing config deletes the current frame; wait until it's finished.
+-        if (vo_still_displaying(vo)) {
++        // Changing config deletes the current frame; wait until it's finished
++        // (or, if the VO keeps what it drew, until it's drawn: a decoder
++        // switch between software and hardware frames mustn't empty the VO's
++        // queue lead).
++        if (vo_must_wait_for_reconfig(vo)) {
+             vo_request_wakeup_on_done(vo);
+             return;
+         }
+diff --git a/video/out/vo.c b/video/out/vo.c
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -815,12 +815,30 @@ bool vo_still_displaying(struct vo *vo)
+     return res;
+ }
+ 
+-// Make vo issue a wakeup once vo_still_displaying() becomes false.
++// Whether a reconfig must wait: until the frames are shown, or for a VO with
++// reconfig_keeps_drawn only until they are drawn (its queue keeps them).
++static bool must_wait_for_reconfig(struct vo *vo)
++{
++    struct vo_internal *in = vo->in;
++    if (!vo->reconfig_keeps_drawn)
++        return still_displaying(vo);
++    return (in->rendering || in->frame_queued) && in->hasframe;
++}
++
++bool vo_must_wait_for_reconfig(struct vo *vo)
++{
++    mp_mutex_lock(&vo->in->lock);
++    bool res = must_wait_for_reconfig(vo);
++    mp_mutex_unlock(&vo->in->lock);
++    return res;
++}
++
++// Make vo issue a wakeup once vo_must_wait_for_reconfig() becomes false.
+ void vo_request_wakeup_on_done(struct vo *vo)
+ {
+     struct vo_internal *in = vo->in;
+     mp_mutex_lock(&vo->in->lock);
+-    if (still_displaying(vo)) {
++    if (must_wait_for_reconfig(vo)) {
+         in->wakeup_on_done = true;
+     } else {
+         wakeup_core(vo);
+@@ -1168,7 +1186,8 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+         if ((!working && !in->rendering && !in->frame_queued) && in->wakeup_on_done) {
+             // At this point we know VO is going to sleep
+             int64_t frame_end = get_current_frame_end(vo);
+-            if (frame_end >= 0)
++            // A VO that keeps what it drew needn't wait for it to be shown.
++            if (frame_end >= 0 && !vo->reconfig_keeps_drawn)
+                 wakeup_core_after = frame_end;
+             wakeup_on_done = true;
+             in->wakeup_on_done = false;
+diff --git a/video/out/vo.h b/video/out/vo.h
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -482,6 +482,10 @@ struct vo_driver {
+ 
+ struct vo {
+     const struct vo_driver *driver;
++    // Set by the driver in preinit: a reconfig keeps the frames it has drawn
++    // presented (they are in its own queue), so a reconfig waits only for the
++    // frames not drawn yet, not until the last drawn one has been shown.
++    bool reconfig_keeps_drawn;
+     struct mp_log *log; // Using e.g. "[vo/vdpau]" as prefix
+     void *priv;
+     struct mpv_global *global;
+@@ -554,6 +558,7 @@ bool vo_is_visible(struct vo *vo);
+ void vo_queue_frame(struct vo *vo, struct vo_frame *frame);
+ void vo_wait_frame(struct vo *vo);
+ bool vo_still_displaying(struct vo *vo);
++bool vo_must_wait_for_reconfig(struct vo *vo);
+ void vo_request_wakeup_on_done(struct vo *vo);
+ bool vo_has_frame(struct vo *vo);
+ void vo_redraw(struct vo *vo);
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -3206,6 +3206,8 @@ static int preinit(struct vo *vo)
+         return -1;
+     }
+     p->presentation_host = p->opts->presentation == AVF_PRESENTATION_HOST;
++    // reconfig() doesn't flush the display layer: enqueued samples stay.
++    vo->reconfig_keeps_drawn = true;
+     reset_media_timing(p);
+     CMTimebaseSetTime(p->timebase, cm_time_from_ns(p->presentation_host ? mp_time_ns() : 0));
+     CMTimebaseSetRate(p->timebase, p->presentation_host ? 1.0 : 0.0);

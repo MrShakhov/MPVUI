@@ -70,6 +70,7 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
                 "--include=video/out/avfoundation_color_math.h",
                 "--include=video/out/vo_avfoundation.m",
                 "--include=video/out/avfoundation_hdr10plus.h",
+                "--include=video/out/vo_pause_clock.h",
                 str(root / patch["path"]),
             ],
             cwd=work,

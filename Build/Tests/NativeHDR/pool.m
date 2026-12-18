@@ -14,7 +14,7 @@ struct options {
     int queue_lead_ms;
 };
 struct priv {
-    bool playback_paused, presentation_host;
+    bool playback_paused, presentation_host, host_replace_paused;
     int64_t next_present_host_ns, pool_frame_duration_ns;
     struct options *opts;
 };
@@ -137,10 +137,39 @@ int main(void) {
         assert(avf_presentation_pool_limit(1000, 1, false) == AVF_POOL_MAX_BUFFERS - 1);
         assert(avf_presentation_pool_limit(1000, 1, true) == AVF_POOL_MAX_BUFFERS);
         assert(avf_presentation_pool_limit(0, p.pool_frame_duration_ns, false) == 7);
+
+        // In host presentation a frame replacing the paused picture (a paused
+        // seek) waits briefly for a buffer, as a paused redraw does, while a
+        // frame whose deadline has passed doesn't wait.
+        CVPixelBufferPoolRef host_pool = NULL;
+        assert(CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &host_pool) == kCVReturnSuccess);
+        p.playback_paused = true;
+        p.presentation_host = true;
+        p.pool_frame_duration_ns = 0;
+        int host_limit = avf_presentation_pool_limit(opts.queue_lead_ms, 0, true);
+        CVPixelBufferRef host_held[AVF_POOL_MAX_BUFFERS] = {0};
+        for (int i = 0; i < host_limit; i++)
+            assert(avf_pool_get_buffer_for_frame(&vo, host_pool, &reserve_pool, &host_held[i]) == kCVReturnSuccess);
+        p.next_present_host_ns = mp_time_ns();
+        assert(avf_pool_get_buffer_for_frame(&vo, host_pool, &reserve_pool, &extra) == kCVReturnWouldExceedAllocationThreshold);
+        assert(extra == NULL);
+        CVPixelBufferRef replaced = host_held[0];
+        dispatch_group_enter(released);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, MP_TIME_MS_TO_NS(5)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+          CVPixelBufferRelease(replaced);
+          dispatch_group_leave(released);
+        });
+        p.host_replace_paused = true;
+        assert(avf_pool_get_buffer_for_frame(&vo, host_pool, &reserve_pool, &host_held[0]) == kCVReturnSuccess);
+        dispatch_group_wait(released, DISPATCH_TIME_FOREVER);
+        for (int i = 0; i < host_limit; i++)
+            CVPixelBufferRelease(host_held[i]);
+        CVPixelBufferPoolRelease(host_pool);
+
         dispatch_release(released);
         CVPixelBufferPoolRelease(reserve_pool);
         CVPixelBufferPoolRelease(pool);
-        puts("Pixel-buffer pool: high-rate capacity, bounded retry, pause reserve, deadlines and teardown passed");
+        puts("Pixel-buffer pool: high-rate capacity, bounded retry, pause reserve, paused host replacement, deadlines and teardown passed");
     }
     return 0;
 }

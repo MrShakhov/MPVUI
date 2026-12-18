@@ -1,0 +1,205 @@
+Subject: [PATCH] avfoundation: keep the paused picture until a frame
+ replaces it
+
+A reset (a seek or a new file) while paused flushed the display layer.
+The layer shows frames ahead of its stopped timebase, so the flush dropped
+the image on screen, and the layer stayed empty until the seek's first
+frame: a black flash of up to ~170 ms on an Apple TV. Now a paused reset
+only marks the flush as pending: the next frame's paused replacement
+flushes and enqueues together, a resume before it flushes first, and
+redraws in between are skipped (they would draw mpv's current frame, from
+before the seek).
+
+The OSD layer with nothing to show gets no sample while it holds no
+content, and clearing content removes the layer's image. Before, a 2x2
+transparent placeholder sample was enqueued with display-immediately and
+stretched over the layer.
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -188,6 +188,14 @@ static double avf_servo_rate(int64_t error_ns, double nominal_rate,
+     bool osd_needs_enqueue;
+     bool osd_cache_valid;
+     bool osd_clear_pending;
++    // The OSD layer may show or hold subtitle content (a content sample was
++    // enqueued since it was last cleared). With none, an empty OSD needs no
++    // sample at all.
++    bool osd_layer_has_content;
++    bool osd_sample_has_content; // the sample being built
++    // A seek or new file while paused: the layers keep the picture on screen
++    // until the next frame replaces it, or until playback resumes first.
++    bool reset_flush_pending;
+ 
+     // Track dirty rect per IOSurface; recycled pool buffers retain pixels,
+     // with this code as sole writer. Clear touched rows only. CFRetain pins
+@@ -1226,8 +1234,6 @@ static void report_presentation_diagnostics(struct vo *vo)
+     p->diag_drift_peak_ns = 0;
+ }
+ 
+-
+-
+ static AVBufferRef *create_videotoolbox_device_ref(struct vo *vo)
+ {
+     AVBufferRef *device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VIDEOTOOLBOX);
+@@ -2569,20 +2575,24 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
+                         (!inline_osd || !p->osd_needs_enqueue)))
+         return NULL;
+ 
++    // Nothing to show needs no sample while the layer holds no content: no
++    // placeholder image, so the layer's image doesn't change at all. Content
++    // to remove gets one transparent sample at this frame's time.
++    bool content = inline_osd && p->has_subtitle && p->cachedSubtitleBuffer;
++    if (!content && !p->osd_layer_has_content) {
++        p->osd_needs_enqueue = false;
++        p->osd_clear_pending = false;
++        return NULL;
++    }
++
+     if (needed)
+         *needed = true;
++    p->osd_sample_has_content = content;
+ 
+-    if (!inline_osd || (p->osd_clear_pending && !p->has_subtitle))
++    if (!content)
+         return create_transparent_osd_sample(vo, media_pts_ns);
+ 
+-    CVPixelBufferRef pixbuf = NULL;
+-    if (p->has_subtitle && p->cachedSubtitleBuffer) {
+-        pixbuf = CVPixelBufferRetain(p->cachedSubtitleBuffer);
+-    } else {
+-        pixbuf = create_empty_osd_pixel_buffer(vo);
+-    }
+-    if (!pixbuf)
+-        return NULL;
++    CVPixelBufferRef pixbuf = CVPixelBufferRetain(p->cachedSubtitleBuffer);
+ 
+     CMSampleBufferRef buf = create_osd_image_sample(vo, pixbuf, media_pts_ns);
+     CVPixelBufferRelease(pixbuf);
+@@ -2595,19 +2605,25 @@ static void clear_osd_display_image(struct vo *vo)
+     if (!p->osdLayer)
+         return;
+ 
+-    // Redraw may flush the queue again while paused. Retain a pending clear
+-    // until a sample accompanying the next video frame has been enqueued.
+-    p->osd_clear_pending = true;
+-    sample_buffer_renderer_flush(p->osdLayer, false);
+-    CMSampleBufferRef buf = create_transparent_osd_sample(vo, 0);
+-    if (!buf)
++    // Content goes with its image; an empty layer only drops what is queued
++    // (nothing visible). No placeholder sample either way: a 2x2 one stretched
++    // over the layer and shown at once replaced the image for a while.
++    bool had_content = p->osd_layer_has_content;
++    sample_buffer_renderer_flush(p->osdLayer, had_content);
++    p->osd_layer_has_content = false;
++    p->osd_clear_pending = false;
++}
++
++// The flush a reset while paused put off: playback resumes before the next
++// frame, so the queued frames from before the reset must not play.
++static void flush_pending_reset(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->reset_flush_pending)
+         return;
+-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(buf, true);
+-    if (attachments && CFArrayGetCount(attachments))
+-        CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0),
+-            kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+-    sample_buffer_renderer_enqueue(p->osdLayer, buf);
+-    CFRelease(buf);
++    p->reset_flush_pending = false;
++    sample_buffer_renderer_flush(p->displayLayer, false);
++    clear_osd_display_image(vo);
+ }
+ 
+ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
+@@ -3309,6 +3325,8 @@ static int preinit(struct vo *vo)
+         }
+         p->osdLayer = [osd retain];
+         p->osd_clear_pending = true;
++        // The host's layer may still show an earlier player's subtitles.
++        p->osd_layer_has_content = true;
+     }
+     if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault,
+             CMClockGetHostTimeClock(), &p->timebase) != noErr || !p->timebase) {
+@@ -3711,7 +3729,9 @@ static void flip_page(struct vo *vo)
+     report_presentation_diagnostics(vo);
+ 
+     if (p->next_image) {
+-        if ((p->playback_paused && !p->presentation_host) || p->host_replace_paused) {
++        if ((p->playback_paused && !p->presentation_host) || p->host_replace_paused ||
++            p->reset_flush_pending)
++        {
+             // Retire future samples before readiness check: rate-zero queue
+             // cannot drain. Replace equal-PTS image without blanking.
+             sample_buffer_renderer_flush(p->displayLayer, false);
+@@ -3756,6 +3776,7 @@ static void flip_page(struct vo *vo)
+                 if (osd_enqueued) {
+                     p->osd_needs_enqueue = false;
+                     p->osd_clear_pending = false;
++                    p->osd_layer_has_content = p->osd_sample_has_content;
+                     // Lead from OSD/video enqueue to intended presentation,
+                     // same clock.
+                     int64_t lead = p->next_present_host_ns - mp_time_ns();
+@@ -3769,6 +3790,8 @@ static void flip_page(struct vo *vo)
+             }
+ 
+             bool video_enqueued = enqueue_video_sample(vo, video_buf);
++            if (video_enqueued)
++                p->reset_flush_pending = false;
+             if (video_enqueued && p->presentation_host) {
+                 if (p->host_replace_paused)
+                     host_clear_enqueued(p);
+@@ -3825,7 +3848,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+ 
+     mp_image_unrefp(&p->next_image);
+ 
+-    if (!frame->current || (frame->repeat && !frame->redraw)) {
++    // A redraw (pts 0) while a reset is pending would draw mpv's current frame,
++    // from before the seek and up to the queue lead later than the picture on
++    // screen. The picture stays until the seek's first frame.
++    bool redraw_during_reset = p->reset_flush_pending && frame->still && frame->pts <= 0;
++    if (!frame->current || (frame->repeat && !frame->redraw) || redraw_during_reset) {
+         p->next_pts = MP_NOPTS_VALUE;
+         p->next_present_host_ns = mp_time_ns();
+         p->next_sample_pts_ns = mp_pause_clock_time(&frame->pause_clock, mp_time_ns());
+@@ -3930,6 +3957,7 @@ static void uninit(struct vo *vo)
+     report_osd_perf(vo);
+ 
+     mp_image_unrefp(&p->next_image);
++    p->reset_flush_pending = false;
+     sample_buffer_renderer_flush(p->displayLayer, true);
+     clear_osd_display_image(vo);
+ 
+@@ -4028,8 +4056,19 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         reset_media_timing(p);
+         p->playback_paused = was_paused;
+         p->timebase_paused = was_paused;
+-        sample_buffer_renderer_flush(p->displayLayer, false);
+-        clear_osd_display_image(vo);
++        // While paused the layers keep the picture until the next frame
++        // replaces it (flush and enqueue together). Flushing here dropped the
++        // image on screen when its time was past the stopped timebase (the
++        // layer shows frames ahead of it), and the layer stayed empty until
++        // the seek's frame: a black flash.
++        bool paused_now = p->presentation_host ? p->host_clock.paused : was_paused;
++        if (paused_now) {
++            p->reset_flush_pending = true;
++        } else {
++            p->reset_flush_pending = false;
++            sample_buffer_renderer_flush(p->displayLayer, false);
++            clear_osd_display_image(vo);
++        }
+         if (p->presentation_host && p->timebase) {
+             // The timebase keeps following the pause clock: moving it here
+             // would race the asynchronous flush and briefly show flushed
+@@ -4061,6 +4100,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     case VOCTRL_PAUSE:
+     case VOCTRL_RESUME: {
+         bool paused = request == VOCTRL_PAUSE;
++        if (!paused)
++            flush_pending_reset(vo);
+         if (!p->presentation_host)
+             set_media_timebase_paused(vo, paused);
+         else if (data)
