@@ -1,11 +1,14 @@
 #import <CoreVideo/CoreVideo.h>
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <libavutil/frame.h>
 #include <libplacebo/colorspace.h>
+#include "avfoundation_color.h"
 
 // Minimal storage for the fields read by the exact production validation gate.
 enum { IMGFMT_VIDEOTOOLBOX = 1 };
@@ -47,6 +50,32 @@ static void record_log(bool info, const char *format, ...) {
 #define MP_ERR(vo, ...) record_log(false, __VA_ARGS__)
 #define MP_VERBOSE(vo, ...) record_log(false, __VA_ARGS__)
 #include "native_dovi_validation.h"
+
+static CVPixelBufferRef raced;
+static atomic_bool stop_replacing;
+
+// Another thread replacing the values while the gate reads them, as the
+// display layer's thread changes the attachments of a buffer it holds: a
+// value read without a reference of its own is freed under the reader.
+static void *replace_values(void *unused) {
+    (void)unused;
+    for (int64_t i = 0; !atomic_load(&stop_replacing); i++) {
+        uint8_t bytes[64];
+        memset(bytes, (int)(i & 0xff) | 1, sizeof(bytes));
+        CFDataRef rpu = CFDataCreate(NULL, bytes, sizeof(bytes));
+        CVBufferSetAttachment(raced, CFSTR("DolbyVisionRPUData"), rpu, kCVAttachmentMode_ShouldPropagate);
+        CFRelease(rpu);
+        // Values too large for a tagged pointer are allocated objects.
+        int64_t large = INT64_MAX - i;
+        CFNumberRef profile = CFNumberCreate(NULL, kCFNumberSInt64Type, &large);
+        CVBufferSetAttachment(raced, CFSTR("MPVUI.NativeDolbyVisionSessionProfile"), profile,
+                              kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(raced, CFSTR("MPVUI.NativeDolbyVisionSessionCompatibility"), profile,
+                              kCVAttachmentMode_ShouldPropagate);
+        CFRelease(profile);
+    }
+    return NULL;
+}
 
 int main(void) {
     @autoreleasepool {
@@ -109,7 +138,22 @@ int main(void) {
             assert(info_count == before + 1);
         }
         CVPixelBufferRelease(buffer);
-        puts("Native DV frame gate: residual/RPU/software rejection, conversion opt-in, ordinary-frame clearing and log deduplication "
-             "passed");
+
+        // The gate reads every value through a reference of its own.
+        assert(CVPixelBufferCreate(NULL, 16, 8, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, NULL, &raced) ==
+               kCVReturnSuccess);
+        CVBufferSetAttachment(raced, CFSTR("MPVUI.NativeDolbyVisionSession"), kCFBooleanTrue, kCVAttachmentMode_ShouldPropagate);
+        options.native_dovi_profile7 = 0;
+        frame.num_ff_side_data = 1;
+        side_data.type = AV_FRAME_DATA_DOVI_RPU_BUFFER;
+        pthread_t writer;
+        assert(pthread_create(&writer, NULL, replace_values, NULL) == 0);
+        for (int i = 0; i < 200000; i++)
+            validate_native_dovi_frame(&vo, &frame, raced);
+        atomic_store(&stop_replacing, true);
+        pthread_join(writer, NULL);
+        CVPixelBufferRelease(raced);
+        puts("Native DV frame gate: residual/RPU/software rejection, conversion opt-in, ordinary-frame clearing, log deduplication "
+             "and reads while another thread replaces the values passed");
     }
 }
