@@ -46,6 +46,7 @@ class ScheduledPauseTests(unittest.TestCase):
             )
             result = self.run_checked([str(binary)])
             self.assertIn("Scheduled pause: halfway through the last frame, past and implausible deadlines, and its report passed", result.stdout)
+            self.assertIn("Playback time after a frame step: the stepped frame unless the VO presents on the pause clock passed", result.stdout)
 
 
 if __name__ == "__main__":

@@ -12,9 +12,12 @@ the others at the time it reports.
   pauses at once. A seek or a new file while paused ends the report: the
   picture is no longer the stop's frame.
 - video-pts-on-screen: the presentation time of the video frame on screen,
-  the latest queued frame at or before time-pos. time-pos with video now
+  the latest queued frame at or before time-pos. With a VO that presents
+  frames on the pause clock (scheduled_resume), time-pos with video now
   reports the frame on screen, not the last frame queued, which ran ahead
-  by up to the VO's queue lead, and a pause updates it at once.
+  by up to the VO's queue lead, and a pause updates it at once. Other VOs
+  show every queued frame at its deadline, paused or not, so time-pos stays
+  the last frame queued: after a frame step, the stepped frame.
 - The core picks the frame a pause shows (the scheduled stop's, or the one
   on screen) and hands it to the VO with the pause clock
   (vo_set_paused_showing()).
@@ -127,7 +130,7 @@ diff --git a/player/pause_stop.h b/player/pause_stop.h
 new file mode 100644
 --- /dev/null
 +++ b/player/pause_stop.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,92 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -174,6 +177,25 @@ new file mode 100644
 +        return false;
 +    *at = stop;
 +    return true;
++}
++
++// How far the playback time runs ahead of the picture, which time-pos
++// subtracts to report the frame on screen: the last frame queued is due at
++// `frame_clock` on the pause clock (0: no such frame), which reads
++// `clock_now` now. Only a VO that presents frames on the pause clock
++// (vo->scheduled_resume: vo_avfoundation, up to its queue lead ahead) holds a
++// queued frame back, and while paused it stays unshown. Other VOs show every
++// queued frame at its deadline, paused or not, so the playback time is that
++// frame's: with a frame step, which pauses as soon as its frame is queued,
++// the stepped frame.
++static inline int64_t mp_playback_ahead_of_picture(bool presents_on_pause_clock,
++                                                   int64_t frame_clock,
++                                                   int64_t clock_now)
++{
++    if (!presents_on_pause_clock || !frame_clock)
++        return 0;
++    int64_t ahead = frame_clock - clock_now;
++    return ahead > 0 && ahead < 1000000000 ? ahead : 0;
 +}
 +
 +// A user pause waiting for the last frame queued at its press: the core plays
@@ -389,23 +411,22 @@ diff --git a/player/playloop.c b/player/playloop.c
      mp_wakeup_core(mpctx);
  
      switch (type) {
-@@ -1199,6 +1317,15 @@ static void handle_playback_time(struct MPContext *mpctx)
+@@ -1199,6 +1317,14 @@ static void handle_playback_time(struct MPContext *mpctx)
          mpctx->video_status < STATUS_EOF)
      {
          mpctx->playback_pts = mpctx->video_pts;
-+        // Frames go to the VO up to its queue lead before they are shown:
-+        // report the frame on screen. The pause clock stands still while
-+        // paused or waiting for a scheduled start.
-+        if (mpctx->video_pts_clock_ns && mpctx->playback_pts != MP_NOPTS_VALUE) {
-+            int64_t ahead = mpctx->video_pts_clock_ns -
-+                mp_pause_clock_time(&mpctx->pause_clock, mp_time_ns());
-+            if (ahead > 0 && ahead < MP_TIME_S_TO_NS(1))
-+                mpctx->playback_pts -= ahead / 1e9 * mpctx->video_speed;
++        // Report the frame on screen (pause_stop.h).
++        if (mpctx->playback_pts != MP_NOPTS_VALUE) {
++            int64_t ahead = mp_playback_ahead_of_picture(
++                mpctx->video_out && mpctx->video_out->scheduled_resume,
++                mpctx->video_pts_clock_ns,
++                mp_pause_clock_time(&mpctx->pause_clock, mp_time_ns()));
++            mpctx->playback_pts -= ahead / 1e9 * mpctx->video_speed;
 +        }
      } else if (mpctx->audio_status >= STATUS_PLAYING &&
                 mpctx->audio_status < STATUS_EOF)
      {
-@@ -1356,6 +1483,7 @@ void run_playloop(struct MPContext *mpctx)
+@@ -1356,6 +1482,7 @@ void run_playloop(struct MPContext *mpctx)
      if (mpctx->lavfi && mp_filter_has_failed(mpctx->lavfi))
          mpctx->stop_play = AT_END_OF_FILE;
  

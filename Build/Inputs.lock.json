@@ -1350,7 +1350,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "10393d23d285e0defc6995f13b7d2889e3edf105cdda3dd6c838909328dd8c19"
+          "sha256": "c63d0583a00fb94f042d5a846454bab71460f7a0e1989b046cffbb0691cdbfee"
         },
         {
           "id": "0039-avfoundation-copy-buffer-attachments",

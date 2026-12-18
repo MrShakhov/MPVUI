@@ -36,6 +36,21 @@ int main(void) {
     // A seek or a new file while paused: the picture is no longer the stop's.
     mp_pause_stop_restart(&s);
     assert(!mp_pause_stop_reports(&s, true));
+
+    // time-pos after a frame step on a paused player: the step resumes the
+    // pause clock, queues the next frame due a frame later and pauses at
+    // once, so the clock stands still 41.7 ms before that frame's time.
+    int64_t stepped = 5000 * MS + 41708333, stopped = 5000 * MS;
+    // A VO that shows each frame at its deadline (null, gpu) shows the
+    // stepped frame: nothing to subtract, time-pos is the stepped frame's.
+    assert(mp_playback_ahead_of_picture(false, stepped, stopped) == 0);
+    // One that presents on the pause clock keeps it back while paused.
+    assert(mp_playback_ahead_of_picture(true, stepped, stopped) == 41708333);
+    // No frame queued, one already due, or an implausible time: nothing.
+    assert(mp_playback_ahead_of_picture(true, 0, stopped) == 0);
+    assert(mp_playback_ahead_of_picture(true, stopped - MS, stopped) == 0);
+    assert(mp_playback_ahead_of_picture(true, stopped + 1000 * MS, stopped) == 0);
     puts("Scheduled pause: halfway through the last frame, past and implausible deadlines, and its report passed");
+    puts("Playback time after a frame step: the stepped frame unless the VO presents on the pause clock passed");
     return 0;
 }
