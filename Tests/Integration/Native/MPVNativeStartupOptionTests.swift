@@ -36,6 +36,8 @@ struct MPVNativeStartupOptionTests {
         ("vd-queue-enable", "yes"),
         ("vd-queue-max-secs", "0.35"),
         ("vd-queue-max-samples", "8"),
+        ("audio-prepare-paused", "yes"),
+        ("unpause-host-time", "0"),
         ("cache", "auto"),
         ("cache-secs", "10"),
         ("cache-pause", "yes"),

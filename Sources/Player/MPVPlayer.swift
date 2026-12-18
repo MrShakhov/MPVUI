@@ -344,6 +344,34 @@ public final class MPVPlayer {
         engine?.play()
     }
 
+    /// Whether a paused load or seek prepares the audio output to start at any host time
+    /// before it counts as ready (mpv's `audio-prepare-paused`): ``isPlaybackReady`` and
+    /// the end of seeking then mean ``play(atHostTime:)`` can start passthrough audio on
+    /// time too. Off by default; applies from the next load or seek.
+    public func setPreparesStartWhilePaused(_ prepares: Bool) {
+        setProperty("audio-prepare-paused", to: prepares ? "yes" : "no")
+    }
+
+    /// Starts playback so that output begins at a host clock time, in nanoseconds of
+    /// `CMClockGetHostTimeClock()`, where the outputs support it (tvOS host presentation),
+    /// otherwise at once. The time should be at least the video queue lead ahead.
+    public func play(atHostTime hostNanoseconds: UInt64) {
+        if isUsingExternalPlayback {
+            storedExternalPlayback?.setPlaying(true)
+            return
+        }
+
+        engine?.play(atHostTime: hostNanoseconds)
+    }
+
+    /// The audio position heard now, with the host clock time it was read at, in nanoseconds of
+    /// `CMClockGetHostTimeClock()`. `nil` with external playback or while no audio plays.
+    public func audioPositionReading() async -> (position: Duration, hostNanoseconds: UInt64)? {
+        guard !isUsingExternalPlayback else { return nil }
+
+        return await engine?.audioPositionReading()
+    }
+
     /// Pauses playback.
     public func pause() {
         if isUsingExternalPlayback {

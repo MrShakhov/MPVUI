@@ -22,16 +22,15 @@ class VOPauseClockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="mpvui-pause-clock-") as directory:
             work = Path(directory)
             env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(work.parent))
-            self.run_checked(
-                [
-                    "git",
-                    "apply",
-                    "--include=video/out/vo_pause_clock.h",
-                    str(ROOT / "Build/Patches/mpv/0035-avfoundation-host-queue-lead-and-pause-timebase.patch"),
-                ],
-                cwd=work,
-                env=env,
-            )
+            for patch in [
+                "0035-avfoundation-host-queue-lead-and-pause-timebase.patch",
+                "0037-avfoundation-start-at-host-time.patch",
+            ]:
+                self.run_checked(
+                    ["git", "apply", "--include=video/out/vo_pause_clock.h", str(ROOT / "Build/Patches/mpv" / patch)],
+                    cwd=work,
+                    env=env,
+                )
             binary = work / "pause_clock"
             self.run_checked(
                 [
@@ -49,7 +48,7 @@ class VOPauseClockTests(unittest.TestCase):
                 ],
             )
             result = self.run_checked([str(binary)])
-            self.assertIn("seek while paused and pause before reset passed", result.stdout)
+            self.assertIn("seek while paused, pause before reset and scheduled resume passed", result.stdout)
 
 
 if __name__ == "__main__":

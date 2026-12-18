@@ -1,0 +1,1859 @@
+Subject: [PATCH] avfoundation: start playback at a host time
+ (unpause-host-time, audio-prepare-paused)
+
+For coordinated playback (SharePlay through AVDelegatingPlaybackCoordinator),
+where every device starts at one host time.
+
+unpause-host-time: set to a host clock time in ns (CMClockGetHostTimeClock,
+mpv's raw clock on Apple platforms) before unpausing, it makes that
+unpause start the outputs at that time instead of now. It is used once.
+The core unpauses at once, so frames are queued with the VO's lead; the
+audio output reports the wait as delay, so video timed to audio starts
+with it; the VO's pause clock resumes at the start time (vo_pause_clock.h).
+Only when the outputs can (ao_can_start_at_host_time(), the VO's
+scheduled_resume); otherwise, or for a time already past or more than
+10 s ahead, the unpause happens now with a warning naming why.
+
+- vo_avfoundation: host presentation anchors the layers' timebase at once
+  so that it reaches the paused time at the start time, as AVPlayer's own
+  host-time starts do: the render server learns the start in advance
+  instead of evicting the frames due right after it (2-10 per resume on an
+  Apple TV). Media presentation (iOS) anchors at each frame's deadline,
+  and after a scheduled resume the core's deadlines begin at its time.
+- ao_avfoundation, PCM: setRate:time:atHostTime: on its synchronizer, warm
+  (resume) or cold (a first start enqueues from the start position).
+- ao_avfoundation, passthrough (AC3/E-AC3 through an AVPlayer and a
+  resource loader): setRate:time:atHostTime: on the player. With a host
+  time AVPlayer doesn't ensure that media data is loaded (AVPlayer.h), so
+  before a start the output feeds twice the steady lead and keeps feeding
+  while the start waits. [AVPlayerItem currentTime] is read off the
+  resource loader's queue, where it blocked on the item's lock.
+- audio-prepare-paused: a paused restart (a new file or a seek) lets the
+  audio output prepare so that the unpause can start at any host time, and
+  playback-restart waits for it: "ready" then means "can start at a
+  scheduled time" (buffer.c ao_start_prepared(), AOCONTROL_PREPARE_PAUSED,
+  ao_prepare_done()). A passthrough item primes, waits for ReadyToPlay and
+  prerolls (ao_avfoundation_preroll.h); a player that parks before
+  ReadyToPlay gets the startup seek after 2.5 s, and after 5 s (or 2 s of
+  preroll, or an interrupted preroll) the output falls back to PCM through
+  the existing reload. Audio that begins after the video's first frame
+  starts (paused) and prepares at the restart, and the unpause schedules it
+  that long after the video's start (player/audio_start_lag.h). If the
+  output can't start at a host time then (an unfinished preroll), it stays
+  paused through the unpause and the core starts it when the video gets
+  there, as without the option. Off by default.
+- Start check: 100 ms after a host start the output reads its clock. A
+  passthrough start still at rate 0 may be in progress (a first rate change
+  activates the player's audio session and can rebuild its pipeline), and
+  a start issued meanwhile interrupted it, so the output reads the clock
+  again every 10 ms until it moves. Its clock can't tell how late it
+  started: a host time in the past anchors the timebase as if it had run
+  since then (AVPlayer.h), and on tvOS a late start is anchored at the
+  missed host time. So a start is in step only if it moved within 150 ms
+  of its host time and its clock reads within 150 ms of the timeline;
+  otherwise it is started once more on its timeline, now, from the media
+  time the timeline stands at. A start that never moves is started again
+  the same way 2 s after its host time, warm starts included; the startup
+  watchdog also covers a cold one. Anomalies are logged as warnings, routine steps
+  at verbose.
+
+Apple TV 4K (1st generation) and iPhone 12 in a SharePlay group, AC3
+passthrough: every start, the next episode included, began at the host
+time, the devices 0-2 ms apart; 0 missed warm starts in 28 with the feed
+(1 in 10 without it); with the start delayed by test hooks (300 ms) 12 of
+12 warm and 1 cold late starts were detected and restarted within the
+check's 100 ms step, 24 ms off the group afterwards.
+
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -36,6 +36,11 @@ enum aocontrol {
+     AOCONTROL_UPDATE_STREAM_TITLE,
+     // struct mpv_node*: native renderer eligibility and route observations.
+     AOCONTROL_GET_SPATIAL_STATUS,
++    // Whether the next unpause can start at ao->scheduled_start_ns (no arg).
++    AOCONTROL_CAN_START_AT_HOST_TIME,
++    // Prepare a paused start (see ao_start_prepared()); CONTROL_TRUE if the
++    // driver will call ao_prepare_done().
++    AOCONTROL_PREPARE_PAUSED,
+ };
+ 
+ // If set, then the queued audio data is the last. Note that after a while, new
+@@ -102,7 +107,11 @@ void ao_set_gain(struct ao *ao, float gain);
+ double ao_get_delay(struct ao *ao);
+ void ao_reset(struct ao *ao);
+ void ao_start(struct ao *ao);
++void ao_start_prepared(struct ao *ao, bool prepare);
++bool ao_is_preparing(struct ao *ao);
+ void ao_set_paused(struct ao *ao, bool paused, bool eof);
++void ao_set_paused_at(struct ao *ao, bool paused, bool eof, int64_t start_at_ns);
++bool ao_can_start_at_host_time(struct ao *ao);
+ void ao_drain(struct ao *ao);
+ bool ao_is_playing(struct ao *ao);
+ struct mp_async_queue;
+@@ -113,6 +122,9 @@ void ao_request_pcm_fallback(struct ao *ao);
+ // Opt-in, thread-safe pull AO clock; cannot revive reset playback.
+ void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
+                                double clock_rate, bool playing);
++// A preparation that AOCONTROL_PREPARE_PAUSED accepted has finished: the
++// paused output can start at any host time. Thread-safe.
++void ao_prepare_done(struct ao *ao);
+ void ao_hotplug_event(struct ao *ao);
+ 
+ struct ao_hotplug;
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -18,6 +18,8 @@
+ #include "ao.h"
+ #include "audio/format.h"
+ #include "audio/out/ao_avfoundation_iec.h"
++#include "audio/out/ao_avfoundation_preroll.h"
++#include "audio/out/ao_avfoundation_start.h"
+ #include "audio/out/ao_coreaudio_chmap.h"
+ #include "audio/out/ao_coreaudio_utils.h"
+ #include "common/common.h"
+@@ -56,6 +58,33 @@ - (instancetype)initWithAO:(struct ao*)_ao;
+ - (void)invalidate;
+ @end
+ 
++// prerollAtRate:'s result, set by its completion on any thread and read on
++// p->queue; outlives the AO if the completion comes late.
++@interface AVPPrerollResult : NSObject {
++@public
++    _Atomic int result; // 0 pending, 1 finished, 2 interrupted
++}
++@end
++
++@implementation AVPPrerollResult
++@end
++
++// [AVPlayerItem currentTime] can block on the item's lock, which the item
++// holds while it waits for our resource loader, whose delegate queue is
++// p->queue: calling it there stalls both until a timeout (~5 s, Mac,
++// 2026-12-17). So it is read off p->queue, and p->queue only reads the
++// latest difference to the timebase.
++@interface AVPPositionProbe : NSObject {
++@public
++    _Atomic int64_t lead_ns; // currentTime - timebase time
++    _Atomic bool valid;
++    _Atomic bool pending;
++}
++@end
++
++@implementation AVPPositionProbe
++@end
++
+ struct priv {
+     // PCM sink
+     AVSampleBufferAudioRenderer *renderer;
+@@ -143,6 +172,22 @@ - (void)invalidate;
+     // so stop timer from repeatedly checking exceeded bound.
+     bool feed_enabled;
+     double opt_max_lookahead;
++
++    // Start at a host time (unpause-host-time), on p->queue: the synchronizer
++    // (PCM) or the item (passthrough) reaches start.media_ns at start.at_ns.
++    struct avf_scheduled_start start;
++    uint64_t start_generation;
++    dispatch_source_t start_check_timer;
++    const char *start_kind;            // how it was started, for logs
++    bool start_is_restart;             // a start again on its timeline
++    bool start_waiting;                // missed: waiting for the player to move
++    int64_t start_still_ns;            // last time it was seen at rate 0
++
++    // audio-prepare-paused (passthrough): the paused item's preroll.
++    struct avf_preroll preroll;
++    AVPPrerollResult *preroll_result;
++    AVPPositionProbe *position_probe; // one per item
++    int64_t position_probe_ns;
+ };
+ 
+ // Eligibility only: Apple still honors the user's Off/Fixed/Head Tracked choice.
+@@ -190,6 +235,13 @@ static AVAudioSpatializationFormats spatial_formats(struct priv *p)
+ // Bounded Dolby items may park ~98ms before ES end without notification.
+ // Settle only fully delivered narrow tail; larger/startup stalls recover PCM.
+ #define AVP_EOF_TAIL_NS MP_TIME_MS_TO_NS(100)
++#define AVF_START_CHECK_NS MP_TIME_MS_TO_NS(100) // when a host start is checked
++// A start off its timeline by more than this is corrected: Swiftfin's
++// residual threshold (StartMeasurement.correctionThreshold, GroupDriftWatch).
++#define AVF_START_RESIDUAL_NS MP_TIME_MS_TO_NS(150)
++// How often a missed start is read again until it moves: the resolution of
++// when it was seen moving, well under the residual threshold.
++#define AVF_START_POLL_NS MP_TIME_MS_TO_NS(10)
+ #define AVP_EOF_SETTLE_NS MP_TIME_MS_TO_NS(250)
+ // ES lead byte budget: legal E-AC-3 maximum 6.144 Mb/s = 768 KiB/s.
+ #define AVP_ES_LEAD_BYTES_PER_S (768 * 1024)
+@@ -197,6 +249,8 @@ static AVAudioSpatializationFormats spatial_formats(struct priv *p)
+ static char avfoundation_queue_key;
+ 
+ static void feed_avp(struct ao *ao);
++static void avp_create_item(struct ao *ao);
++static void avp_teardown_item(struct ao *ao);
+ 
+ static int64_t CMTimeGetNanoseconds(CMTime time)
+ {
+@@ -209,6 +263,200 @@ static CMTime CMTimeFromNanoseconds(int64_t time)
+     return CMTimeMake(time, 1000000000);
+ }
+ 
++// Host clock time for an mp_time_ns() value.
++static CMTime host_time_for_mp_time(int64_t t)
++{
++    return CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()),
++                     CMTimeFromNanoseconds(t - mp_time_ns()));
++}
++
++static CMTimebaseRef start_timebase(struct priv *p)
++{
++    return p->spdif ? p->item.timebase : p->synchronizer.timebase;
++}
++
++static void begin_scheduled_start_ex(struct ao *ao, int64_t at, int64_t media,
++                                     const char *kind, bool restart);
++static void avp_top_up(struct ao *ao);
++
++static void start_check_after(struct priv *p, int64_t delay_ns, int64_t leeway_ns)
++{
++    dispatch_source_set_timer(p->start_check_timer,
++                              dispatch_time(DISPATCH_TIME_NOW, delay_ns),
++                              DISPATCH_TIME_FOREVER, leeway_ns);
++}
++
++// Starts the passthrough player again on its start's timeline, now, from
++// where the timeline stands, once per start. False when nothing was issued:
++// no start, already a restart, or that position isn't fed.
++static bool avp_restart_on_timeline(struct ao *ao, const char *why)
++{
++    struct priv *p = ao->priv;
++    if (!p->start.at_ns || !p->item || p->start_is_restart)
++        return false;
++    // A host start with an item time re-prerolls the item from there, which
++    // stalls with the player's reader at our write head (avp_top_up()).
++    avp_top_up(ao);
++    if (p->spdif_reload_requested)
++        return false;
++    int64_t now = mp_time_ns(), media = 0;
++    if (!avf_restart_on_timeline(&p->start, now, p->es_pts, AVP_START_MIN_NS, &media)) {
++        MP_WARN(ao, "passthrough %s; its timeline's position %.3f s isn't fed "
++                "(fed to %.3f s), so it isn't started again on it\n", why,
++                (p->start.media_ns + (now - p->start.at_ns)) / 1e9, p->es_pts / 1e9);
++        return false;
++    }
++    @try {
++        [p->player setRate:1 time:CMTimeFromNanoseconds(media)
++                atHostTime:host_time_for_mp_time(now)];
++    } @catch (NSException *e) {
++        MP_WARN(ao, "passthrough %s; AVPlayer refused a host time (%s)\n", why,
++                e.reason.UTF8String);
++        return false;
++    }
++    MP_WARN(ao, "passthrough %s; started again on its timeline, now, from %.3f s\n",
++            why, media / 1e9);
++    p->avp_start_seeked = true;
++    if (p->avp_start_deadline >= 0)
++        p->avp_start_deadline = now + AVP_START_GRACE_NS;
++    begin_scheduled_start_ex(ao, now, media, "again on its timeline", true);
++    return true;
++}
++
++// On p->queue every AVF_START_POLL_NS after a missed start: waits for the
++// player's own start, then starts it again on its timeline if it started
++// late or off it (avf_late_start()).
++static void check_late_start(struct ao *ao, int64_t now, int64_t clock, double rate)
++{
++    struct priv *p = ao->priv;
++    if (!p->avp_playing || !p->item) {
++        p->start_waiting = false;
++        return;
++    }
++    // The grace bounds a start that never moves: a cold one's watchdog
++    // (avp_update_transport()) would also take it over, a warm one's wouldn't.
++    enum avf_late_start action = avf_late_start(&p->start, clock, rate, now,
++                                                AVF_START_RESIDUAL_NS,
++                                                AVP_START_GRACE_NS);
++    if (action == AVF_LATE_WAITING) {
++        p->start_still_ns = now;
++        start_check_after(p, AVF_START_POLL_NS, MP_TIME_MS_TO_NS(1));
++        return;
++    }
++    p->start_waiting = false;
++    bool restart = action == AVF_LATE_RESTART && !p->start_is_restart;
++    if (avf_start_missed(rate)) {
++        MP_WARN(ao, "passthrough still not started %.1f ms after its host start "
++                "(%s)%s\n", (now - p->start.at_ns) / 1e6, p->start_kind,
++                restart ? "" : "; left to the stall check");
++        if (restart)
++            avp_restart_on_timeline(ao, "did not start");
++        return;
++    }
++    int64_t offset = avf_start_offset_ns(clock, rate, now - p->start.at_ns,
++                                         p->start.media_ns);
++    MP_WARN(ao, "passthrough started by itself %.1f-%.1f ms after its host start "
++            "(%s), %+.1f ms off the start's timeline%s\n",
++            (p->start_still_ns - p->start.at_ns) / 1e6, (now - p->start.at_ns) / 1e6,
++            p->start_kind, offset / 1e6, restart ? "" : "; left as it is");
++    if (restart)
++        avp_restart_on_timeline(ao, "started late");
++}
++
++// On p->queue shortly after a scheduled start: checks that the output's
++// clock started, and waits for a passthrough output that missed it.
++static void check_scheduled_start(struct ao *ao, uint64_t generation)
++{
++    struct priv *p = ao->priv;
++    if (generation != p->start_generation || !p->start.at_ns)
++        return;
++    CMTimebaseRef timebase = start_timebase(p);
++    if (!timebase)
++        return;
++    int64_t now = mp_time_ns();
++    int64_t clock = CMTimeGetNanoseconds(CMTimebaseGetTime(timebase));
++    double rate = CMTimebaseGetRate(timebase);
++    if (p->start_waiting) {
++        check_late_start(ao, now, clock, rate);
++        return;
++    }
++    const char *output = p->spdif ? "passthrough" : "PCM";
++    int64_t elapsed = now - p->start.at_ns;
++    int64_t offset = avf_start_offset_ns(clock, rate, elapsed, p->start.media_ns);
++    bool missed = avf_start_missed(rate);
++    if (elapsed > 2 * AVF_START_CHECK_NS) {
++        // The output's queue was held past the check's time: seen on a Mac on
++        // the second warm start of an item, where an AVPlayer call waits ~5 s
++        // for the re-preroll, after which the clock reads as if it started on
++        // time.
++        MP_WARN(ao, "host start check (%s, %s) ran %.1f ms after the start: the "
++                "output was held up; its clock reads %+.1f ms off, which needn't "
++                "be where the sound is\n", output, p->start_kind, elapsed / 1e6,
++                offset / 1e6);
++    } else if (missed) {
++        MP_WARN(ao, "host start check (%s, %s): missed: %.1f ms after the start "
++                "the clock still reads %.3f s at rate 0\n", output, p->start_kind,
++                elapsed / 1e6, clock / 1e9);
++    } else {
++        MP_VERBOSE(ao, "host start check (%s, %s): %+.1f ms off the start "
++                   "position %.3f s\n", output, p->start_kind, offset / 1e6,
++                   p->start.media_ns / 1e9);
++    }
++    // A missed passthrough start isn't started again here: on an Apple TV the
++    // player may be making it (a first rate change activates its audio
++    // session and rebuilds its pipeline, seen 528 ms past the check), and a
++    // start issued meanwhile interrupts it. Its own start is waited for
++    // (check_late_start()), and the start watchdog takes it over if it never
++    // comes (avp_update_transport()).
++    if (missed && p->spdif && p->avp_playing && p->item) {
++        p->start_waiting = true;
++        p->start_still_ns = now;
++        start_check_after(p, AVF_START_POLL_NS, MP_TIME_MS_TO_NS(1));
++    }
++}
++
++static void begin_scheduled_start(struct ao *ao, int64_t at, int64_t media,
++                                  const char *kind)
++{
++    begin_scheduled_start_ex(ao, at, media, kind, false);
++}
++
++// Records a start at `at` from media time `media` and arms its check.
++// restart: a start again on the timeline of the start it replaces.
++static void begin_scheduled_start_ex(struct ao *ao, int64_t at, int64_t media,
++                                     const char *kind, bool restart)
++{
++    struct priv *p = ao->priv;
++    p->start = (struct avf_scheduled_start){.at_ns = at, .media_ns = media};
++    uint64_t generation = ++p->start_generation;
++    p->start_kind = kind;
++    p->start_is_restart = restart;
++    p->start_waiting = false;
++    int64_t now = mp_time_ns();
++    MP_VERBOSE(ao, "host start (%s, %s): %.1f ms from now, from %.3f s\n",
++               p->spdif ? "passthrough" : "PCM", kind, (at - now) / 1e6, media / 1e9);
++    if (!p->start_check_timer) {
++        p->start_check_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,
++                                                      0, 0, p->queue);
++        if (!p->start_check_timer)
++            return;
++        dispatch_resume(p->start_check_timer);
++    }
++    dispatch_source_set_event_handler(p->start_check_timer, ^{
++        check_scheduled_start(ao, generation);
++    });
++    start_check_after(p, at - now + AVF_START_CHECK_NS, MP_TIME_MS_TO_NS(5));
++}
++
++static void end_scheduled_start(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    p->start = (struct avf_scheduled_start){0};
++    p->start_generation++;
++    p->start_waiting = false;
++    p->start_is_restart = false;
++}
++
+ static void avp_timer_idle(struct priv *p)
+ {
+     dispatch_source_set_timer(p->avp_timer, DISPATCH_TIME_FOREVER,
+@@ -250,13 +498,45 @@ static int64_t avp_current_time_ns(struct ao *ao)
+     CMTimebaseRef timebase = p->item.timebase;
+     if (timebase)
+         t = CMTimebaseGetTime(timebase);
+-    if (!CMTIME_IS_NUMERIC(t))
+-        t = [p->item currentTime];
++    // No currentTime fallback: see AVPPositionProbe. Before ReadyToPlay
++    // (no timebase) the position is 0.
+     if (!CMTIME_IS_NUMERIC(t))
+         return 0;
+     return MPCLAMP(CMTimeGetNanoseconds(t), 0, p->es_pts);
+ }
+ 
++// The latest currentTime - timebase difference, read off p->queue (see
++// AVPPositionProbe); starts a new reading at most every 250 ms.
++static bool avp_probe_lead(struct ao *ao, int64_t *lead)
++{
++    struct priv *p = ao->priv;
++    AVPPositionProbe *probe = p->position_probe;
++    if (!probe || !p->item)
++        return false;
++    int64_t now = mp_time_ns();
++    if (now - p->position_probe_ns >= MP_TIME_MS_TO_NS(250) &&
++        !atomic_exchange(&probe->pending, true))
++    {
++        p->position_probe_ns = now;
++        AVPlayerItem *item = p->item; // retained by the block
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++            CMTimebaseRef timebase = item.timebase;
++            CMTime tb = timebase ? CMTimebaseGetTime(timebase) : kCMTimeInvalid;
++            CMTime ct = [item currentTime];
++            if (CMTIME_IS_NUMERIC(tb) && CMTIME_IS_NUMERIC(ct)) {
++                atomic_store(&probe->lead_ns,
++                             CMTimeGetNanoseconds(ct) - CMTimeGetNanoseconds(tb));
++                atomic_store(&probe->valid, true);
++            }
++            atomic_store(&probe->pending, false);
++        });
++    }
++    if (!atomic_load(&probe->valid))
++        return false;
++    *lead = atomic_load(&probe->lead_ns);
++    return true;
++}
++
+ // Use most-advanced playhead only for feed pacing. Some HDMI routes offset
+ // timebase/currentTime readings; lagging estimate reduces 2s lead, causing
+ // periodic write-head stalls. Advanced estimate adds only ES-window-bounded
+@@ -268,9 +548,9 @@ static int64_t avp_feed_position_ns(struct ao *ao)
+     if (!p->item)
+         return 0;
+     int64_t pos = avp_current_time_ns(ao);
+-    CMTime t = [p->item currentTime];
+-    if (CMTIME_IS_NUMERIC(t))
+-        pos = MPMAX(pos, CMTimeGetNanoseconds(t));
++    int64_t lead;
++    if (avp_probe_lead(ao, &lead))
++        pos = MPMAX(pos, pos + lead);
+     return MPCLAMP(pos, 0, p->es_pts);
+ }
+ 
+@@ -558,6 +838,12 @@ static void avp_update_transport(struct ao *ao)
+     if (now < p->avp_start_deadline)
+         return;
+     if (!p->avp_start_seeked) {
++        // A host start that never started: on its timeline, if it has one.
++        if (p->start.at_ns && !p->start_is_restart) {
++            p->start_waiting = false;
++            if (avp_restart_on_timeline(ao, "did not engage"))
++                return;
++        }
+         MP_WARN(ao, "playback did not engage; seeking to the stream start\n");
+         p->avp_start_seeked = true;
+         p->avp_start_deadline = now + AVP_START_GRACE_NS;
+@@ -569,6 +855,108 @@ static void avp_update_transport(struct ao *ao)
+     spdif_reload(ao);
+ }
+ 
++static bool avp_prerolling(struct priv *p)
++{
++    return avf_preroll_active(&p->preroll) && p->preroll.state != AVF_PREROLL_PREPARED;
++}
++
++static void avp_clear_preroll(struct priv *p)
++{
++    avf_preroll_reset(&p->preroll);
++    [p->preroll_result release];
++    p->preroll_result = nil;
++}
++
++// audio-prepare-paused: drives a paused item to ReadyToPlay and through
++// prerollAtRate:, so that the unpause can start at any host time
++// (avf_preroll_step()). The item primes as for playback, and reads past the
++// write head are still refused. avp_update_transport() doesn't wait for
++// ReadyToPlay because, after refused probes, the player may only read on at
++// rate 1, and a seek to the start breaks a park: here the same seek comes
++// after AVF_PREROLL_KICK_NS, then a bound, then PCM.
++static void avp_update_preroll(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!avp_prerolling(p) || p->avp_playing || !p->item || p->spdif_reload_requested)
++        return;
++    int64_t now = mp_time_ns();
++    double since = (now - p->preroll.began_ns) / 1e6;
++
++    if (p->preroll_result) {
++        int result = atomic_load(&p->preroll_result->result);
++        if (result) {
++            [p->preroll_result release];
++            p->preroll_result = nil;
++            if (avf_preroll_finished(&p->preroll, p->preroll.generation, result == 1)) {
++                MP_VERBOSE(ao, "passthrough preroll finished %.1f ms after the item "
++                           "was created (fed %.3f s)\n", since, p->es_pts / 1e9);
++                ao_prepare_done(ao);
++                return;
++            }
++            MP_ERR(ao, "passthrough preroll failed after %.1f ms (%s); falling back to PCM\n",
++                   since, p->preroll.failure);
++            spdif_reload(ao);
++            return;
++        }
++    }
++
++    bool primed = p->es_pts >= AVP_START_MIN_NS || p->avp_eof;
++    bool ready = p->item.status == AVPlayerItemStatusReadyToPlay;
++    switch (avf_preroll_step(&p->preroll, now, primed, ready, false)) {
++    case AVF_PREROLL_ISSUE: {
++        MP_VERBOSE(ao, "passthrough preroll: ReadyToPlay %.1f ms after the item was "
++                   "created (fed %.3f s); prerolling at rate 1\n", since, p->es_pts / 1e9);
++        AVPPrerollResult *box = [AVPPrerollResult new];
++        p->preroll_result = box;
++        @try {
++            [p->player prerollAtRate:1 completionHandler:^(BOOL finished) {
++                atomic_store(&box->result, finished ? 1 : 2);
++            }];
++        } @catch (NSException *e) {
++            MP_ERR(ao, "passthrough preroll: prerollAtRate: raised (%s)\n", e.reason.UTF8String);
++            atomic_store(&box->result, 2);
++        }
++        break;
++    }
++    case AVF_PREROLL_KICK:
++        MP_WARN(ao, "passthrough preroll: not ReadyToPlay %.1f ms after the item was "
++                "created (status %d, fed %.3f s); seeking to the stream start\n",
++                since, (int)p->item.status, p->es_pts / 1e9);
++        [p->item seekToTime:kCMTimeZero completionHandler:nil];
++        break;
++    case AVF_PREROLL_FAIL:
++        MP_ERR(ao, "passthrough preroll failed after %.1f ms (%s); falling back to PCM\n",
++               since, p->preroll.failure);
++        spdif_reload(ao);
++        break;
++    case AVF_PREROLL_NONE:
++        break;
++    }
++}
++
++// AOCONTROL_PREPARE_PAUSED on p->queue: a new paused item prerolls.
++static int avp_prepare_paused(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (p->spdif_reload_requested || p->avp_playing)
++        return CONTROL_FALSE;
++    if (p->avp_eof)
++        avp_teardown_item(ao);
++    if (p->item && p->avp_rate_applied) {
++        // A started item paused in place resumes at a host time as it is.
++        return CONTROL_FALSE;
++    }
++    if (!p->item)
++        avp_create_item(ao);
++    avf_preroll_begin(&p->preroll, mp_time_ns());
++    MP_VERBOSE(ao, "passthrough preroll: preparing a paused item\n");
++    avp_timer_arm(p);
++    feed_avp(ao);
++    return CONTROL_TRUE;
++}
++
+ // After all bytes and EOF arrive, bounded Dolby item may auto-pause ~98ms
+ // before ES end. Narrow settling restores liveness without advancing reported
+ // Apple clock; audible tail still needs route testing.
+@@ -610,7 +998,8 @@ static bool avp_stream_tail_drained(struct ao *ao, int64_t position, double rate
+ static bool avp_publish_clock(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+-    int64_t position = avp_current_time_ns(ao);
++    int64_t now = mp_time_ns();
++    int64_t position = avf_start_position(&p->start, avp_current_time_ns(ao), now);
+     int64_t written = CMTimeGetNanoseconds(
+         CMTimeMake(p->pulled_samples, ao->samplerate)) - p->es_dropped_ns;
+     int64_t delay = MPMAX(written - position, 0);
+@@ -620,6 +1009,11 @@ static bool avp_publish_clock(struct ao *ao)
+     bool clock_valid = position > 0 && p->avp_playing && timebase;
+     if (clock_valid)
+         rate = CMTimebaseGetEffectiveRate(timebase);
++    if (p->avp_playing && p->start.at_ns > now) {
++        // Waiting for a scheduled start: heard from then on.
++        delay += p->start.at_ns - now;
++        rate = 1;
++    }
+     bool drained = (p->avp_eof && !p->stash_len && p->es_pts - position <= sample_ns) ||
+                    avp_stream_tail_drained(ao, position, rate, clock_valid);
+     // Device underrun permits refill/re-arm start(). Reuse item; EOF/seek
+@@ -656,7 +1050,8 @@ static void feed_avp(struct ao *ao)
+         p->avp_last_tcs = tcs;
+     }
+     if (++p->avp_heartbeat % 100 == 0) {
+-        CMTime t = [p->item currentTime];
++        int64_t lead = 0;
++        bool have_lead = avp_probe_lead(ao, &lead);
+         int64_t write_head = p->es_head + p->es_len;
+         int64_t reader_gap = -1;
+         for (AVAssetResourceLoadingRequest *req in p->loader->requests) {
+@@ -669,7 +1064,7 @@ static void feed_avp(struct ao *ao)
+         }
+         MP_VERBOSE(ao, "heartbeat: raw pos %.3fs, clamped %.3fs, fed %.3fs, "
+                    "status %d, tc %d, reader gap %lld B\n",
+-                   CMTIME_IS_NUMERIC(t) ? CMTimeGetNanoseconds(t) / 1e9 : -1.0,
++                   have_lead ? (avp_current_time_ns(ao) + lead) / 1e9 : -1.0,
+                    avp_current_time_ns(ao) / 1e9, p->es_pts / 1e9,
+                    item_status, tcs, (long long)reader_gap);
+     }
+@@ -684,9 +1079,13 @@ static void feed_avp(struct ao *ao)
+         return;
+     }
+ 
+-    for (int guard = 0; guard < 64 && p->avp_playing && !p->avp_eof; guard++) {
++    for (int guard = 0; guard < 64 && (p->avp_playing || avp_prerolling(p)) &&
++                        !p->avp_eof; guard++) {
+         int64_t cur = avp_feed_position_ns(ao);
+-        if (p->es_pts - cur >= (cur > 0 ? p->avp_lead_ns : AVP_START_LEAD_NS(p)))
++        // While a host start waits for the player's preroll, feed it as for
++        // a cold start (avp_top_up()).
++        bool starting = p->start.at_ns && p->item.timebase && CMTimebaseGetRate(p->item.timebase) == 0;
++        if (p->es_pts - cur >= (cur > 0 && !starting ? p->avp_lead_ns : AVP_START_LEAD_NS(p)))
+             break;
+         // Pull may drain whole stash; reserve full-stash payload capacity
+         // first.
+@@ -698,8 +1097,10 @@ static void feed_avp(struct ao *ao)
+     if (p->spdif_reload_requested)
+         return;
+     avp_serve_requests(ao);
+-    if (avp_publish_clock(ao))
++    if (avp_publish_clock(ao)) {
+         avp_update_transport(ao);
++        avp_update_preroll(ao);
++    }
+ }
+ 
+ // ES cannot signal discontinuities. Seek/track restart creates fresh
+@@ -714,6 +1115,9 @@ static void avp_create_item(struct ao *ao)
+     p->asset = [[AVURLAsset alloc] initWithURL:url options:nil];
+     [p->asset.resourceLoader setDelegate:p->loader queue:p->queue];
+     p->item = [[AVPlayerItem alloc] initWithAsset:p->asset];
++    [p->position_probe release];
++    p->position_probe = [AVPPositionProbe new];
++    p->position_probe_ns = 0;
+     if (@available(tvOS 15.0, iOS 15.0, macOS 12.0, *))
+         p->item.allowedAudioSpatializationFormats = spatial_formats(p);
+     p->item.canUseNetworkResourcesForLiveStreamingWhilePaused = YES;
+@@ -747,6 +1151,7 @@ static void avp_teardown_item(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+ 
++    avp_clear_preroll(p);
+     if (!p->item)
+         return;
+     [p->player setRate:0];
+@@ -761,6 +1166,8 @@ static void avp_teardown_item(struct ao *ao)
+     [p->player replaceCurrentItemWithPlayerItem:nil];
+     [p->item release];
+     p->item = nil;
++    [p->position_probe release];
++    p->position_probe = nil;
+     [p->asset release];
+     p->asset = nil;
+     p->stash_len = 0;
+@@ -929,7 +1336,9 @@ static void feed(struct ao *ao)
+         pcm_pause_feeding(ao, PCM_RETRY_NS);
+         return;
+     }
+-    int64_t cur_time_av = CMTimeGetNanoseconds(current);
++    int64_t cur_time_mp = mp_time_ns();
++    int64_t cur_time_av = avf_start_position(&p->start, CMTimeGetNanoseconds(current),
++                                             cur_time_mp);
+     int request_sample_count = pcm_request_samples(ao, cur_time_av);
+     if (!request_sample_count) {
+         pcm_pause_feeding(ao, PCM_FULL_RETRY_NS);
+@@ -943,11 +1352,12 @@ static void feed(struct ao *ao)
+     int buffer_size = request_sample_count * sstride;
+     void *data[] = {CFAllocatorAllocate(NULL, buffer_size, 0)};
+ 
+-    int64_t cur_time_mp = mp_time_ns();
+     int64_t end_time_av = MPMAX(p->end_time_av, cur_time_av);
+     int64_t time_delta = CMTimeGetNanoseconds(CMTimeMake(request_sample_count, samplerate));
+     bool eof;
+-    int real_sample_count = ao_read_data(ao, data, request_sample_count, end_time_av - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
++    int64_t out_time = avf_start_deadline(&p->start, end_time_av + time_delta,
++                                          cur_time_av, cur_time_mp);
++    int real_sample_count = ao_read_data(ao, data, request_sample_count, out_time, &eof, false, true);
+     if (eof) {
+         pcm_set_feeding(ao, false);
+         ao_stop_streaming(ao);
+@@ -1017,13 +1427,34 @@ static void feed(struct ao *ao)
+     if (sample_buffer) CFRelease(sample_buffer);
+ }
+ 
++// Starts the synchronizer now, or from its current time at a scheduled start.
++// Before then it runs from earlier, so it reaches that time at the start.
++static void pcm_run(struct ao *ao, int64_t start_at, bool cold)
++{
++    struct priv *p = ao->priv;
++    end_scheduled_start(ao);
++    if (start_at <= mp_time_ns()) {
++        [p->synchronizer setRate:1];
++        return;
++    }
++    CMTime from = [p->synchronizer currentTime];
++    if (!CMTIME_IS_NUMERIC(from) || CMTimeCompare(from, kCMTimeZero) < 0)
++        from = kCMTimeZero;
++    int64_t media = CMTimeGetNanoseconds(from);
++    if (cold)
++        p->end_time_av = media;
++    [p->synchronizer setRate:1 time:from atHostTime:host_time_for_mp_time(start_at)];
++    begin_scheduled_start(ao, start_at, media, cold ? "cold" : "warm");
++}
++
+ static void pcm_start(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
++    int64_t start_at = ao->scheduled_start_ns;
+     void (^block)(void) = ^{
+         p->end_time_av = -1;
+         p->pcm_credit_ns = p->pcm_lookahead_ns;
+-        [p->synchronizer setRate:1];
++        pcm_run(ao, start_at, true);
+         pcm_set_feeding(ao, true);
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+@@ -1038,14 +1469,26 @@ static void pcm_stop(struct ao *ao)
+     pcm_set_feeding(ao, false);
+     [p->renderer flush];
+     [p->synchronizer setRate:0];
++    end_scheduled_start(ao);
+ }
+ 
+ static void pcm_set_pause(struct ao *ao, bool paused)
+ {
+     struct priv *p = ao->priv;
++    int64_t start_at = paused ? 0 : ao->scheduled_start_ns;
+     void (^block)(void) = ^{
+         pcm_set_feeding(ao, !paused);
+-        [p->synchronizer setRate:paused ? 0 : 1];
++        if (!paused) {
++            pcm_run(ao, start_at, false);
++        } else if (p->start.at_ns > mp_time_ns()) {
++            // Paused before the start: stop where the queued samples begin,
++            // not where the synchronizer ran from.
++            [p->synchronizer setRate:0 time:CMTimeFromNanoseconds(p->start.media_ns)];
++            end_scheduled_start(ao);
++        } else {
++            [p->synchronizer setRate:0];
++            end_scheduled_start(ao);
++        }
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+         block();
+@@ -1068,10 +1511,41 @@ static void start(struct ao *ao)
+             // also needs fresh finite epoch.
+             if (p->avp_eof)
+                 avp_teardown_item(ao);
+-            if (!p->item)
++            int64_t now = mp_time_ns();
++            int64_t start_at = ao->scheduled_start_ns;
++            if (!p->item) {
+                 avp_create_item(ao);
+-            else if (p->avp_rate_applied)
++            } else if (p->avp_rate_applied) {
+                 [p->player setRate:1];
++            } else if (p->preroll.state == AVF_PREROLL_PREPARED) {
++                // Cold start of a prerolled item, at the scheduled time.
++                bool scheduled = false;
++                if (start_at > now) {
++                    @try {
++                        [p->player setRate:1 time:kCMTimeInvalid
++                                atHostTime:host_time_for_mp_time(start_at)];
++                        scheduled = true;
++                    } @catch (NSException *e) {
++                        MP_WARN(ao, "host start (passthrough, cold): AVPlayer refused a "
++                                "host time (%s); starting now\n", e.reason.UTF8String);
++                    }
++                }
++                if (scheduled) {
++                    begin_scheduled_start(ao, start_at, avp_current_time_ns(ao),
++                                          "cold, prerolled");
++                } else {
++                    [p->player setRate:1];
++                }
++                p->avp_rate_applied = true;
++                p->avp_start_deadline = MPMAX(start_at, now) + AVP_START_GRACE_NS;
++                avf_preroll_reset(&p->preroll);
++            } else if (avp_prerolling(p)) {
++                MP_VERBOSE(ao, "passthrough: unpaused before the preroll finished "
++                           "(state %d, %.1f ms in); starting as without it\n",
++                           (int)p->preroll.state, (now - p->preroll.began_ns) / 1e6);
++                avp_clear_preroll(p);
++                p->avp_start_deadline = now + AVP_READY_GRACE_NS;
++            }
+             avp_timer_arm(p);
+             feed_avp(ao);
+         };
+@@ -1105,9 +1579,38 @@ static void stop(struct ao *ao)
+         dispatch_sync(p->queue, stop_block);
+ }
+ 
++// A host start with a time makes AVPlayer preroll the paused item again
++// ("last preroll is not compatible: item time ... is specified"). Holding
++// only the steady lead it has already read (8 s; loadedTimeRanges reaching
++// the write head), that preroll waits for more bytes, which the feed doesn't
++// send while the clock stands, and gives up ~5 s later (Mac: 3 s-5 s on the
++// TV), starting the sound that late with its clock anchored at the missed
++// time. Seen on a Mac on every warm start with the read at the write head and
++// 8.0-8.1 s ahead, never with unread bytes or 10.7 s ahead (2026-12-17).
++// So before such a start the player gets the startup lead, as a cold start
++// does.
++
++static void avp_top_up(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    int64_t pos = avp_current_time_ns(ao);
++    for (int guard = 0; guard < 256 && !p->avp_eof; guard++) {
++        if (p->es_pts - pos >= AVP_START_LEAD_NS(p))
++            break;
++        if (p->es_size - p->es_len < p->stash_size)
++            break;
++        if (!avp_pull(ao))
++            break;
++    }
++    if (p->spdif_reload_requested)
++        return;
++    avp_serve_requests(ao);
++}
++
+ static bool set_pause(struct ao *ao, bool paused)
+ {
+     struct priv *p = ao->priv;
++    int64_t start_at = paused ? 0 : ao->scheduled_start_ns;
+ 
+     if (p->spdif) {
+         void (^pause_block)(void) = ^{
+@@ -1118,10 +1621,29 @@ static bool set_pause(struct ao *ao, bool paused)
+             if (paused) {
+                 avp_timer_idle(p);
+                 [p->player setRate:0];
++                end_scheduled_start(ao);
+                 avp_publish_clock(ao);
+             } else {
+                 p->avp_last_progress = mp_time_ns();
+-                if (p->avp_rate_applied) {
++                end_scheduled_start(ao);
++                if (p->avp_rate_applied && start_at > mp_time_ns()) {
++                    int64_t media = avp_current_time_ns(ao);
++                    bool scheduled = true;
++                    avp_top_up(ao);
++                    @try {
++                        [p->player setRate:1 time:kCMTimeInvalid
++                                atHostTime:host_time_for_mp_time(start_at)];
++                    } @catch (NSException *e) {
++                        MP_WARN(ao, "host start (passthrough): AVPlayer refused a host "
++                                "time (%s); starting now\n", e.reason.UTF8String);
++                        [p->player setRate:1];
++                        scheduled = false;
++                    }
++                    if (scheduled)
++                        begin_scheduled_start(ao, start_at, media, "warm");
++                    if (p->avp_start_deadline >= 0)
++                        p->avp_start_deadline = start_at + AVP_START_GRACE_NS;
++                } else if (p->avp_rate_applied) {
+                     [p->player setRate:1];
+                     if (p->avp_start_deadline >= 0)
+                         p->avp_start_deadline = mp_time_ns() + AVP_START_GRACE_NS;
+@@ -1181,6 +1703,53 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+         return CONTROL_OK;
+     }
+ 
++    if (cmd == AOCONTROL_PREPARE_PAUSED) {
++        if (!p->spdif)
++            return CONTROL_UNKNOWN; // PCM starts at a host time cold
++        __block int result = CONTROL_FALSE;
++        void (^prepare)(void) = ^{
++            result = avp_prepare_paused(ao);
++        };
++        if (dispatch_get_specific(&avfoundation_queue_key) == p)
++            prepare();
++        else
++            dispatch_sync(p->queue, prepare);
++        return result;
++    }
++
++    if (cmd == AOCONTROL_CAN_START_AT_HOST_TIME) {
++        __block int result = CONTROL_TRUE;
++        __block const char *reason = NULL;
++        void (^check)(void) = ^{
++            if (!p->spdif)
++                return;
++            // Only a paused item that has started can be resumed at a host
++            // time: a new item primes and starts on its own (avp_update_transport).
++            bool prepared = p->preroll.state == AVF_PREROLL_PREPARED;
++            if (p->spdif_reload_requested || !p->item) {
++                reason = "no item yet (cold start)";
++            } else if (!p->avp_rate_applied && avp_prerolling(p)) {
++                reason = "the preroll hasn't finished (cold start)";
++            } else if (!p->avp_rate_applied && !prepared) {
++                reason = "the item hasn't started and isn't prerolled (cold start, "
++                         "audio-prepare-paused off)";
++            } else if (p->item.status != AVPlayerItemStatusReadyToPlay) {
++                reason = "the item isn't ready to play";
++            } else if (p->avp_eof) {
++                reason = "the stream has ended";
++            }
++            if (reason)
++                result = CONTROL_FALSE;
++        };
++        if (dispatch_get_specific(&avfoundation_queue_key) == p)
++            check();
++        else
++            dispatch_sync(p->queue, check);
++        if (reason)
++            MP_WARN(ao, "passthrough can't start at a host time: %s\n", reason);
++        return result;
++    }
++
+     if (p->spdif) {
+         __block int result = CONTROL_OK;
+         void (^control_block)(void) = ^{
+@@ -1549,6 +2118,15 @@ static void uninit(struct ao *ao)
+     }
+     stop(ao);
+ 
++    if (p->start_check_timer) {
++        // Cancel on p->queue: no handler runs on the freed AO afterwards.
++        dispatch_sync(p->queue, ^{
++            dispatch_source_cancel(p->start_check_timer);
++        });
++        dispatch_release(p->start_check_timer);
++        p->start_check_timer = NULL;
++    }
++
+     if (p->spdif) {
+         // Cancel on p->queue before ao_uninit() frees handler's AO; no active
+         // or future handler remains.
+diff --git a/audio/out/ao_avfoundation_preroll.h b/audio/out/ao_avfoundation_preroll.h
+new file mode 100644
+--- /dev/null
++++ b/audio/out/ao_avfoundation_preroll.h
+@@ -0,0 +1,132 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MP_AO_AVFOUNDATION_PREROLL_H
++#define MP_AO_AVFOUNDATION_PREROLL_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++// Preparing a paused passthrough item so that it can start at any host time
++// (audio-prepare-paused): prime the stream, wait for ReadyToPlay, then
++// prerollAtRate:. The player may park before ReadyToPlay after refused probe
++// reads, so it gets one seek to the start meanwhile; then a bound.
++enum avf_preroll_state {
++    AVF_PREROLL_IDLE,
++    AVF_PREROLL_PRIMING,    // item created, stream filling
++    AVF_PREROLL_WAITING,    // primed, waiting for ReadyToPlay
++    AVF_PREROLL_PREROLLING, // prerollAtRate: issued
++    AVF_PREROLL_PREPARED,
++    AVF_PREROLL_FAILED,
++};
++
++enum avf_preroll_action {
++    AVF_PREROLL_NONE,
++    AVF_PREROLL_ISSUE,  // call prerollAtRate:
++    AVF_PREROLL_KICK,   // seek the item to its start
++    AVF_PREROLL_FAIL,   // give up: fall back to PCM
++};
++
++#define AVF_PREROLL_KICK_NS   INT64_C(2500000000)
++#define AVF_PREROLL_READY_NS  INT64_C(5000000000)
++#define AVF_PREROLL_FINISH_NS INT64_C(2000000000)
++
++struct avf_preroll {
++    enum avf_preroll_state state;
++    int64_t began_ns;
++    int64_t issued_ns;
++    bool kicked;
++    const char *failure;
++    uint64_t generation; // a completion of an earlier preroll is ignored
++};
++
++static inline void avf_preroll_begin(struct avf_preroll *s, int64_t now)
++{
++    *s = (struct avf_preroll){.state = AVF_PREROLL_PRIMING, .began_ns = now,
++                              .generation = s->generation + 1};
++}
++
++static inline void avf_preroll_reset(struct avf_preroll *s)
++{
++    *s = (struct avf_preroll){.generation = s->generation + 1};
++}
++
++static inline bool avf_preroll_active(const struct avf_preroll *s)
++{
++    return s->state != AVF_PREROLL_IDLE && s->state != AVF_PREROLL_FAILED;
++}
++
++// One supervision step. primed: enough stream for the player to start;
++// ready: the item is ReadyToPlay; failed: the item or player failed.
++static inline enum avf_preroll_action avf_preroll_step(struct avf_preroll *s,
++        int64_t now, bool primed, bool ready, bool failed)
++{
++    if (s->state == AVF_PREROLL_IDLE || s->state == AVF_PREROLL_PREPARED ||
++        s->state == AVF_PREROLL_FAILED)
++        return AVF_PREROLL_NONE;
++    if (failed) {
++        s->state = AVF_PREROLL_FAILED;
++        s->failure = "the item failed";
++        return AVF_PREROLL_FAIL;
++    }
++    if (s->state == AVF_PREROLL_PRIMING && primed)
++        s->state = AVF_PREROLL_WAITING;
++    if (s->state == AVF_PREROLL_PRIMING || s->state == AVF_PREROLL_WAITING) {
++        if (s->state == AVF_PREROLL_WAITING && ready) {
++            s->state = AVF_PREROLL_PREROLLING;
++            s->issued_ns = now;
++            return AVF_PREROLL_ISSUE;
++        }
++        if (now - s->began_ns >= AVF_PREROLL_READY_NS) {
++            s->state = AVF_PREROLL_FAILED;
++            s->failure = primed ? "not ReadyToPlay in time" : "the stream didn't fill in time";
++            return AVF_PREROLL_FAIL;
++        }
++        if (s->state == AVF_PREROLL_WAITING && !s->kicked &&
++            now - s->began_ns >= AVF_PREROLL_KICK_NS)
++        {
++            s->kicked = true;
++            return AVF_PREROLL_KICK;
++        }
++        return AVF_PREROLL_NONE;
++    }
++    // PREROLLING
++    if (now - s->issued_ns >= AVF_PREROLL_FINISH_NS) {
++        s->state = AVF_PREROLL_FAILED;
++        s->failure = "prerollAtRate: didn't finish in time";
++        return AVF_PREROLL_FAIL;
++    }
++    return AVF_PREROLL_NONE;
++}
++
++// prerollAtRate:'s completion for the preroll of `generation`. Returns false
++// when it fails the preroll.
++static inline bool avf_preroll_finished(struct avf_preroll *s, uint64_t generation,
++                                        bool finished)
++{
++    if (generation != s->generation || s->state != AVF_PREROLL_PREROLLING)
++        return true; // stale: superseded by a reset or a failure
++    if (finished) {
++        s->state = AVF_PREROLL_PREPARED;
++        return true;
++    }
++    s->state = AVF_PREROLL_FAILED;
++    s->failure = "prerollAtRate: was interrupted";
++    return false;
++}
++
++#endif
+diff --git a/audio/out/ao_avfoundation_start.h b/audio/out/ao_avfoundation_start.h
+new file mode 100644
+--- /dev/null
++++ b/audio/out/ao_avfoundation_start.h
+@@ -0,0 +1,116 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MP_AO_AVFOUNDATION_START_H
++#define MP_AO_AVFOUNDATION_START_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++// A start scheduled for a host time (unpause-host-time): the output's clock
++// reaches `media_ns` at mp_time_ns() `at_ns`. setRate:time:atHostTime: makes
++// a synchronizer run from an earlier time meanwhile, so until then its own
++// reading isn't where playback stands.
++struct avf_scheduled_start {
++    int64_t at_ns;    // 0: none
++    int64_t media_ns;
++};
++
++// The media position playback stands at: the start's until it is reached.
++static inline int64_t avf_start_position(const struct avf_scheduled_start *s,
++                                         int64_t clock_ns, int64_t now)
++{
++    return s->at_ns && now < s->at_ns ? s->media_ns : clock_ns;
++}
++
++// mp_time_ns() at which media time `media_ns` is heard, with playback at
++// `position_ns` (avf_start_position()) now.
++static inline int64_t avf_start_deadline(const struct avf_scheduled_start *s,
++                                         int64_t media_ns, int64_t position_ns,
++                                         int64_t now)
++{
++    int64_t from = s->at_ns > now ? s->at_ns : now;
++    return from + (media_ns - position_ns);
++}
++
++// Where a scheduled start landed, from the clock read `elapsed_ns` after the
++// start time: how far the clock stood from the start position at the start
++// time, negative when it started late. A clock still at rate 0 then hasn't
++// started at all (a miss), and its offset is how far it is behind now.
++static inline bool avf_start_missed(double rate)
++{
++    return !(rate > 0);
++}
++
++static inline int64_t avf_start_offset_ns(int64_t clock_ns, double rate,
++                                          int64_t elapsed_ns, int64_t media_ns)
++{
++    if (avf_start_missed(rate))
++        return clock_ns - media_ns - elapsed_ns;
++    return clock_ns - (int64_t)(elapsed_ns * rate) - media_ns;
++}
++
++// What to do about a host start that the check found missed, read again
++// `now`: wait while the output stands at rate 0, up to `grace_ns` after the
++// start time, then start it again; once it moves, it is in step only if it
++// moved within `threshold_ns` of the start time and its clock reads on the
++// start's timeline. Its clock alone can't say: a host
++// time in the past anchors the timebase as if it had run since then
++// (AVPlayer.h, setRate:time:atHostTime:), and on the TV a late start is
++// anchored at the missed host time (sysdiagnose 2026-12-17 16:49:57,
++// "faqrp_startTimebaseCommon: adjusting"), so the clock reads on the
++// timeline however late the sound starts.
++enum avf_late_start {
++    AVF_LATE_WAITING,
++    AVF_LATE_IN_STEP,
++    AVF_LATE_RESTART,
++};
++
++static inline enum avf_late_start avf_late_start(const struct avf_scheduled_start *s,
++                                                 int64_t clock_ns, double rate,
++                                                 int64_t now, int64_t threshold_ns,
++                                                 int64_t grace_ns)
++{
++    int64_t late = now - s->at_ns;
++    if (avf_start_missed(rate))
++        return late >= grace_ns ? AVF_LATE_RESTART : AVF_LATE_WAITING;
++    int64_t off = avf_start_offset_ns(clock_ns, rate, late, s->media_ns);
++    if (off < 0)
++        off = -off;
++    return late > threshold_ns || off > threshold_ns ? AVF_LATE_RESTART
++                                                     : AVF_LATE_IN_STEP;
++}
++
++// A start that missed its host time is started again on the same timeline,
++// at `now`, from the media time the timeline stands at then: a host time
++// that is past by the time the player applies it anchors its clock on the
++// timeline. False when that media time isn't fed yet (`fed_ns`, with
++// `margin_ns` left to preroll from), or there is no start.
++static inline bool avf_restart_on_timeline(const struct avf_scheduled_start *s,
++                                           int64_t now, int64_t fed_ns,
++                                           int64_t margin_ns, int64_t *media_ns)
++{
++    if (!s->at_ns)
++        return false;
++    int64_t media = s->media_ns + (now - s->at_ns);
++    if (media < s->media_ns || media + margin_ns > fed_ns)
++        return false;
++    *media_ns = media;
++    return true;
++}
++
++#endif
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -60,6 +60,7 @@ struct buffer_state {
+     bool playing;               // logically playing audio from buffer
+     bool paused;                // logically paused
+     bool hw_paused;             // driver->set_pause() was used successfully
++    bool preparing;             // paused, driver preparing its start; reads allowed
+ 
+     // Opt-in device clock under lock; may freeze during preroll/stalls unlike
+     // predicted callback-end timestamps.
+@@ -70,6 +71,7 @@ struct buffer_state {
+ 
+     int64_t end_time_ns;        // absolute output time of last played sample
+     int64_t paused_delay_ns;    // remaining device delay of a paused pull AO
++    int64_t start_at_ns;        // last scheduled start (ao_set_paused_at())
+ 
+     // "Push" AOs only (AOs with driver->write).
+     bool recover_pause;         // non-hw_paused: needs to recover delay
+@@ -126,7 +128,7 @@ static int read_buffer(struct ao *ao, void **data, int samples, bool *eof,
+     int pos = 0;
+     *eof = false;
+ 
+-    while (p->playing && !p->paused && pos < samples) {
++    while (p->playing && (!p->paused || p->preparing) && pos < samples) {
+         if (!p->pending || !mp_aframe_get_size(p->pending)) {
+             TA_FREEP(&p->pending);
+             struct mp_frame frame = mp_pin_out_read(p->input->pins[0]);
+@@ -410,7 +412,9 @@ void ao_reset(struct ao *ao)
+     p->playing = false;
+     p->recover_pause = false;
+     p->hw_paused = false;
++    p->preparing = false;
+     p->end_time_ns = 0;
++    p->start_at_ns = 0;
+     p->device_delay_ns = 0;
+     p->device_clock_rate = 0;
+     p->device_clock_time_ns = 0;
+@@ -429,9 +433,18 @@ void ao_reset(struct ao *ao)
+ // data in the queue, and goes into underrun state if no more data available.
+ // No-op if already running.
+ void ao_start(struct ao *ao)
++{
++    ao_start_prepared(ao, false);
++}
++
++// prepare: if paused, let the driver read ahead and prepare so that the
++// unpause can start at any host time (AOCONTROL_PREPARE_PAUSED). Until it is
++// done, ao_is_preparing() is true.
++void ao_start_prepared(struct ao *ao, bool prepare)
+ {
+     struct buffer_state *p = ao->buffer_state;
+     bool do_start = false;
++    bool do_prepare = false;
+ 
+     mp_mutex_lock(&p->lock);
+ 
+@@ -440,6 +453,11 @@ void ao_start(struct ao *ao)
+     if (!ao->driver->write && !p->paused && !p->streaming) {
+         p->streaming = true;
+         do_start = true;
++    } else if (prepare && !ao->driver->write && ao->driver->control &&
++               p->paused && !p->streaming && !p->preparing)
++    {
++        p->preparing = true;
++        do_prepare = true;
+     }
+ 
+     mp_mutex_unlock(&p->lock);
+@@ -448,10 +466,55 @@ void ao_start(struct ao *ao)
+     if (do_start)
+         ao->driver->start(ao);
+ 
++    if (do_prepare &&
++        ao->driver->control(ao, AOCONTROL_PREPARE_PAUSED, NULL) != CONTROL_TRUE)
++    {
++        mp_mutex_lock(&p->lock);
++        p->preparing = false;
++        mp_mutex_unlock(&p->lock);
++    }
++
+     ao_wakeup(ao);
+ }
+ 
++bool ao_is_preparing(struct ao *ao)
++{
++    struct buffer_state *p = ao->buffer_state;
++    mp_mutex_lock(&p->lock);
++    bool preparing = p->preparing;
++    mp_mutex_unlock(&p->lock);
++    return preparing;
++}
++
++void ao_prepare_done(struct ao *ao)
++{
++    struct buffer_state *p = ao->buffer_state;
++    mp_mutex_lock(&p->lock);
++    bool was = p->preparing;
++    p->preparing = false;
++    mp_mutex_unlock(&p->lock);
++    if (was)
++        ao->wakeup_cb(ao->wakeup_ctx);
++}
++
+ void ao_set_paused(struct ao *ao, bool paused, bool eof)
++{
++    ao_set_paused_at(ao, paused, eof, 0);
++}
++
++// Whether the next unpause can start at a host time: audio has started
++// (paused), so the unpause starts the driver, and the driver can.
++bool ao_can_start_at_host_time(struct ao *ao)
++{
++    if (ao->driver->write || !ao->driver->control || !ao_is_playing(ao))
++        return false;
++    return ao->driver->control(ao, AOCONTROL_CAN_START_AT_HOST_TIME, NULL) == CONTROL_TRUE;
++}
++
++// start_at_ns: for an unpause, the later mp_time_ns() at which the output
++// starts (see ao_can_start_at_host_time()), or 0 for now. The delay reported
++// meanwhile includes the wait, so video timed to audio starts with it.
++void ao_set_paused_at(struct ao *ao, bool paused, bool eof, int64_t start_at_ns)
+ {
+     struct buffer_state *p = ao->buffer_state;
+     bool wakeup = false;
+@@ -499,20 +562,32 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
+         }
+         wakeup = true;
+     }
++    // A pause before a scheduled start: the wait for it isn't queued output.
++    int64_t now = mp_time_ns();
++    int64_t start_wait = paused && p->start_at_ns > now ? p->start_at_ns - now : 0;
++    if (paused != p->paused)
++        p->start_at_ns = paused ? 0 : start_at_ns;
+     if (ao->device_clock && paused != p->paused) {
+-        int64_t now = mp_time_ns();
+-        p->device_delay_ns = device_clock_delay(p, now);
++        p->device_delay_ns = MPMAX(0, device_clock_delay(p, now) - start_wait);
+         p->device_clock_time_ns = now;
++        if (!paused && start_at_ns > now)
++            p->device_delay_ns += start_at_ns - now;
+     } else if (do_change_state && is_hw_paused) {
+         // A paused pull renderer retains its queued samples. Freeze their
+         // remaining duration and rebase the deadline before reads resume.
+-        int64_t now = mp_time_ns();
+         if (paused)
+-            p->paused_delay_ns = MPMAX(0, p->end_time_ns - now);
++            p->paused_delay_ns = MPMAX(0, p->end_time_ns - now - start_wait);
+         else
+-            p->end_time_ns = now + p->paused_delay_ns;
++            p->end_time_ns = MPMAX(now, start_at_ns) + p->paused_delay_ns;
++    } else if (do_change_state && !paused && start_at_ns) {
++        // Nothing queued in the device yet: the queue plays from the start.
++        p->end_time_ns = start_at_ns;
+     }
+     p->paused = paused;
++    // An unpause ends a preparation; the driver's start() sees how far it got.
++    if (!paused)
++        p->preparing = false;
++    ao->scheduled_start_ns = !paused && do_change_state ? start_at_ns : 0;
+ 
+     mp_mutex_unlock(&p->lock);
+ 
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -35,6 +35,10 @@ struct ao {
+     bool probing;               // true: quiet init failure
+     // Pull AO publishes actual device clock and drain state; set during init.
+     bool device_clock;
++    // mp_time_ns() at which the unpause being applied starts, or 0 for now.
++    // Set by buffer.c before driver->start()/set_pause(); only for drivers
++    // that answer AOCONTROL_CAN_START_AT_HOST_TIME.
++    int64_t scheduled_start_ns;
+     bool drain_before_gapless;  // finite epochs cannot overlap files
+     bool untimed;               // don't assume realtime playback
+     int device_buffer;          // device buffer in samples (guessed by
+diff --git a/options/options.c b/options/options.c
+--- a/options/options.c
++++ b/options/options.c
+@@ -611,6 +611,8 @@ static const m_option_t mp_opts[] = {
+         M_RANGE(0, INT_MAX)},
+ 
+     {"pause", OPT_BOOL(pause)},
++    {"unpause-host-time", OPT_INT64(unpause_host_time)},
++    {"audio-prepare-paused", OPT_BOOL(audio_prepare_paused)},
+     {"keep-open", OPT_CHOICE(keep_open,
+         {"no", 0},
+         {"yes", 1},
+diff --git a/options/options.h b/options/options.h
+--- a/options/options.h
++++ b/options/options.h
+@@ -300,6 +300,8 @@ typedef struct MPOpts {
+     bool save_watch_history;
+     char *watch_history_path;
+     bool pause;
++    int64_t unpause_host_time;
++    bool audio_prepare_paused;
+     int keep_open;
+     bool keep_open_pause;
+     double image_display_duration;
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -38,6 +38,7 @@
+ #include "filters/filter_internal.h"
+ 
+ #include "core.h"
++#include "audio_start_lag.h"
+ #include "command.h"
+ 
+ enum {
+@@ -264,10 +265,17 @@ static void ao_chain_reset_state(struct ao_chain *ao_c)
+     ao_c->untimed_throttle = false;
+     ao_c->underrun = false;
+     ao_c->delaying_audio_start = false;
++    ao_c->start_lag = 0;
++    ao_c->start_held = false;
+ }
+ 
+ void reset_audio_state(struct MPContext *mpctx)
+ {
++    struct ao_chain *held = mpctx->ao_chain;
++    if (held && held->start_held && held->ao && !get_internal_paused(mpctx)) {
++        // The output stayed paused for a start lag; the next start plays it.
++        ao_set_paused(held->ao, false, false);
++    }
+     if (mpctx->ao_chain) {
+         ao_chain_reset_state(mpctx->ao_chain);
+         struct track *t = mpctx->ao_chain->track;
+@@ -908,10 +916,20 @@ void audio_start_ao(struct MPContext *mpctx)
+     if (!get_sync_pts(mpctx, &pts))
+         return;
+     double apts = playing_audio_pts(mpctx);
++    ao_c->start_lag = 0;
+     if (pts != MP_NOPTS_VALUE && apts != MP_NOPTS_VALUE && pts < apts &&
+         mpctx->video_status != STATUS_EOF)
+     {
+-        double diff = (apts - pts) / mpctx->opts->playback_speed;
++        double diff = mp_audio_start_lag(pts, apts, mpctx->opts->playback_speed);
++        if (mp_audio_start_lag_prepares(get_internal_paused(mpctx),
++                                        mpctx->opts->audio_prepare_paused, diff))
++        {
++            // Start (paused) and prepare now; the unpause schedules the lag.
++            MP_VERBOSE(mpctx, "audio starts %.1f ms after video: output prepared "
++                       "now, started that long after the unpause\n", diff * 1e3);
++            ao_c->start_lag = diff;
++            goto start;
++        }
+         if (!get_internal_paused(mpctx))
+             mp_set_timeout(mpctx, diff);
+         if (mpctx->logged_async_diff != diff) {
+@@ -923,9 +941,16 @@ void audio_start_ao(struct MPContext *mpctx)
+         return;
+     }
+ 
++start:
+     MP_VERBOSE(mpctx, "starting audio playback\n");
+     ao_c->delaying_audio_start = false;
+-    ao_start(ao_c->ao);
++    ao_start_prepared(ao_c->ao, mpctx->opts->audio_prepare_paused);
++    if (ao_c->start_held) {
++        // Kept paused through the unpause for this moment (set_pause_state()).
++        ao_c->start_held = false;
++        if (!get_internal_paused(mpctx))
++            ao_set_paused(ao_c->ao, false, false);
++    }
+     mpctx->audio_status = STATUS_PLAYING;
+     if (ao_c->out_eof) {
+         mpctx->audio_status = STATUS_DRAINING;
+diff --git a/player/audio_start_lag.h b/player/audio_start_lag.h
+new file mode 100644
+--- /dev/null
++++ b/player/audio_start_lag.h
+@@ -0,0 +1,82 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MP_PLAYER_AUDIO_START_LAG_H
++#define MP_PLAYER_AUDIO_START_LAG_H
++
++#include <math.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++// A paused restart with audio-prepare-paused whose audio begins after the
++// video's first frame: the audio output starts (paused) and prepares now, and
++// the unpause schedules it this many seconds after the video, instead of the
++// core starting it later itself (which leaves nothing prepared to start at a
++// host time). The longest lag scheduled this way matches unpause-host-time's
++// bound; a longer one keeps the old delayed start.
++#define MP_AUDIO_START_LAG_MAX 10.0
++
++// Seconds of playback time the audio output must start after the video: the
++// gap between the first audio sample (apts) and the video's first frame
++// (vpts) at `speed`. 0 if audio isn't later or a value isn't finite (callers
++// pass known timestamps).
++static inline double mp_audio_start_lag(double vpts, double apts, double speed)
++{
++    if (!isfinite(vpts) || !isfinite(apts) || !(speed > 0) || apts <= vpts)
++        return 0;
++    return (apts - vpts) / speed;
++}
++
++// Whether a paused restart starts and prepares the output now, with the lag
++// scheduled at the unpause (see above), rather than delaying the start.
++static inline bool mp_audio_start_lag_prepares(bool paused, bool prepare_paused,
++                                               double lag)
++{
++    return paused && prepare_paused && lag <= MP_AUDIO_START_LAG_MAX;
++}
++
++// How an unpause starts an output that a paused restart started `lag`
++// seconds early (above): with the video if there is no lag; at a host time,
++// `lag` after the video, if the output can start at one; otherwise it stays
++// paused, and the core starts it when the video gets to the audio, as without
++// audio-prepare-paused. Starting it now would play the audio early by the lag.
++enum mp_audio_lag_start {
++    MP_AUDIO_LAG_NONE,
++    MP_AUDIO_LAG_SCHEDULED,
++    MP_AUDIO_LAG_HELD,
++};
++
++static inline enum mp_audio_lag_start mp_audio_lag_start(double lag,
++                                                         bool can_schedule)
++{
++    if (!(lag > 0))
++        return MP_AUDIO_LAG_NONE;
++    return can_schedule ? MP_AUDIO_LAG_SCHEDULED : MP_AUDIO_LAG_HELD;
++}
++
++// mp_time_ns() at which the audio output starts for an unpause whose video
++// starts at `video_at_ns` (0: now), `lag` seconds after it; 0 for now.
++static inline int64_t mp_audio_start_at(int64_t video_at_ns, int64_t now,
++                                        double lag)
++{
++    if (!(lag > 0))
++        return video_at_ns;
++    int64_t base = video_at_ns > now ? video_at_ns : now;
++    return base + (int64_t)llround(lag * 1e9);
++}
++
++#endif
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -200,6 +200,13 @@ struct ao_chain {
+     bool start_pts_known;
+ 
+     bool delaying_audio_start;
++    // Seconds the started (paused) output waits after the video at the next
++    // unpause (player/audio_start_lag.h), or 0.
++    double start_lag;
++    // The output was started early and stays paused through an unpause that
++    // couldn't schedule its lag (MP_AUDIO_LAG_HELD): audio_start_ao() unpauses
++    // it.
++    bool start_held;
+ 
+     struct track *track;
+     struct mp_pin *filter_src;
+@@ -416,6 +423,8 @@ typedef struct MPContext {
+     bool last_chapter_flag;
+ 
+     bool paused;            // internal pause state
++    // mp_time_ns() since which the restart waits for the ao to prepare, or 0.
++    int64_t prepare_wait_ns;
+     bool playback_active;   // not paused, restarting, loading, unloading
+     bool in_playloop;
+ 
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -24,6 +24,7 @@
+ #include "client.h"
+ #include "command.h"
+ #include "core.h"
++#include "audio_start_lag.h"
+ #include "mpv_talloc.h"
+ #include "screenshot.h"
+ 
+@@ -159,6 +160,40 @@ bool get_internal_paused(struct MPContext *mpctx)
+     return mpctx->opts->pause || mpctx->paused_for_cache;
+ }
+ 
++// The host time unpause-host-time asks this unpause to start at, as
++// mp_time_ns(), or 0 to start now. The option is used once.
++static int64_t take_scheduled_start(struct MPContext *mpctx, int64_t now)
++{
++    struct MPOpts *opts = mpctx->opts;
++    int64_t host_ns = opts->unpause_host_time;
++    if (!host_ns)
++        return 0;
++    opts->unpause_host_time = 0;
++    m_config_notify_change_opt_ptr(mpctx->mconfig, &opts->unpause_host_time);
++
++    // The host clock (CMClockGetHostTimeClock, mach_absolute_time in ns) is
++    // mpv's raw clock on Apple platforms.
++    int64_t at = mp_time_ns_from_raw_time(host_ns);
++    const char *refused = NULL;
++    if (at - now < MP_TIME_MS_TO_NS(5)) {
++        refused = "it has passed";
++    } else if (at - now > MP_TIME_S_TO_NS(10)) {
++        refused = "it is more than 10 s ahead";
++    } else if (mpctx->ao && !ao_can_start_at_host_time(mpctx->ao)) {
++        refused = "the audio output can't start at a host time now";
++    } else if (mpctx->video_out && !mpctx->video_out->scheduled_resume) {
++        refused = "the video output can't resume at a host time";
++    }
++    if (refused) {
++        MP_WARN(mpctx, "unpause-host-time %.1f ms from now not used: %s; "
++                "unpausing now\n", (at - now) / 1e6, refused);
++        return 0;
++    }
++    MP_VERBOSE(mpctx, "unpause-host-time: starting in %.1f ms at %.3f s\n",
++               (at - now) / 1e6, get_current_time(mpctx));
++    return at;
++}
++
+ // The value passed here is the new value for mpctx->opts->pause
+ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+ {
+@@ -170,13 +205,42 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+     if (internal_paused != mpctx->paused) {
+         mpctx->paused = internal_paused;
+ 
++        int64_t now = mp_time_ns();
++        int64_t start_at = internal_paused ? 0 : take_scheduled_start(mpctx, now);
++
+         if (mpctx->ao) {
+             bool eof = mpctx->audio_status == STATUS_EOF;
+-            ao_set_paused(mpctx->ao, internal_paused, eof);
++            int64_t ao_at = start_at;
++            bool held = false;
++            struct ao_chain *ao_c = mpctx->ao_chain;
++            if (!internal_paused && ao_c && (ao_c->start_lag > 0 || ao_c->start_held)) {
++                // audio-prepare-paused started the output before its time
++                // (audio_start_ao()): it starts this long after the video.
++                enum mp_audio_lag_start how = ao_c->start_held ? MP_AUDIO_LAG_HELD
++                    : mp_audio_lag_start(ao_c->start_lag,
++                                         start_at || ao_can_start_at_host_time(mpctx->ao));
++                if (how == MP_AUDIO_LAG_SCHEDULED) {
++                    ao_at = mp_audio_start_at(start_at, now, ao_c->start_lag);
++                } else if (how == MP_AUDIO_LAG_HELD) {
++                    if (!ao_c->start_held) {
++                        MP_VERBOSE(mpctx, "audio starts %.1f ms after video, and the "
++                                   "output can't start at a host time now: it stays "
++                                   "paused until the video gets there\n",
++                                   ao_c->start_lag * 1e3);
++                    }
++                    held = ao_c->start_held = true;
++                    if (mpctx->audio_status == STATUS_PLAYING ||
++                        mpctx->audio_status == STATUS_DRAINING)
++                        mpctx->audio_status = STATUS_READY;
++                }
++                ao_c->start_lag = 0;
++            }
++            if (!held)
++                ao_set_paused_at(mpctx->ao, internal_paused, eof, ao_at);
+         }
+ 
+         if (mpctx->video_out)
+-            vo_set_paused(mpctx->video_out, internal_paused);
++            vo_set_paused_at(mpctx->video_out, internal_paused, start_at);
+ 
+         mpctx->osd_function = 0;
+         mpctx->osd_force_update = true;
+@@ -188,6 +252,9 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+             mpctx->time_frame -= get_relative_time(mpctx);
+         } else {
+             (void)get_relative_time(mpctx); // ignore time that passed during pause
++            // Without audio to follow, the next frame waits for the start.
++            if (start_at)
++                mpctx->time_frame += (start_at - now) / 1e9;
+         }
+     }
+ 
+@@ -266,6 +333,7 @@ void reset_playback_state(struct MPContext *mpctx)
+     mpctx->step_frames = 0;
+     mpctx->ab_loop_clip = true;
+     mpctx->restart_complete = false;
++    mpctx->prepare_wait_ns = 0;
+     mpctx->paused_for_cache = false;
+     mpctx->cache_buffer = 100;
+     mpctx->cache_update_pts = MP_NOPTS_VALUE;
+@@ -1178,6 +1246,23 @@ static void handle_playback_restart(struct MPContext *mpctx)
+         audio_start_ao(mpctx);
+     }
+ 
++    // audio-prepare-paused: the restart (playback-restart, seeking=no) means
++    // the paused output can start at any host time, so it waits for the
++    // audio output's preparation. The output bounds it, or reloads as PCM.
++    if (!mpctx->restart_complete && mpctx->ao && ao_is_preparing(mpctx->ao)) {
++        if (!mpctx->prepare_wait_ns) {
++            mpctx->prepare_wait_ns = mp_time_ns();
++            MP_VERBOSE(mpctx, "playback restart waits for the audio output to prepare\n");
++        }
++        return;
++    }
++    if (mpctx->prepare_wait_ns && !mpctx->restart_complete) {
++        MP_VERBOSE(mpctx, "playback restart waited %.1f ms for the audio output's "
++                   "preparation (done, or ended by an unpause)\n",
++                   (mp_time_ns() - mpctx->prepare_wait_ns) / 1e6);
++    }
++    mpctx->prepare_wait_ns = 0;
++
+     if (!mpctx->restart_complete) {
+         mpctx->hrseek_active = false;
+         mpctx->restart_complete = true;
+diff --git a/video/out/vo.c b/video/out/vo.c
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -1266,12 +1266,21 @@ done:
+ }
+ 
+ void vo_set_paused(struct vo *vo, bool paused)
++{
++    vo_set_paused_at(vo, paused, 0);
++}
++
++// resume_at_ns: a later mp_time_ns() at which an unpause takes effect, for a
++// VO with scheduled_resume; 0 for now.
++void vo_set_paused_at(struct vo *vo, bool paused, int64_t resume_at_ns)
+ {
+     struct vo_internal *in = vo->in;
+     mp_mutex_lock(&in->lock);
+     if (in->paused != paused) {
+         in->paused = paused;
+-        mp_pause_clock_set(&in->pause_clock, paused, mp_time_ns());
++        int64_t now = mp_time_ns();
++        mp_pause_clock_set(&in->pause_clock, paused,
++                           !paused && resume_at_ns > now ? resume_at_ns : now);
+         if (paused && vo->driver->pause_now)
+             vo->driver->pause_now(vo, &in->pause_clock);
+         if (in->paused && in->dropped_frame) {
+diff --git a/video/out/vo.h b/video/out/vo.h
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -494,6 +494,9 @@ struct vo_driver {
+ 
+ struct vo {
+     const struct vo_driver *driver;
++    // Set by the driver in preinit: VOCTRL_RESUME honours a pause clock
++    // resuming later than now (vo_set_paused_at()).
++    bool scheduled_resume;
+     // Set by the driver in preinit: a reconfig keeps the frames it has drawn
+     // presented (they are in its own queue), so a reconfig waits only for the
+     // frames not drawn yet, not until the last drawn one has been shown.
+@@ -578,6 +581,7 @@ bool vo_want_redraw(struct vo *vo);
+ void vo_seek_reset(struct vo *vo);
+ void vo_destroy(struct vo *vo);
+ void vo_set_paused(struct vo *vo, bool paused);
++void vo_set_paused_at(struct vo *vo, bool paused, int64_t resume_at_ns);
+ int64_t vo_get_drop_count(struct vo *vo);
+ void vo_increment_drop_count(struct vo *vo, int64_t n);
+ int64_t vo_get_delayed_count(struct vo *vo);
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -697,6 +697,12 @@ static void apply_host_pause_clock(struct vo *vo, const struct mp_pause_clock *c
+     }
+     p->host_clock = *c;
+ 
++    // A resume scheduled for a later host time (unpause-host-time) anchors the
++    // timebase at that time now, so it runs from earlier and reaches the
++    // paused value at the start time, as AVPlayer's own host-time starts do.
++    // The render server then knows the start in advance; told only at the
++    // start time, it has already taken the frames due in its next ~100-180 ms
++    // and evicts them (2-10 per resume on an Apple TV).
+     int64_t value = mp_pause_clock_time(c, c->changed_ns);
+     OSStatus err = CMTimebaseSetRateAndAnchorTime(
+         p->timebase, c->paused ? 0.0 : 1.0, cm_time_from_ns(value),
+@@ -3345,6 +3351,11 @@ static int preinit(struct vo *vo)
+         return -1;
+     }
+     p->presentation_host = p->opts->presentation == AVF_PRESENTATION_HOST;
++    // Host mode starts its timebase at the resume's time (the pause clock);
++    // media mode anchors the timebase at each frame's deadline after a
++    // resume, and the core's deadlines after a scheduled resume begin at its
++    // time, so both follow unpause-host-time.
++    vo->scheduled_resume = true;
+     // reconfig() doesn't flush the display layer: enqueued samples stay.
+     vo->reconfig_keeps_drawn = true;
+     reset_media_timing(p);
+diff --git a/video/out/vo_pause_clock.h b/video/out/vo_pause_clock.h
+--- a/video/out/vo_pause_clock.h
++++ b/video/out/vo_pause_clock.h
+@@ -30,32 +30,44 @@
+ // The core thread updates the clock when it pauses or resumes and copies it
+ // into each frame it queues, so every frame carries the state that was in
+ // force when it was scheduled, whenever the VO thread gets to it.
++//
++// A resume can be scheduled for a later host time (unpause-host-time): the
++// clock stays still until then. A pause before that time cancels it.
+ struct mp_pause_clock {
+     bool paused;
+-    int64_t changed_ns; // mp_time_ns() of the last pause or resume
++    int64_t changed_ns; // mp_time_ns() of the last pause or (scheduled) resume
+     int64_t paused_ns;  // total time paused before changed_ns
+     uint64_t seq;       // number of pauses and resumes so far
+ };
+ 
++// Pause at `at`, or resume at `at`, which may be later than now for a
++// scheduled resume.
+ static inline void mp_pause_clock_set(struct mp_pause_clock *c, bool paused,
+-                                      int64_t now)
++                                      int64_t at)
+ {
+     if (c->paused == paused)
+         return;
+-    if (c->paused)
+-        c->paused_ns += now - c->changed_ns;
++    if (c->paused) {
++        c->paused_ns += at - c->changed_ns; // paused until `at`
++    } else if (at < c->changed_ns) {
++        // A pause before a scheduled resume: the time it was to stay still
++        // after `at` doesn't count.
++        c->paused_ns -= c->changed_ns - at;
++    }
+     c->paused = paused;
+-    c->changed_ns = now;
++    c->changed_ns = at;
+     c->seq++;
+ }
+ 
+-// Clock time at host time t (t >= changed_ns).
++// Clock time at host time t (t at or after the last pause or resume request).
+ static inline int64_t mp_pause_clock_time(const struct mp_pause_clock *c,
+                                           int64_t t)
+ {
+-    return (c->paused ? c->changed_ns : t) - c->paused_ns;
++    int64_t running_from = c->paused || t < c->changed_ns ? c->changed_ns : t;
++    return running_from - c->paused_ns;
+ }
+ 
++
+ // Clock time for a frame due at host time `deadline`, given the clock the
+ // frame was queued with. A frame queued while paused (the first frame after
+ // a seek while paused, a redraw) is meant for now: the paused clock time.

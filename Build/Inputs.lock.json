@@ -1337,6 +1337,14 @@
           "sha256": "4dc8f531b3d271e0f5d1486a1c058bec69575df972dcfc1407b2acaedf345ca6"
         },
         {
+          "id": "0037-avfoundation-start-at-host-time",
+          "path": "Build/Patches/mpv/0037-avfoundation-start-at-host-time.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "3ccc79062a2b4d7c2471ef083287347e1870b7ab606c695c8c165bbeca6599bf"
+        },
+        {
           "id": "0039-avfoundation-copy-buffer-attachments",
           "path": "Build/Patches/mpv/0039-avfoundation-copy-buffer-attachments.patch",
           "platforms": [

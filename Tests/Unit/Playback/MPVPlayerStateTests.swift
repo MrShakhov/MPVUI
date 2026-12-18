@@ -98,6 +98,14 @@ struct MPVPlayerStateTests {
         )
     }
 
+    @Test
+    func `a host-time start is set only through play(atHostTime:) while its preparation stays settable`() {
+        // unpause-host-time applies to the next unpause only, so a host option or property
+        // write would start a later, unrelated unpause at a stale time.
+        #expect(MPVOptionOwnership.isManaged("unpause-host-time", deinterlace: .init()))
+        #expect(!MPVOptionOwnership.isManaged("audio-prepare-paused", deinterlace: .init()))
+    }
+
     @MainActor
     @Test
     func `command errors preserve native code and context without failing playback`() async throws {

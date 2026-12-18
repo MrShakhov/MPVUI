@@ -27,6 +27,7 @@ package enum MPVOptionOwnership {
         "sub-text-intercept",
         "sub-text-snapshot",
         "target-colorspace-hint",
+        "unpause-host-time",
         "target-peak",
         "target-prim",
         "target-trc",

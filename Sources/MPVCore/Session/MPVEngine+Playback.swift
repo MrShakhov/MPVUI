@@ -162,6 +162,48 @@ package extension MPVSession {
         }
     }
 
+    /// Unpauses so that output starts at a host clock time, in nanoseconds of
+    /// `CMClockGetHostTimeClock()`. mpv starts at once instead, with a warning in its log,
+    /// when that time has passed or its outputs can't.
+    func play(atHostTime hostNanoseconds: UInt64) {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+
+            if self.handle != nil, self.isFileLoaded {
+                let status = self.setPropertyImmediately("unpause-host-time", to: String(hostNanoseconds))
+
+                if status < 0 {
+                    self.publishCommandError(status, context: "Set unpause-host-time")
+                }
+            }
+
+            self.setPlayingImmediately(true)
+        }
+    }
+
+    /// The audio position heard now (mpv's `audio-pts`, which counts the output's delay), with
+    /// the host clock time it was read at in nanoseconds. `nil` while no audio plays.
+    func audioPositionReading() async -> (position: Duration, hostNanoseconds: UInt64)? {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self,
+                      !self.isClosed,
+                      self.handle != nil,
+                      self.isFileLoaded,
+                      let position = self.getDouble("audio-pts").flatMap(Duration.init(mpvSeconds:))
+                else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                var timebase = mach_timebase_info_data_t()
+                mach_timebase_info(&timebase)
+                let host = mach_absolute_time() * UInt64(timebase.numer) / UInt64(timebase.denom)
+                continuation.resume(returning: (position, host))
+            }
+        }
+    }
+
     /// Waits for mpv to pause before another player takes over audio playback.
     func pauseAndWait() async {
         await withCheckedContinuation { continuation in
