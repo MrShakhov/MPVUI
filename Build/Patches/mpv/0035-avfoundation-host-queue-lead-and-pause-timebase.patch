@@ -38,6 +38,12 @@ VO thread can be waiting in render_frame for a flip, and the layer showed
 the frames due meanwhile (16-71 ms past the stop on an Apple TV), then
 stepped back to the pause point.
 
+The VO thread hands a pending pause change to the driver before a pending
+reset (mp_vo_pending_next()), so a reset sees the pause state it happens
+in: a pause and a seek made within one wait of the VO thread arrive
+together. A reset in host mode doesn't move a timebase that pause_now has
+stopped for a pause the VO thread hasn't had yet.
+
 diff --git a/video/out/vo.c b/video/out/vo.c
 --- a/video/out/vo.c
 +++ b/video/out/vo.c
@@ -74,13 +80,14 @@ diff --git a/video/out/vo.c b/video/out/vo.c
  
      mp_thread_set_name("vo");
  
-@@ -1164,6 +1167,22 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+@@ -1164,6 +1167,28 @@ static MP_THREAD_VOID vo_thread(void *ptr)
              break;
          stats_event(in->stats, "iterations");
          vo->driver->control(vo, VOCTRL_CHECK_EVENTS, NULL);
 +        // Resets and pause changes go out before the next frame is rendered:
 +        // the frame after a seek must not reach the VO before the flush, and
-+        // waiting for a frame's flip time must not delay a resume.
++        // waiting for a frame's flip time must not delay a resume. A pause
++        // change goes before a reset (mp_vo_pending_next()).
 +        mp_mutex_lock(&in->lock);
 +        bool send_reset = in->send_reset;
 +        in->send_reset = false;
@@ -88,16 +95,21 @@ diff --git a/video/out/vo.c b/video/out/vo.c
 +        pause_seq = in->pause_clock.seq;
 +        struct mp_pause_clock pause_clock = in->pause_clock;
 +        mp_mutex_unlock(&in->lock);
-+        if (send_reset)
-+            vo->driver->control(vo, VOCTRL_RESET, NULL);
-+        if (send_pause) {
-+            vo->driver->control(vo, pause_clock.paused ? VOCTRL_PAUSE : VOCTRL_RESUME,
-+                                &pause_clock);
++        int pending = (send_pause ? MP_VO_PENDING_PAUSE : 0) |
++                      (send_reset ? MP_VO_PENDING_RESET : 0);
++        for (int next; (next = mp_vo_pending_next(&pending));) {
++            if (next == MP_VO_PENDING_RESET) {
++                vo->driver->control(vo, VOCTRL_RESET, NULL);
++            } else {
++                vo->driver->control(vo, pause_clock.paused ? VOCTRL_PAUSE
++                                                           : VOCTRL_RESUME,
++                                    &pause_clock);
++            }
 +        }
          bool working = render_frame(vo);
          int64_t now = mp_time_ns();
          int64_t wait_until = now + MP_TIME_S_TO_NS(working ? 0 : 1000);
-@@ -1194,16 +1213,9 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+@@ -1194,16 +1219,9 @@ static MP_THREAD_VOID vo_thread(void *ptr)
          }
          vo->want_redraw = false;
          bool redraw = in->request_redraw;
@@ -115,7 +127,7 @@ diff --git a/video/out/vo.c b/video/out/vo.c
          if (wait_until > now && redraw) {
              // Allow manual redraws at most at slightly over display fps.
              int64_t max_interval = (MP_TIME_S_TO_NS(1) / MPMAX(in->display_fps, 10)) / 1.1;
-@@ -1218,7 +1230,8 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+@@ -1218,7 +1236,8 @@ static MP_THREAD_VOID vo_thread(void *ptr)
              }
              continue;
          }
@@ -125,7 +137,7 @@ diff --git a/video/out/vo.c b/video/out/vo.c
              wait_until = 0;
  
          if (wait_until <= now)
-@@ -1252,6 +1265,9 @@ void vo_set_paused(struct vo *vo, bool paused)
+@@ -1252,6 +1271,9 @@ void vo_set_paused(struct vo *vo, bool paused)
      mp_mutex_lock(&in->lock);
      if (in->paused != paused) {
          in->paused = paused;
@@ -262,7 +274,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  static void reset_media_timing(struct priv *p)
  {
      p->next_present_host_ns = 0;
-@@ -609,6 +649,70 @@ static void set_media_timebase_paused(struct vo *vo, bool paused)
+@@ -609,6 +649,78 @@ static void set_media_timebase_paused(struct vo *vo, bool paused)
      p->timebase_anchor_valid = false;
  }
  
@@ -279,6 +291,14 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 +    CMTimebaseSetRateAndAnchorTime(p->timebase, 0.0,
 +        cm_time_from_ns(mp_pause_clock_time(c, c->changed_ns)),
 +        source_time_for_mp_time(p, c->changed_ns));
++}
++
++// Host mode: the core has paused (pause_now()) and the VO thread hasn't had
++// its VOCTRL_PAUSE yet.
++static bool host_pause_pending(struct priv *p)
++{
++    return p->presentation_host &&
++           atomic_load(&p->host_now_paused_seq) > p->host_clock.seq;
 +}
 +
 +// Host mode: points the layer's timebase at the core's pause clock (stopped
@@ -333,7 +353,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  static void sample_buffer_renderer_flush(AVSampleBufferDisplayLayer *displayLayer,
                                           bool remove_image)
  {
-@@ -688,6 +792,7 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+@@ -688,6 +800,7 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
  
          sample_buffer_renderer_flush(displayLayer, false);
          sample_buffer_renderer_flush(osdLayer, false);
@@ -341,7 +361,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      }
  
      MP_WARN(vo, "Recovered AVFoundation display layer after %s "
-@@ -1035,7 +1140,8 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+@@ -1035,7 +1148,8 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
      // Paused equal-PTS replacement displays immediately; ignore old deadline.
      // Flush may briefly block readiness. Bound retries so shutdown never
      // waits on async callbacks.
@@ -351,7 +371,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          ? start + MP_TIME_MS_TO_NS(20)
          : present_host_ns > 0
              ? present_host_ns - MP_TIME_MS_TO_NS(4)
-@@ -1049,6 +1155,12 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+@@ -1049,6 +1163,12 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
      }
  
      while (!sample_buffer_renderer_is_ready(p->displayLayer)) {
@@ -364,7 +384,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          if (mp_time_ns() >= give_up) {
              MP_VERBOSE(vo, "Display layer not ready at PTS deadline; dropping frame\n");
              record_deadline_drop(vo);
-@@ -1216,7 +1328,8 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
+@@ -1216,7 +1336,8 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
          return status;
  
      int64_t start = mp_time_ns();
@@ -374,7 +394,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          ? start + MP_TIME_MS_TO_NS(20)
          : p->next_present_host_ns > 0
              ? p->next_present_host_ns - MP_TIME_MS_TO_NS(4)
-@@ -3598,7 +3711,7 @@ static void flip_page(struct vo *vo)
+@@ -3598,7 +3719,7 @@ static void flip_page(struct vo *vo)
      report_presentation_diagnostics(vo);
  
      if (p->next_image) {
@@ -383,7 +403,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
              // Retire future samples before readiness check: rate-zero queue
              // cannot drain. Replace equal-PTS image without blanking.
              sample_buffer_renderer_flush(p->displayLayer, false);
-@@ -3656,6 +3769,11 @@ static void flip_page(struct vo *vo)
+@@ -3656,6 +3777,11 @@ static void flip_page(struct vo *vo)
              }
  
              bool video_enqueued = enqueue_video_sample(vo, video_buf);
@@ -395,7 +415,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
              // Do not acknowledge a PiP subtitle composition that preserved
              // Dolby Vision pixels deliberately rejected. The host restores
              // inline mode instead of starting PiP with missing subtitles.
-@@ -3710,6 +3828,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -3710,6 +3836,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      if (!frame->current || (frame->repeat && !frame->redraw)) {
          p->next_pts = MP_NOPTS_VALUE;
          p->next_present_host_ns = mp_time_ns();
@@ -404,7 +424,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          p->next_media_pts_valid = false;
          p->next_timebase_rate_valid = false;
          return true;
-@@ -3741,6 +3861,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -3741,6 +3869,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      // Preserve the last scheduled interval for paused redraws and seeks.
      if (frame_duration_ns > 0)
          p->pool_frame_duration_ns = frame_duration_ns;
@@ -413,7 +433,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      return true;
  }
  
-@@ -3909,10 +4031,23 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -3909,10 +4039,25 @@ static int control(struct vo *vo, uint32_t request, void *data)
          sample_buffer_renderer_flush(p->displayLayer, false);
          clear_osd_display_image(vo);
          if (p->presentation_host && p->timebase) {
@@ -424,14 +444,16 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 +            // The timebase keeps following the pause clock: moving it here
 +            // would race the asynchronous flush and briefly show flushed
 +            // samples. Reassert it only if CoreMedia moved it (clamped between
-+            // videos).
++            // videos). A pause the core made after this reset was sent has
++            // stopped it already (pause_now()), and its VOCTRL_PAUSE follows.
 +            host_clear_enqueued(p);
 +            int64_t now = mp_time_ns();
 +            int64_t want = mp_pause_clock_time(&p->host_clock, now);
 +            int64_t have = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
 +            double want_rate = p->host_clock.paused ? 0.0 : 1.0;
-+            if (llabs(have - want) > MP_TIME_MS_TO_NS(5) ||
-+                CMTimebaseGetRate(p->timebase) != want_rate)
++            if (!host_pause_pending(p) &&
++                (llabs(have - want) > MP_TIME_MS_TO_NS(5) ||
++                 CMTimebaseGetRate(p->timebase) != want_rate))
 +            {
 +                MP_VERBOSE(vo, "host timebase reasserted on reset: %.3f s -> %.3f s\n",
 +                           have / 1e9, want / 1e9);
@@ -441,7 +463,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          } else if (p->timebase) {
              // Keep clock aligned to held image until next frame anchors it.
              // RESET can follow first post-seek draw; zeroing would strand
-@@ -3924,13 +4059,14 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -3924,13 +4069,14 @@ static int control(struct vo *vo, uint32_t request, void *data)
          vo->want_redraw = true;
          return VO_TRUE;
      case VOCTRL_PAUSE:
@@ -461,7 +483,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      case VOCTRL_REDRAW:
          p->osd_change_id = 0;
          p->osd_cache_valid = false;
-@@ -3982,7 +4118,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -3982,7 +4128,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
          .composite_osd = false,
          .osd_max_height = 1080,
          .pip_composite_osd = true,
@@ -470,7 +492,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          .subtitle_luminance = 203,
          // tvOS has no PiP. Use host timebase to avoid accumulated drift
          // against mpv's audio-slaved schedule (plezy#1776).
-@@ -4000,6 +4136,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4000,6 +4146,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
      .control = control,
      .draw_frame = draw_frame,
      .flip_page = flip_page,
@@ -482,7 +504,7 @@ diff --git a/video/out/vo_pause_clock.h b/video/out/vo_pause_clock.h
 new file mode 100644
 --- /dev/null
 +++ b/video/out/vo_pause_clock.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,92 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -548,6 +570,30 @@ new file mode 100644
 +                                                 int64_t deadline)
 +{
 +    return mp_pause_clock_time(c, deadline);
++}
++
++// What the VO thread hands its driver before the next frame, one at a time
++// in this order: a pause change before a reset, so the reset sees the pause
++// state it happens in (vo_avfoundation keeps the picture through a paused
++// reset, and leaves a stopped timebase stopped). A pause and a seek made
++// within one wait of the VO thread arrive together.
++enum mp_vo_pending {
++    MP_VO_PENDING_PAUSE = 1 << 0,
++    MP_VO_PENDING_RESET = 1 << 1,
++};
++
++// Takes the next change to send out of `pending` (a set of mp_vo_pending),
++// or returns 0 when none is left.
++static inline int mp_vo_pending_next(int *pending)
++{
++    static const int order[] = {MP_VO_PENDING_PAUSE, MP_VO_PENDING_RESET};
++    for (int n = 0; n < 2; n++) {
++        if (*pending & order[n]) {
++            *pending &= ~order[n];
++            return order[n];
++        }
++    }
++    return 0;
 +}
 +
 +#endif

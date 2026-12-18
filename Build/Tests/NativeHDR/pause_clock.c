@@ -122,11 +122,26 @@ static void seek_while_paused(void) {
     assert(mp_pause_clock_sample_time(&c, resume + FRAME) == pts + FRAME);
 }
 
+// A pause and a seek within one wait of the VO thread: the pause goes first,
+// so the reset sees the paused state.
+static void pause_before_reset(void) {
+    int pending = MP_VO_PENDING_RESET | MP_VO_PENDING_PAUSE;
+    assert(mp_vo_pending_next(&pending) == MP_VO_PENDING_PAUSE);
+    assert(mp_vo_pending_next(&pending) == MP_VO_PENDING_RESET);
+    assert(mp_vo_pending_next(&pending) == 0 && pending == 0);
+    pending = MP_VO_PENDING_RESET;
+    assert(mp_vo_pending_next(&pending) == MP_VO_PENDING_RESET);
+    assert(mp_vo_pending_next(&pending) == 0);
+    pending = 0;
+    assert(mp_vo_pending_next(&pending) == 0);
+}
+
 int main(void) {
     transitions();
     collapsed_transitions();
     frames_across_pauses();
     seek_while_paused();
-    puts("VO pause clock: transitions, collapsed, frames across pauses and seek while paused passed");
+    pause_before_reset();
+    puts("VO pause clock: transitions, collapsed, frames across pauses, seek while paused and pause before reset passed");
     return 0;
 }

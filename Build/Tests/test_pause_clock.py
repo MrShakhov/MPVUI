@@ -49,7 +49,7 @@ class VOPauseClockTests(unittest.TestCase):
                 ],
             )
             result = self.run_checked([str(binary)])
-            self.assertIn("frames across pauses and seek while paused passed", result.stdout)
+            self.assertIn("seek while paused and pause before reset passed", result.stdout)
 
 
 if __name__ == "__main__":
