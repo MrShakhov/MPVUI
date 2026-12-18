@@ -53,13 +53,13 @@ struct MPVDisplayMatchingLifecycleTests {
     }
 
     @Test
-    func `criteria wait for the decoded signal instead of the container's tags`() {
+    func `criteria wait for the decoded signal`() {
         let endpoint = Endpoint()
         endpoint.startsSwitchOnApply = true
         let coordinator = MPVDisplayMatchingCoordinator()
         defer { coordinator.detach() }
-        // Tracks and frame rate are known before the first frame decodes. The
-        // container's tags lack the range and bit depth the decoder reports.
+        // Tracks, size and frame rate are known before the first frame
+        // decodes; the decoded signal, with the range and bit depth, isn't.
         update(coordinator, endpoint: endpoint, state: .loading, decoded: .unknown)
         update(coordinator, endpoint: endpoint, state: .paused, decoded: .unknown)
 

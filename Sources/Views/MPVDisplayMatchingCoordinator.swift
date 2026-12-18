@@ -39,12 +39,13 @@ struct MPVDisplayMatchingState {
         // The display can be blank for seconds. Do not restart a mode switch,
         // or momentarily restore the UI mode for seeks or next-item loading.
         // The criteria belong to the attached view, so a stop or an end before
-        // the next item keeps them too.
+        // the next item keeps them too. A preparation waits for this item's
+        // criteria, which come while its load still seeks to the start.
         guard !modeSwitchInProgress,
               playbackState != .idle,
               !playbackState.isTerminal,
               isPreparing || playbackState != .loading,
-              playbackState != .seeking,
+              isPreparing || playbackState != .seeking,
               isPreparing || playbackState != .buffering
         else {
             return .keep
@@ -243,8 +244,9 @@ final class MPVDisplayMatchingCoordinator {
         setModeSwitchInProgress(false)
     }
 
-    /// Waits without changing playback intent. Loading metadata may supply the
-    /// initial hint even while the normal lifecycle still reports buffering.
+    /// Waits without changing playback intent. The first hint comes with the
+    /// first decoded frame's signal, while the load may still report loading,
+    /// seeking or buffering.
     func prepare(timeout: Duration, forAutoplay: Bool = false) async -> MPVDisplayMatchingPreparationResult {
         guard !Task.isCancelled else { return .cancelled }
         guard let target, let input = latestInput,
@@ -333,11 +335,11 @@ final class MPVDisplayMatchingCoordinator {
             }
         }
 
-        // Criteria come from the decoded signal. Until the first frame decodes
-        // only the container's tags are known, which may lack the range, bit
-        // depth or matrix, and criteria built from them would be replaced once
-        // it decodes: a second mode switch. Decoding ahead (vd-queue) widens
-        // that gap.
+        // Criteria come with the decoded signal. mpv reports the color signal
+        // (video-dec-params and video-params) only once the first frame
+        // decodes; before that only the size, frame rate and codec are known,
+        // and criteria without the signal would ask for SDR and be replaced
+        // when it arrives: a second mode switch.
         let candidate = input.media.hdr.decoded == .unknown ? nil : MPVDisplayMatchingContent(
             media: input.media,
             playbackRate: input.playbackRate,
