@@ -57,11 +57,9 @@ struct MPVNativeVideoOutputTests {
         }
 
         let layer = player.sampleBufferDisplayLayer
-        #if os(tvOS)
-        let pausedClockRate = 1.0
-        #else
+        // Host presentation (tvOS) stops the layers' timebase at a pause too
+        // (0035), so a paused player's clock stands still on every platform.
         let pausedClockRate = 0.0
-        #endif
 
         try await fixture.loadForVideoReadback(TestPaths.baselineMedia)
 
@@ -130,7 +128,8 @@ struct MPVNativeVideoOutputTests {
                 }
 
                 #if os(tvOS)
-                return CMTimebaseGetRate(timebase) == 1
+                // The host timebase reads the pause clock, not the media time.
+                return CMTimebaseGetRate(timebase) == pausedClockRate
                 #else
                 return abs(CMTimebaseGetTime(timebase).seconds - destination) < 0.15
                 #endif
