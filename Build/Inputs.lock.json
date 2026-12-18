@@ -1337,6 +1337,14 @@
           "sha256": "493ea3a18b409efe91acf79b3fbf14659d97fd430e3fb7024b84c146c5d3026e"
         },
         {
+          "id": "0039-avfoundation-copy-buffer-attachments",
+          "path": "Build/Patches/mpv/0039-avfoundation-copy-buffer-attachments.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "a434517c2a56d78f9ab9ee68d375d58f5bdf5a1979af547a7bce5d95215df87a"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

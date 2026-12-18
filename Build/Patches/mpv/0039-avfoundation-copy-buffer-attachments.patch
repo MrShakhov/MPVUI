@@ -1,0 +1,115 @@
+Subject: [PATCH] vo_avfoundation: read buffer attachments through an owned copy
+
+CVBufferGetAttachments returns the buffer's own attachment dictionary
+without retaining it, and other threads may change a buffer's attachments
+while the VO reads them. A paused redraw hands the VO a buffer the display
+layer still holds, and comparing that dictionary with the cached format
+attachments aborted with "was mutated while being enumerated" (macOS
+consumer tests, Dolby Vision remux test, 8 of 10 runs with the paused
+picture kept in the layer).
+
+Read every attachment dictionary with CVBufferCopyAttachments, the API's
+documented replacement: the format cache (copy_format_attachments()), the
+software upload snapshot, the color space derivation and the compositor's
+attachment copy each keep or release their own copy.
+
+diff --git a/video/out/avfoundation_color.h b/video/out/avfoundation_color.h
+--- a/video/out/avfoundation_color.h
++++ b/video/out/avfoundation_color.h
+@@ -62,8 +62,10 @@ static inline void avf_set_attachment(CVBufferRef buffer, CFStringRef key, CFTyp
+ static inline void set_colorspace_from_attachments(CVPixelBufferRef pixbuf)
+ {
+     CVBufferRemoveAttachment(pixbuf, kCVImageBufferCGColorSpaceKey);
+-    CFDictionaryRef attachments = CVBufferGetAttachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
++    CFDictionaryRef attachments = CVBufferCopyAttachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
+     CGColorSpaceRef cs = attachments ? CVImageBufferCreateColorSpaceFromAttachments(attachments) : NULL;
++    if (attachments)
++        CFRelease(attachments);
+     if (cs) {
+         avf_set_attachment(pixbuf, kCVImageBufferCGColorSpaceKey, cs);
+         CGColorSpaceRelease(cs);
+@@ -160,8 +162,11 @@ static inline void copy_pixel_buffer_metadata(CVPixelBufferRef src, CVPixelBuffe
+     // HDR keys. Clear first, then preserve both CoreVideo attachment modes.
+     CVBufferRemoveAllAttachments(dst);
+     for (CVAttachmentMode mode = kCVAttachmentMode_ShouldNotPropagate; mode <= kCVAttachmentMode_ShouldPropagate; mode++) {
+-        CFDictionaryRef dict = CVBufferGetAttachments(src, mode);
+-        if (dict) CVBufferSetAttachments(dst, dict, mode);
++        CFDictionaryRef dict = CVBufferCopyAttachments(src, mode);
++        if (dict) {
++            CVBufferSetAttachments(dst, dict, mode);
++            CFRelease(dict);
++        }
+     }
+ 
+     if (!biplanar) {
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -1676,10 +1676,9 @@ static void tag_sw_upload_metadata(struct vo *vo, CVPixelBufferRef pixbuf,
+     }
+ 
+     tag_pixel_buffer_color_metadata(pixbuf, params);
+-    CFDictionaryRef attachments = CVBufferGetAttachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
+     // The composite can remove per-frame HDR tags from this buffer in place.
+-    // Keep an immutable snapshot so the next upload restores the original tags.
+-    CFDictionaryRef snapshot = attachments ? CFDictionaryCreateCopy(NULL, attachments) : NULL;
++    // Keep a snapshot so the next upload restores the original tags.
++    CFDictionaryRef snapshot = CVBufferCopyAttachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
+     clear_sw_upload_metadata(p);
+     p->sw_upload_attachments = snapshot;
+     p->sw_upload_params = stable;
+@@ -3460,6 +3459,20 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
+     return true;
+ }
+ 
++// The buffer's propagated attachments as an owned copy, and in *equal whether
++// they equal `cached`. CVBufferGetAttachments returns the buffer's own
++// dictionary without retaining it, and another thread may change it while it
++// is read: a paused redraw hands over a buffer the display layer holds.
++static CFDictionaryRef copy_format_attachments(CVPixelBufferRef buffer,
++                                               CFDictionaryRef cached, bool *equal)
++{
++    CFDictionaryRef attachments =
++        CVBufferCopyAttachments(buffer, kCVAttachmentMode_ShouldPropagate);
++    *equal = attachments == cached ||
++             (attachments && cached && CFEqual(attachments, cached));
++    return attachments;
++}
++
+ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *mpi)
+ {
+     @autoreleasepool {
+@@ -3601,14 +3614,16 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+         // format, and attachments. Reconfig, geometry/compositing, or color
+         // changes invalidate it.
+         CMVideoFormatDescriptionRef format = p->video_format_desc;
+-        CFDictionaryRef attachments = CVBufferGetAttachments(finalBuffer, kCVAttachmentMode_ShouldPropagate);
+-        bool metadata_equal = attachments == p->video_format_attachments ||
+-            (attachments && p->video_format_attachments && CFEqual(attachments, p->video_format_attachments));
++        bool metadata_equal;
++        CFDictionaryRef attachments = copy_format_attachments(
++            finalBuffer, p->video_format_attachments, &metadata_equal);
+         if (!format || !metadata_equal || !CMVideoFormatDescriptionMatchesImageBuffer(format, finalBuffer)) {
+             CMVideoFormatDescriptionRef new_format = NULL;
+             OSStatus desc_err = CMVideoFormatDescriptionCreateForImageBuffer(
+                 NULL, finalBuffer, &new_format);
+             if (desc_err != noErr || !new_format) {
++                if (attachments)
++                    CFRelease(attachments);
+                 MP_ERR(vo, "Failed to create format description: %d\n", (int)desc_err);
+                 if (needsRelease)
+                     CVPixelBufferRelease(finalBuffer);
+@@ -3620,9 +3635,12 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+                 CFRelease(p->video_format_desc);
+             p->video_format_desc = new_format;
+             if (p->video_format_attachments) CFRelease(p->video_format_attachments);
+-            p->video_format_attachments = attachments ? CFDictionaryCreateCopy(NULL, attachments) : NULL;
++            p->video_format_attachments = attachments;
++            attachments = NULL;
+             format = new_format;
+         }
++        if (attachments)
++            CFRelease(attachments);
+ 
+         CMSampleBufferRef buf = NULL;
+         OSStatus err = CMSampleBufferCreateReadyWithImageBuffer(NULL, finalBuffer, format, &info, &buf);

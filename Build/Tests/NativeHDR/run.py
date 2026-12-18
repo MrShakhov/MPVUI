@@ -109,6 +109,9 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
         end = vo_source.index("\n}", start) + 2
         upload_functions.append(vo_source[start:end])
     (work / "video/out/upload_cache_functions.h").write_text("\n\n".join(upload_functions))
+    start = vo_source.index("static CFDictionaryRef copy_format_attachments(")
+    end = vo_source.index("\n}", start) + 2
+    (work / "video/out/format_attachments_functions.h").write_text(vo_source[start:end])
     validation_functions = []
     for signature in ["static void report_unsupported_dovi(", "static bool validate_native_dovi_frame("]:
         start = vo_source.index(signature)
@@ -225,6 +228,7 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
         ("color", "c"),
         ("compositor", "c"),
         ("upload_cache", "m"),
+        ("format_attachments", "m"),
         ("pool", "m"),
         ("metadata", "m"),
         ("hdr10plus", "m"),
@@ -271,13 +275,14 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
 
 publish_evidence(
     summary={
-        "tests": {"framework": "native", "count": 9, "outcome": "passed", "issues": 0},
+        "tests": {"framework": "native", "count": 10, "outcome": "passed", "issues": 0},
         "nativeHDR": {
             "sanitizers": ["address", "undefined"],
             "checks": [
                 "color",
                 "compositor",
                 "upload cache",
+                "format attachments",
                 "pool",
                 "metadata",
                 "HDR10+",

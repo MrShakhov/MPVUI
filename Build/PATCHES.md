@@ -33,6 +33,7 @@
 | [0034-decoder-switch-keeps-queue-lead](Patches/mpv/0034-decoder-switch-keeps-queue-lead.patch)                                       | Apple          | Keep the VO's queue lead across a decoder switch between software and hardware frames.                                                                                                                     |
 | [0035-avfoundation-host-queue-lead-and-pause-timebase](Patches/mpv/0035-avfoundation-host-queue-lead-and-pause-timebase.patch)       | Apple          | Queue host-mode video samples 250 ms ahead, and stop and restart the layers' timebase at the core's own pause and resume times, stopping it at the pause itself.                                           |
 | [0036-avfoundation-paused-reset-keeps-picture](Patches/mpv/0036-avfoundation-paused-reset-keeps-picture.patch)                       | Apple          | Keep the paused picture through a seek or new file until a frame replaces it, and enqueue no empty OSD samples.                                                                                            |
+| [0039-avfoundation-copy-buffer-attachments](Patches/mpv/0039-avfoundation-copy-buffer-attachments.patch)                             | Apple          | Read buffer attachments through an owned copy: another thread may change a buffer's attachments while the output compares them.                                                                            |
 
 ## FFmpeg
 
