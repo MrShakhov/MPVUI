@@ -15,6 +15,34 @@ import UIKit
 @Suite(.tags(.integration, .dolbyVision), .serialized)
 struct MPVVideoOutputStabilityTests {
 
+    /// A display that switches modes only when the test says so. The surface reconciles its
+    /// hold with the display's state, so a switch must come from the display.
+    @MainActor
+    private final class Display: MPVDisplayMatchingTarget {
+
+        var isMatchingEnabled = true
+        var isModeSwitchInProgress = false
+        private var onChange: (@MainActor () -> Void)?
+
+        var identity: ObjectIdentifier {
+            ObjectIdentifier(self)
+        }
+
+        func apply(_ content: MPVDisplayMatchingContent?) -> Bool {
+            true
+        }
+
+        func observeChanges(_ onChange: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
+            self.onChange = onChange
+            return { [weak self] in self?.onChange = nil }
+        }
+
+        func setSwitching(_ switching: Bool) {
+            isModeSwitchInProgress = switching
+            onChange?()
+        }
+    }
+
     @MainActor
     private final class Host {
 
@@ -116,13 +144,16 @@ struct MPVVideoOutputStabilityTests {
 
         let host = Host(player: player)
         defer { host.close() }
+        let display = Display()
+        host.surface.displayMatchingTargetOverrideForTesting = display
         player.load(TestPaths.baselineMedia)
 
         try await waitUntil("native video is playing") {
             player.state == .playing && player.position > .milliseconds(100)
         }
 
-        player.setDisplaySwitchInProgress(true, for: host.surface.surfaceToken)
+        display.setSwitching(true)
+        try await waitUntil("the switch holds playback") { player.isDisplayModeSwitchInProgress }
         _ = await player.lifecycleDiagnostics()
         try await Task.sleep(for: .milliseconds(50))
 
@@ -134,7 +165,7 @@ struct MPVVideoOutputStabilityTests {
         #expect(abs((player.position - position).seconds) < 0.05)
         player.pause()
         _ = await player.lifecycleDiagnostics()
-        player.setDisplaySwitchInProgress(false, for: host.surface.surfaceToken)
+        display.setSwitching(false)
         try await waitUntil("user pause survives display recovery") { player.state == .paused }
 
         #expect(player.isPaused)
