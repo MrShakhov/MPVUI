@@ -788,6 +788,7 @@ private extension MPVPlatformVideoPlayer {
             _ = player.isPaused
             _ = player.videoOutput
             _ = player.dolbyVisionStatus
+            _ = player.hasVideoFrame
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1202,7 +1203,8 @@ private extension MPVPlatformVideoPlayer {
             outputUsesHDR: outputUsesHDR,
             videoOutput: player.videoOutput,
             dolbyVisionStatus: player.dolbyVisionStatus,
-            isPaused: player.isPaused
+            isPaused: player.isPaused,
+            hasVideoFrame: player.hasVideoFrame
         )
     }
 

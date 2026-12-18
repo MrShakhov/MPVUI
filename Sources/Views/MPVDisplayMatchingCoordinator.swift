@@ -28,19 +28,21 @@ struct MPVDisplayMatchingState {
         isActive: Bool,
         modeSwitchInProgress: Bool,
         hasUnsupportedCadence: Bool = false,
+        hasNoVideo: Bool = false,
+        hasVideoFrame: Bool = false,
         isPreparing: Bool = false
     ) -> Action {
-        guard isActive,
-              matchingEnabled,
-              playbackState != .idle,
-              !playbackState.isTerminal
-        else {
+        guard isActive, matchingEnabled, playbackState.error == nil else {
             return clear()
         }
 
         // The display can be blank for seconds. Do not restart a mode switch,
         // or momentarily restore the UI mode for seeks or next-item loading.
+        // The criteria belong to the attached view, so a stop or an end before
+        // the next item keeps them too.
         guard !modeSwitchInProgress,
+              playbackState != .idle,
+              !playbackState.isTerminal,
               isPreparing || playbackState != .loading,
               playbackState != .seeking,
               isPreparing || playbackState != .buffering
@@ -54,9 +56,15 @@ struct MPVDisplayMatchingState {
             return clear()
         }
         guard let candidate else {
-            // Retain a known format during same-item metadata refreshes; an
-            // audio-only or unknown-format next item must release the old mode.
-            return self.mediaGeneration == mediaGeneration ? .keep : clear()
+            // Retain a known format while the next item loads, until its format
+            // is known. An item known to have no video releases the old mode,
+            // and so does a next item that shows a frame with its format still
+            // unknown (an unmapped codec, no frame rate): it would otherwise
+            // play its whole length in the previous item's mode.
+            if hasNoVideo || (hasVideoFrame && self.mediaGeneration != mediaGeneration) {
+                return clear()
+            }
+            return .keep
         }
 
         self.mediaGeneration = mediaGeneration
@@ -115,6 +123,7 @@ final class MPVDisplayMatchingCoordinator {
         let videoOutput: MPVPlayerConfiguration.VideoOutput
         let dolbyVisionStatus: MPVDolbyVisionStatus
         let isPaused: Bool
+        let hasVideoFrame: Bool
     }
 
     private struct Owner {
@@ -195,7 +204,8 @@ final class MPVDisplayMatchingCoordinator {
         outputUsesHDR: Bool,
         videoOutput: MPVPlayerConfiguration.VideoOutput,
         dolbyVisionStatus: MPVDolbyVisionStatus,
-        isPaused: Bool? = nil
+        isPaused: Bool? = nil,
+        hasVideoFrame: Bool = false
     ) {
         guard isActive, let target else {
             detach()
@@ -212,7 +222,8 @@ final class MPVDisplayMatchingCoordinator {
             outputUsesHDR: outputUsesHDR,
             videoOutput: videoOutput,
             dolbyVisionStatus: dolbyVisionStatus,
-            isPaused: isPaused ?? (state == .paused)
+            isPaused: isPaused ?? (state == .paused),
+            hasVideoFrame: hasVideoFrame
         )
 
         refresh()
@@ -334,6 +345,13 @@ final class MPVDisplayMatchingCoordinator {
                 for: input.media.framesPerSecond,
                 playbackRate: input.playbackRate
             ) == nil
+        // The track list is complete only once the file is loaded. While it
+        // loads, tracks arrive before mpv selects them, and a video track can
+        // follow the audio ones.
+        // Embedded cover art is a video track, not video.
+        let hasNoVideo = input.state != .loading
+            && !input.media.tracks.isEmpty
+            && !input.media.tracks.contains { $0.type == .video && !$0.isAlbumArt }
 
         let action = matchingState.update(
             candidate: candidate,
@@ -343,6 +361,8 @@ final class MPVDisplayMatchingCoordinator {
             isActive: true,
             modeSwitchInProgress: isDisplayModeSwitchInProgress,
             hasUnsupportedCadence: hasUnsupportedCadence,
+            hasNoVideo: hasNoVideo,
+            hasVideoFrame: input.hasVideoFrame,
             isPreparing: preparation != nil
         )
 
@@ -360,7 +380,7 @@ final class MPVDisplayMatchingCoordinator {
             }
         }
 
-        if hasUnsupportedCadence, !isDisplayModeSwitchInProgress {
+        if hasUnsupportedCadence || hasNoVideo, !isDisplayModeSwitchInProgress {
             finishPreparation(.unavailable)
         }
         updatePreparation()

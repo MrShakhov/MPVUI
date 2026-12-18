@@ -36,6 +36,8 @@ struct MPVDisplayMatchingLifecycleTests {
         }
     }
 
+    private static let videoTrack = MPVMediaTrack(id: 1, type: .video, isSelected: true)
+
     @Test
     func `recreated adapters keep endpoint ownership and one subscription`() {
         let endpoint = Endpoint()
@@ -164,10 +166,12 @@ struct MPVDisplayMatchingLifecycleTests {
         #expect(endpoint.observers.count == 1)
         update(current, endpoint: endpoint, state: .stopped)
 
-        #expect(current.content == nil)
-        #expect(endpoint.requests.count == 2)
+        #expect(current.content != nil)
+        #expect(endpoint.requests.count == 1)
         current.detach()
 
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
         #expect(endpoint.observers.isEmpty)
     }
 
@@ -239,6 +243,170 @@ struct MPVDisplayMatchingLifecycleTests {
         update(coordinator, endpoint: nil)
 
         #expect(endpoint.requests.count == 2)
+    }
+
+    @Test
+    func `idle stop and load of the same format never write criteria`() {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, state: .stopped)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .idle)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .loading, generation: 2)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .paused, tracks: [Self.videoTrack], generation: 2)
+        update(coordinator, endpoint: endpoint, state: .playing, tracks: [Self.videoTrack], generation: 2)
+
+        #expect(endpoint.requests.count == 1)
+        #expect(coordinator.content?.refreshRate == Float(24000.0 / 1001))
+    }
+
+    @Test
+    func `a different next format replaces the criteria with no empty criteria in between`() {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, state: .ended)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .paused, tracks: [Self.videoTrack], generation: 2)
+        update(coordinator, endpoint: endpoint, fps: 25, state: .paused, tracks: [Self.videoTrack], generation: 2)
+
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.allSatisfy { $0 != nil })
+        #expect(coordinator.content?.refreshRate == 25)
+    }
+
+    @Test
+    func `an item with no video releases the criteria and its preparation`() async {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        let audioOnly = [MPVMediaTrack(id: 1, type: .audio, isSelected: true)]
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, state: .stopped)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .loading, isPaused: true, generation: 2)
+        let wait = Task { await coordinator.prepare(timeout: .seconds(2)) }
+        await Task.yield()
+        #expect(endpoint.requests.count == 1, "Tracks are not known while loading.")
+        update(coordinator, endpoint: endpoint, fps: nil, state: .paused, tracks: audioOnly, generation: 2)
+
+        #expect(await wait.value == .unavailable)
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
+        #expect(coordinator.content == nil)
+    }
+
+    @Test
+    func `cover art is not video, and releases the criteria`() {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        let album = [
+            MPVMediaTrack(id: 1, type: .video, codec: "mjpeg", isSelected: true, isAlbumArt: true),
+            MPVMediaTrack(id: 1, type: .audio, codec: "flac", isSelected: true),
+        ]
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, state: .ended)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .playing, tracks: album, generation: 2)
+
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
+        #expect(coordinator.content == nil)
+    }
+
+    @Test
+    func `a next item whose format stays unknown releases the criteria once it shows a frame`() {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, state: .ended)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .paused, tracks: [Self.videoTrack], generation: 2)
+        #expect(endpoint.requests.count == 1)
+        update(
+            coordinator,
+            endpoint: endpoint,
+            fps: nil,
+            state: .playing,
+            tracks: [Self.videoTrack],
+            generation: 2,
+            hasVideoFrame: true
+        )
+
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
+    }
+
+    @Test
+    func `preparation for the next item waits for its format`() async throws {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator(settlingInterval: .milliseconds(10))
+        defer { coordinator.detach() }
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, state: .stopped)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .paused, tracks: [Self.videoTrack], generation: 2)
+        var result: MPVDisplayMatchingPreparationResult?
+        let wait = Task { result = await coordinator.prepare(timeout: .seconds(2)) }
+        try await Task.sleep(for: .milliseconds(60))
+
+        #expect(result == nil, "The previous item's criteria are not this item's format.")
+        update(coordinator, endpoint: endpoint, state: .paused, tracks: [Self.videoTrack], generation: 2)
+        await wait.value
+        #expect(result == .noSwitchObserved)
+        #expect(endpoint.requests.count == 1)
+    }
+
+    @Test
+    func `detach releases kept criteria at once`() {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, state: .idle)
+
+        #expect(endpoint.requests.count == 1)
+        coordinator.detach()
+
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
+    }
+
+    @Test
+    func `tracks arriving unselected or partial while a prepared item loads keep the criteria`() async {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator(settlingInterval: .milliseconds(10))
+        defer { coordinator.detach() }
+        update(coordinator, endpoint: endpoint)
+        update(coordinator, endpoint: endpoint, state: .stopped)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .loading, isPaused: true, generation: 2)
+        let wait = Task { await coordinator.prepare(timeout: .seconds(2)) }
+        await Task.yield()
+        // Device order 2026-12-14 16:49: the new item's tracks are listed
+        // before mpv selects them, and preparation lets loading through.
+        let audio = MPVMediaTrack(id: 1, type: .audio)
+        update(coordinator, endpoint: endpoint, fps: nil, state: .loading, isPaused: true, tracks: [audio], generation: 2)
+        update(
+            coordinator,
+            endpoint: endpoint,
+            fps: nil,
+            state: .loading,
+            isPaused: true,
+            tracks: [MPVMediaTrack(id: 1, type: .video), audio],
+            generation: 2
+        )
+        update(
+            coordinator,
+            endpoint: endpoint,
+            fps: nil,
+            state: .paused,
+            isPaused: true,
+            tracks: [MPVMediaTrack(id: 1, type: .video), audio],
+            generation: 2
+        )
+
+        #expect(endpoint.requests.count == 1)
+        update(coordinator, endpoint: endpoint, state: .paused, isPaused: true, tracks: [Self.videoTrack, audio], generation: 2)
+        #expect(await wait.value == .noSwitchObserved)
+        #expect(endpoint.requests.count == 1)
     }
 
     @Test
@@ -465,7 +633,9 @@ struct MPVDisplayMatchingLifecycleTests {
         playbackRate: Double = 1,
         state: MPVPlaybackState = .playing,
         isPaused: Bool? = nil,
-        generation: UInt64 = 1
+        tracks: [MPVMediaTrack] = [],
+        generation: UInt64 = 1,
+        hasVideoFrame: Bool = false
     ) {
         coordinator.update(
             target: endpoint.map(Target.init),
@@ -473,6 +643,7 @@ struct MPVDisplayMatchingLifecycleTests {
                 videoCodec: "hevc",
                 dimensions: .init(width: 3840, height: 2160),
                 framesPerSecond: fps,
+                tracks: tracks,
                 hdr: .init(source: .init(primaries: "bt.2020", transferFunction: .pq))
             ),
             mediaGeneration: generation,
@@ -482,7 +653,8 @@ struct MPVDisplayMatchingLifecycleTests {
             outputUsesHDR: true,
             videoOutput: .sampleBuffer,
             dolbyVisionStatus: .unknown,
-            isPaused: isPaused
+            isPaused: isPaused,
+            hasVideoFrame: hasVideoFrame
         )
     }
 }

@@ -110,7 +110,8 @@ package extension MPVSession {
                 sourceID: track["src-id"]?.integerValue.flatMap(Int.init(exactly:)),
                 isHearingImpaired: track["hearing-impaired"]?.boolValue ?? false,
                 isVisualImpaired: track["visual-impaired"]?.boolValue ?? false,
-                isCommentary: track["commentary"]?.boolValue ?? false
+                isCommentary: track["commentary"]?.boolValue ?? false,
+                isAlbumArt: track["albumart"]?.boolValue ?? false
             )
         } ?? []
     }

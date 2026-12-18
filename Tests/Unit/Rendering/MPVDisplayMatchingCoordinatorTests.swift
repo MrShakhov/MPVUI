@@ -403,30 +403,74 @@ struct MPVDisplayMatchingCoordinatorTests {
 
         #expect(update(&state, content) == .apply(content))
         #expect(update(&state, nil, generation: 2, playback: .loading) == .keep)
-        #expect(update(&state, nil, generation: 2, playback: .ready) == .clear)
+        #expect(update(&state, nil, generation: 2, playback: .ready) == .keep)
+        #expect(state.content == content, "An unknown format keeps the old mode.")
+        #expect(update(&state, nil, generation: 2, playback: .ready, noVideo: true) == .clear)
     }
 
     @Test
-    func `completion stop failure and inactive surfaces release criteria`() throws {
+    func `a next item that shows a frame with its format unknown releases the previous mode`() throws {
+        let content = try #require(MPVDisplayMatchingContent(media: media(), outputUsesHDR: true))
+        var state = MPVDisplayMatchingState()
+
+        #expect(update(&state, content) == .apply(content))
+        #expect(update(&state, nil, playback: .playing, frame: true) == .keep, "The same item keeps its mode.")
+        #expect(update(&state, nil, generation: 2, playback: .loading) == .keep)
+        #expect(update(&state, nil, generation: 2, playback: .paused) == .keep, "No frame yet: the format may still come.")
+        #expect(update(&state, nil, generation: 2, playback: .paused, frame: true) == .clear)
+        #expect(state.content == nil)
+        #expect(update(&state, nil, generation: 2, playback: .playing, frame: true) == .keep)
+    }
+
+    @Test
+    func `completion stop and idle keep criteria while failure and inactive surfaces release them`() throws {
         let content = try #require(MPVDisplayMatchingContent(media: media(), outputUsesHDR: true))
 
-        for playback: MPVPlaybackState in [
-            .idle,
-            .ended,
-            .stopped,
-            .failed(.playbackFailed(code: -1, message: "Test failure")),
-        ] {
+        for playback: MPVPlaybackState in [.idle, .ended, .stopped] {
             var state = MPVDisplayMatchingState()
 
             #expect(update(&state, content) == .apply(content))
-            #expect(update(&state, content, playback: playback) == .clear)
             #expect(update(&state, content, playback: playback) == .keep)
+            #expect(state.content == content)
         }
+
+        var failed = MPVDisplayMatchingState()
+
+        #expect(update(&failed, content) == .apply(content))
+        #expect(update(&failed, content, playback: .failed(.playbackFailed(code: -1, message: "Test failure"))) == .clear)
+        #expect(update(&failed, content, playback: .failed(.playbackFailed(code: -1, message: "Test failure"))) == .keep)
 
         var state = MPVDisplayMatchingState()
 
         #expect(update(&state, content) == .apply(content))
         #expect(update(&state, content, active: false, switching: true) == .clear)
+    }
+
+    @Test
+    func `same format after a stop and load keeps the criteria without a write`() throws {
+        let content = try #require(MPVDisplayMatchingContent(media: media(), outputUsesHDR: true))
+        var state = MPVDisplayMatchingState()
+
+        #expect(update(&state, content) == .apply(content))
+        #expect(update(&state, content, playback: .stopped) == .keep)
+        #expect(update(&state, nil, generation: 2, playback: .loading) == .keep)
+        #expect(update(&state, nil, generation: 2, playback: .paused) == .keep)
+        #expect(state.mediaGeneration == 1, "Old criteria are not prepared content for the next item.")
+        #expect(update(&state, content, generation: 2, playback: .paused) == .keep)
+        #expect(state.mediaGeneration == 2)
+        #expect(state.content == content)
+    }
+
+    @Test
+    func `a different next format replaces the criteria directly after an end`() throws {
+        let first = try #require(MPVDisplayMatchingContent(media: media(), outputUsesHDR: true))
+        let next = try #require(MPVDisplayMatchingContent(media: media(fps: 25), outputUsesHDR: true))
+        var state = MPVDisplayMatchingState()
+
+        #expect(update(&state, first) == .apply(first))
+        #expect(update(&state, first, playback: .ended) == .keep)
+        #expect(update(&state, nil, generation: 2, playback: .paused) == .keep)
+        #expect(update(&state, next, generation: 2, playback: .paused) == .apply(next))
     }
 
     @Test
@@ -441,7 +485,9 @@ struct MPVDisplayMatchingCoordinatorTests {
         #expect(update(&state, content) == .keep)
         state.ownershipDidChange()
 
-        #expect(update(&state, nil) == .clear)
+        #expect(update(&state, nil) == .keep)
+        #expect(state.mediaGeneration == nil)
+        #expect(update(&state, nil, noVideo: true) == .clear)
     }
 
     private func media(
@@ -464,7 +510,9 @@ struct MPVDisplayMatchingCoordinatorTests {
         playback: MPVPlaybackState = .playing,
         enabled: Bool = true,
         active: Bool = true,
-        switching: Bool = false
+        switching: Bool = false,
+        noVideo: Bool = false,
+        frame: Bool = false
     ) -> MPVDisplayMatchingState.Action {
         state.update(
             candidate: candidate,
@@ -472,7 +520,9 @@ struct MPVDisplayMatchingCoordinatorTests {
             playbackState: playback,
             matchingEnabled: enabled,
             isActive: active,
-            modeSwitchInProgress: switching
+            modeSwitchInProgress: switching,
+            hasNoVideo: noVideo,
+            hasVideoFrame: frame
         )
     }
 }
