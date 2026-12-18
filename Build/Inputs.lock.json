@@ -969,49 +969,49 @@
       ],
       "sdks": {
         "appletvos": {
-          "build": "24K122",
-          "version": "27.2"
+          "build": "24K308",
+          "version": "27.3"
         },
         "appletvsimulator": {
-          "build": "24K122",
-          "version": "27.2"
+          "build": "24K308",
+          "version": "27.3"
         },
         "iphoneos": {
-          "build": "24B8118",
-          "version": "27.2"
+          "build": "24C60",
+          "version": "27.3"
         },
         "iphonesimulator": {
-          "build": "24B8118",
-          "version": "27.2"
+          "build": "24C60",
+          "version": "27.3"
         },
         "macosx": {
-          "build": "26B118",
-          "version": "27.2"
+          "build": "26C57",
+          "version": "27.3"
         },
         "xros": {
-          "build": "24N120",
-          "version": "27.2"
+          "build": "24N308",
+          "version": "27.3"
         },
         "xrsimulator": {
-          "build": "24N120",
-          "version": "27.2"
+          "build": "24N308",
+          "version": "27.3"
         }
       },
       "tools": {
         "gitMinimum": "2.39.0",
-        "glslc": "shaderc v2026.4 unknown hash, 2026-09-11\nspirv-tools v2026.4 v2022.4-1347-gef96ed76\nglslang 11.1.0-1566-ge1b562a8\n\nTarget: SPIR-V 1.0",
+        "glslc": "shaderc v2026.5-rc1 unknown hash, 2026-12-03\nspirv-tools v2026.5 v2022.4-1469-gbae21b0e\nglslang 11.1.0-1690-gd1af4663\n\nTarget: SPIR-V 1.0",
         "make": "GNU Make 3.81",
         "meson": "1.12.0",
         "nasm": "NASM version 3.02",
-        "ninja": "1.13.2",
+        "ninja": "1.13.2.git.kitware.jobserver-pipe-1",
         "pkg-config": "3.0.6",
         "zip": "This is Zip 3.0 (July 5th 2008), by Info-ZIP, with modifications by Apple Inc."
       },
       "xcode": {
-        "build": "27B52",
-        "clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
-        "swift": "swift-driver version: 1.168.6 Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)",
-        "version": "27.2"
+        "build": "27C47",
+        "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+        "swift": "swift-driver version: 1.168.6 Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)",
+        "version": "27.3"
       }
     }
   },
