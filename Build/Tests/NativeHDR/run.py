@@ -109,6 +109,27 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
         end = vo_source.index("\n}", start) + 2
         upload_functions.append(vo_source[start:end])
     (work / "video/out/upload_cache_functions.h").write_text("\n\n".join(upload_functions))
+    start = vo_source.index("static CFDictionaryRef copy_format_attachments(")
+    end = vo_source.index("\n}", start) + 2
+    (work / "video/out/format_attachments_functions.h").write_text(vo_source[start:end])
+    held_functions = []
+    for signature in [
+        "static bool is_nv12_format(",
+        "static bool is_p010_format(",
+        "static bool is_biplanar_yuv_format(",
+        "static bool restore_dolby_vision_transfer(",
+        "static bool tag_pixel_buffer_pixel_aspect(",
+        "static bool copy_pixel_buffer_planes(",
+        "static CVPixelBufferRef copy_held_pixel_buffer(",
+        "static CVPixelBufferRef tag_source_buffer(",
+        "static CMTime cm_time_from_ns(",
+        "static void tag_osd_image(",
+        "static CMSampleBufferRef create_osd_image_sample(",
+    ]:
+        start = vo_source.index(signature)
+        end = vo_source.index("\n}", start) + 2
+        held_functions.append(vo_source[start:end])
+    (work / "video/out/held_buffer_functions.h").write_text("\n\n".join(held_functions))
     validation_functions = []
     for signature in ["static void report_unsupported_dovi(", "static bool validate_native_dovi_frame("]:
         start = vo_source.index(signature)
@@ -225,6 +246,8 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
         ("color", "c"),
         ("compositor", "c"),
         ("upload_cache", "m"),
+        ("format_attachments", "m"),
+        ("held_buffer", "m"),
         ("pool", "m"),
         ("metadata", "m"),
         ("hdr10plus", "m"),
@@ -271,13 +294,15 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
 
 publish_evidence(
     summary={
-        "tests": {"framework": "native", "count": 9, "outcome": "passed", "issues": 0},
+        "tests": {"framework": "native", "count": 11, "outcome": "passed", "issues": 0},
         "nativeHDR": {
             "sanitizers": ["address", "undefined"],
             "checks": [
                 "color",
                 "compositor",
                 "upload cache",
+                "format attachments",
+                "held buffer",
                 "pool",
                 "metadata",
                 "HDR10+",

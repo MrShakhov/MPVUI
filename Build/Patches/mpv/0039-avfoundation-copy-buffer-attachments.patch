@@ -1,0 +1,627 @@
+Subject: [PATCH] vo_avfoundation: never change a buffer the display layer holds
+
+AVSampleBufferDisplayLayer changes the attachments of buffers it holds on
+its own thread: its video media converter (MediaToolbox,
+com.apple.coremedia.videomediaconverter) sets SidebandVideoPropertiesLookupID
+on every buffer it receives (seen with a CVBufferSetAttachment interposer in
+the macOS Dolby Vision remux test). A paused redraw hands the VO the buffer
+the layer received last, so the VO read and changed attachments of a buffer
+another thread changes. VideoToolbox and FFmpeg set theirs before the frame
+is output. Comparing the buffer's own attachment dictionary with the cached
+format attachments aborted with "was mutated while being enumerated" (macOS
+consumer tests, Dolby Vision remux test, 8 of 10 runs with the paused
+picture kept in the layer), and a single value read without a reference of
+its own can be freed under the reader.
+
+Read every attachment through a reference of its own: dictionaries with
+CVBufferCopyAttachments (the format cache in copy_format_attachments(), the
+software upload snapshot, the color space derivation, the compositor's
+attachment copy), single values with CVBufferCopyAttachment (the Dolby
+Vision gate, the color and transfer reads).
+
+Never change a buffer once it has been handed to the layer:
+tag_source_buffer() writes the sample-aspect and Dolby Vision transfer tags
+only when the buffer lacks them, and on a redraw of the last decoder buffer
+handed over (handed_off_pixbuf) puts a tag the buffer needs now on a copy
+of its pixels and attachments.
+
+The subtitle layer is a display layer too, and a paused redraw hands it the
+cached raster again: tag_osd_image() tags the raster once, when it is
+created, instead of with every sample.
+
+diff --git a/video/out/avfoundation_color.h b/video/out/avfoundation_color.h
+--- a/video/out/avfoundation_color.h
++++ b/video/out/avfoundation_color.h
+@@ -59,11 +59,37 @@ static inline void avf_set_attachment(CVBufferRef buffer, CFStringRef key, CFTyp
+     if (value) CVBufferSetAttachment(buffer, key, value, kCVAttachmentMode_ShouldPropagate);
+     else CVBufferRemoveAttachment(buffer, key);
+ }
++// Attachments are read as owned references. The display layer changes the
++// attachments of buffers it holds on its own thread (MediaToolbox adds its
++// own as it receives them), and a paused redraw reads such a buffer again:
++// the unretained value CVBufferGetAttachment returns may be freed meanwhile.
++static inline CFTypeRef avf_copy_attachment(CVBufferRef buffer, CFStringRef key)
++{
++    return CVBufferCopyAttachment(buffer, key, NULL);
++}
++static inline bool avf_has_attachment(CVBufferRef buffer, CFStringRef key)
++{
++    CFTypeRef value = avf_copy_attachment(buffer, key);
++    if (value)
++        CFRelease(value);
++    return value != NULL;
++}
++// Whether the attachment equals value (NULL: absent).
++static inline bool avf_attachment_equals(CVBufferRef buffer, CFStringRef key, CFTypeRef value)
++{
++    CFTypeRef current = avf_copy_attachment(buffer, key);
++    bool equal = current == value || (current && value && CFEqual(current, value));
++    if (current)
++        CFRelease(current);
++    return equal;
++}
+ static inline void set_colorspace_from_attachments(CVPixelBufferRef pixbuf)
+ {
+     CVBufferRemoveAttachment(pixbuf, kCVImageBufferCGColorSpaceKey);
+-    CFDictionaryRef attachments = CVBufferGetAttachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
++    CFDictionaryRef attachments = CVBufferCopyAttachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
+     CGColorSpaceRef cs = attachments ? CVImageBufferCreateColorSpaceFromAttachments(attachments) : NULL;
++    if (attachments)
++        CFRelease(attachments);
+     if (cs) {
+         avf_set_attachment(pixbuf, kCVImageBufferCGColorSpaceKey, cs);
+         CGColorSpaceRelease(cs);
+@@ -160,8 +186,11 @@ static inline void copy_pixel_buffer_metadata(CVPixelBufferRef src, CVPixelBuffe
+     // HDR keys. Clear first, then preserve both CoreVideo attachment modes.
+     CVBufferRemoveAllAttachments(dst);
+     for (CVAttachmentMode mode = kCVAttachmentMode_ShouldNotPropagate; mode <= kCVAttachmentMode_ShouldPropagate; mode++) {
+-        CFDictionaryRef dict = CVBufferGetAttachments(src, mode);
+-        if (dict) CVBufferSetAttachments(dst, dict, mode);
++        CFDictionaryRef dict = CVBufferCopyAttachments(src, mode);
++        if (dict) {
++            CVBufferSetAttachments(dst, dict, mode);
++            CFRelease(dict);
++        }
+     }
+ 
+     if (!biplanar) {
+@@ -173,12 +202,14 @@ static inline void copy_pixel_buffer_metadata(CVPixelBufferRef src, CVPixelBuffe
+         avf_tag_geometry(dst, 1, 1, 0, 0,
+                          CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst));
+     }
+-    CFTypeRef transfer = CVBufferGetAttachment(dst, kCVImageBufferTransferFunctionKey, NULL);
++    CFTypeRef transfer = avf_copy_attachment(dst, kCVImageBufferTransferFunctionKey);
+     if (transfer && (!CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) &&
+                       !CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG)))
+         avf_clear_hdr_metadata(dst);
++    if (transfer)
++        CFRelease(transfer);
+ 
+-    if (!CVBufferGetAttachment(dst, kCVImageBufferCGColorSpaceKey, NULL) &&
++    if (!avf_has_attachment(dst, kCVImageBufferCGColorSpaceKey) &&
+         !biplanar)
+         set_colorspace_from_attachments(dst);
+ }
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -249,6 +249,9 @@ static double avf_servo_rate(int64_t error_ns, double nominal_rate,
+     // attachments change.
+     CMVideoFormatDescriptionRef video_format_desc;
+     CFDictionaryRef video_format_attachments;
++    // The last decoder buffer handed to the display layer, which a paused
++    // redraw hands over again (create_video_sample_buffer()).
++    CVPixelBufferRef handed_off_pixbuf;
+ 
+     // Maintenance frame counter.
+     int frame_count;
+@@ -1440,9 +1443,11 @@ static bool create_pixel_buffer_pool(struct vo *vo, CVPixelBufferPoolRef *poolRe
+ static OSType ci_output_format_for_source(CVPixelBufferRef buffer)
+ {
+     OSType format = CVPixelBufferGetPixelFormatType(buffer);
+-    CFTypeRef transfer = CVBufferGetAttachment(buffer, kCVImageBufferTransferFunctionKey, NULL);
++    CFTypeRef transfer = avf_copy_attachment(buffer, kCVImageBufferTransferFunctionKey);
+     bool hdr = transfer && (CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) ||
+                             CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG));
++    if (transfer)
++        CFRelease(transfer);
+     if (hdr || format == kCVPixelFormatType_64RGBAHalf ||
+         format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+         format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+@@ -1469,26 +1474,34 @@ static void tag_pixel_buffer_color_metadata(CVPixelBufferRef pixbuf,
+     // this VO (which deliberately does not advertise VO_CAP_ROTATE90).
+ }
+ 
+-static void restore_dolby_vision_transfer(CVPixelBufferRef pixbuf,
+-                                          const struct mp_image_params *params)
++// The buffer tags below return whether the buffer needs a change, and make it
++// only with apply: a buffer the display layer may hold is never changed
++// (create_video_sample_buffer()).
++static bool restore_dolby_vision_transfer(CVPixelBufferRef pixbuf,
++                                          const struct mp_image_params *params,
++                                          bool apply)
+ {
+     if (!pixbuf || params->repr.sys != PL_COLOR_SYSTEM_DOLBYVISION)
+-        return;
+-    if (!CVBufferGetAttachment(pixbuf, CFSTR("DolbyVisionRPUData"), NULL) ||
+-        CVBufferGetAttachment(pixbuf, kCVImageBufferTransferFunctionKey, NULL))
+-        return;
++        return false;
++    if (!avf_has_attachment(pixbuf, CFSTR("DolbyVisionRPUData")) ||
++        avf_has_attachment(pixbuf, kCVImageBufferTransferFunctionKey))
++        return false;
+ 
+     CFStringRef transfer = get_cv_transfer_function(params->color.transfer);
+-    if (transfer) {
++    if (!transfer)
++        return false;
++    if (apply) {
+         CVBufferSetAttachment(pixbuf, kCVImageBufferTransferFunctionKey,
+                               transfer, kCVAttachmentMode_ShouldPropagate);
+     }
++    return true;
+ }
+ 
+-static void tag_pixel_buffer_pixel_aspect(struct vo *vo, CVPixelBufferRef pixbuf)
++static bool tag_pixel_buffer_pixel_aspect(struct vo *vo, CVPixelBufferRef pixbuf,
++                                          bool apply)
+ {
+     if (!pixbuf || !vo->params)
+-        return;
++        return false;
+ 
+     int p_w = vo->params->p_w;
+     int p_h = vo->params->p_h;
+@@ -1501,18 +1514,22 @@ static void tag_pixel_buffer_pixel_aspect(struct vo *vo, CVPixelBufferRef pixbuf
+     bool coded_size = bw == (size_t)vo->params->w && bh == (size_t)vo->params->h &&
+                       is_biplanar_yuv_format(CVPixelBufferGetPixelFormatType(pixbuf));
+ 
++    // Square pixels or recycled buffer: no attachment (removes a stale one).
++    NSDictionary *par = nil;
+     if (coded_size && p_w > 0 && p_h > 0 && p_w != p_h) {
+-        NSDictionary *par = @{
++        par = @{
+             (id)kCVImageBufferPixelAspectRatioHorizontalSpacingKey: @(p_w),
+             (id)kCVImageBufferPixelAspectRatioVerticalSpacingKey: @(p_h)
+         };
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey,
+-                              (__bridge CFDictionaryRef)par,
+-                              kCVAttachmentMode_ShouldPropagate);
+-    } else {
+-        // Square pixels or recycled buffer: remove stale attachment.
+-        CVBufferRemoveAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey);
+     }
++    if (avf_attachment_equals(pixbuf, kCVImageBufferPixelAspectRatioKey,
++                              (__bridge CFTypeRef)par))
++        return false;
++    if (apply) {
++        avf_set_attachment(pixbuf, kCVImageBufferPixelAspectRatioKey,
++                           (__bridge CFTypeRef)par);
++    }
++    return true;
+ }
+ 
+ static void get_yuv_coefficients(CVPixelBufferRef pixbuf, double *kr, double *kb)
+@@ -1520,7 +1537,7 @@ static void get_yuv_coefficients(CVPixelBufferRef pixbuf, double *kr, double *kb
+     *kr = 0.2126;
+     *kb = 0.0722;
+ 
+-    CFTypeRef matrix = CVBufferGetAttachment(pixbuf, kCVImageBufferYCbCrMatrixKey, NULL);
++    CFTypeRef matrix = avf_copy_attachment(pixbuf, kCVImageBufferYCbCrMatrixKey);
+     if (!matrix)
+         return;
+ 
+@@ -1534,6 +1551,7 @@ static void get_yuv_coefficients(CVPixelBufferRef pixbuf, double *kr, double *kb
+         *kr = 0.212;
+         *kb = 0.087;
+     }
++    CFRelease(matrix);
+ }
+ 
+ static bool copy_pixel_buffer_planes(CVPixelBufferRef src, CVPixelBufferRef dst)
+@@ -1593,6 +1611,53 @@ static bool copy_pixel_buffer_planes(CVPixelBufferRef src, CVPixelBufferRef dst)
+     return ok;
+ }
+ 
++// A copy of a buffer the display layer may hold, pixels and attachments, to
++// change instead of the held buffer.
++static CVPixelBufferRef copy_held_pixel_buffer(CVPixelBufferRef src)
++{
++    NSDictionary *attributes = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
++    CVPixelBufferRef dst = NULL;
++    if (CVPixelBufferCreate(NULL, CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src),
++                            CVPixelBufferGetPixelFormatType(src),
++                            (__bridge CFDictionaryRef)attributes, &dst) != kCVReturnSuccess || !dst)
++        return NULL;
++    if (!copy_pixel_buffer_planes(src, dst)) {
++        CVPixelBufferRelease(dst);
++        return NULL;
++    }
++    CFDictionaryRef attachments = CVBufferCopyAttachments(src, kCVAttachmentMode_ShouldPropagate);
++    if (attachments) {
++        CVBufferSetAttachments(dst, attachments, kCVAttachmentMode_ShouldPropagate);
++        CFRelease(attachments);
++    }
++    return dst;
++}
++
++// The buffer to hand to the display layer, retained, with the tags it needs:
++// DVD/anamorphic aspect as a sample-aspect attachment (the layer ignores other
++// forms), and for passthrough the PQ transfer P5 may lose in VideoToolbox
++// while keeping its RPU (primaries and matrix stay unspecified). A buffer the
++// layer may hold (held) is never changed: the layer's own thread reads and
++// adds attachments meanwhile. A tag it needs now goes on a copy.
++static CVPixelBufferRef tag_source_buffer(struct vo *vo, CVPixelBufferRef buffer,
++                                          const struct mp_image_params *params,
++                                          bool passthrough, bool held)
++{
++    if (held && (tag_pixel_buffer_pixel_aspect(vo, buffer, false) ||
++                 (passthrough && restore_dolby_vision_transfer(buffer, params, false))))
++    {
++        buffer = copy_held_pixel_buffer(buffer);
++        if (!buffer)
++            return NULL;
++    } else {
++        CVPixelBufferRetain(buffer);
++    }
++    tag_pixel_buffer_pixel_aspect(vo, buffer, true);
++    if (passthrough)
++        restore_dolby_vision_transfer(buffer, params, true);
++    return buffer;
++}
++
+ static int clip_u8(double value)
+ {
+     return MPCLAMP((int)(value + 0.5), 0, 255);
+@@ -1676,10 +1741,9 @@ static void tag_sw_upload_metadata(struct vo *vo, CVPixelBufferRef pixbuf,
+     }
+ 
+     tag_pixel_buffer_color_metadata(pixbuf, params);
+-    CFDictionaryRef attachments = CVBufferGetAttachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
+     // The composite can remove per-frame HDR tags from this buffer in place.
+-    // Keep an immutable snapshot so the next upload restores the original tags.
+-    CFDictionaryRef snapshot = attachments ? CFDictionaryCreateCopy(NULL, attachments) : NULL;
++    // Keep a snapshot so the next upload restores the original tags.
++    CFDictionaryRef snapshot = CVBufferCopyAttachments(pixbuf, kCVAttachmentMode_ShouldPropagate);
+     clear_sw_upload_metadata(p);
+     p->sw_upload_attachments = snapshot;
+     p->sw_upload_params = stable;
+@@ -2383,6 +2447,36 @@ static CGImageRef render_subtitle_image(struct vo *vo, struct sub_bitmaps *imgs)
+     return result;
+ }
+ 
++// Tag an OSD image once, when it is created. A redraw while paused hands the
++// cached raster over again, and the layer may still hold it. The tags depend on
++// nothing that can change under a raster: new video parameters come with a
++// reconfig(), which drops it.
++static void tag_osd_image(struct vo *vo, CVPixelBufferRef pixbuf)
++{
++    // This raster can be smaller than the coded frame. Unlike transformed
++    // video buffers it still uses the coded grid and needs its source PAR.
++    int p_w = vo->params ? vo->params->p_w : 1;
++    int p_h = vo->params ? vo->params->p_h : 1;
++    if (p_w > 0 && p_h > 0 && p_w != p_h) {
++        NSDictionary *par = @{
++            (id)kCVImageBufferPixelAspectRatioHorizontalSpacingKey: @(p_w),
++            (id)kCVImageBufferPixelAspectRatioVerticalSpacingKey: @(p_h),
++        };
++        CVBufferSetAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey,
++            (__bridge CFDictionaryRef)par, kCVAttachmentMode_ShouldPropagate);
++    } else {
++        CVBufferRemoveAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey);
++    }
++    CVBufferSetAttachment(pixbuf, kCVImageBufferAlphaChannelIsOpaque,
++        kCFBooleanFalse, kCVAttachmentMode_ShouldPropagate);
++    CVBufferSetAttachment(pixbuf, kCVImageBufferAlphaChannelModeKey,
++        kCVImageBufferAlphaChannelMode_PremultipliedAlpha, kCVAttachmentMode_ShouldPropagate);
++    CVBufferSetAttachment(pixbuf, kCVImageBufferColorPrimariesKey,
++        kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
++    CVBufferSetAttachment(pixbuf, kCVImageBufferTransferFunctionKey,
++        kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
++}
++
+ static CVPixelBufferRef create_empty_osd_pixel_buffer(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+@@ -2433,6 +2527,7 @@ static CVPixelBufferRef create_empty_osd_pixel_buffer(struct vo *vo)
+     p->perf.clear_ns += mp_time_ns() - t;
+ 
+     CVPixelBufferUnlockBaseAddress(pixbuf, 0);
++    tag_osd_image(vo, pixbuf);
+     return pixbuf;
+ }
+ 
+@@ -2489,33 +2584,12 @@ static CVPixelBufferRef render_subtitle_pixel_buffer(struct vo *vo,
+     return pixbuf;
+ }
+ 
++// The image carries its tags already (tag_osd_image()): the layer may hold it
++// from an earlier sample.
+ static CMSampleBufferRef create_osd_image_sample(struct vo *vo,
+                                                 CVPixelBufferRef pixbuf,
+                                                 int64_t media_pts_ns)
+ {
+-    // This raster can be smaller than the coded frame. Unlike transformed
+-    // video buffers it still uses the coded grid and needs its source PAR.
+-    int p_w = vo->params ? vo->params->p_w : 1;
+-    int p_h = vo->params ? vo->params->p_h : 1;
+-    if (p_w > 0 && p_h > 0 && p_w != p_h) {
+-        NSDictionary *par = @{
+-            (id)kCVImageBufferPixelAspectRatioHorizontalSpacingKey: @(p_w),
+-            (id)kCVImageBufferPixelAspectRatioVerticalSpacingKey: @(p_h),
+-        };
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey,
+-            (__bridge CFDictionaryRef)par, kCVAttachmentMode_ShouldPropagate);
+-    } else {
+-        CVBufferRemoveAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey);
+-    }
+-    CVBufferSetAttachment(pixbuf, kCVImageBufferAlphaChannelIsOpaque,
+-        kCFBooleanFalse, kCVAttachmentMode_ShouldPropagate);
+-    CVBufferSetAttachment(pixbuf, kCVImageBufferAlphaChannelModeKey,
+-        kCVImageBufferAlphaChannelMode_PremultipliedAlpha, kCVAttachmentMode_ShouldPropagate);
+-    CVBufferSetAttachment(pixbuf, kCVImageBufferColorPrimariesKey,
+-        kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+-    CVBufferSetAttachment(pixbuf, kCVImageBufferTransferFunctionKey,
+-        kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
+-
+     CMSampleTimingInfo info = {
+         .presentationTimeStamp = cm_time_from_ns(media_pts_ns),
+         .duration = kCMTimeInvalid,
+@@ -2564,6 +2638,7 @@ static CMSampleBufferRef create_transparent_osd_sample(struct vo *vo, int64_t pt
+     }
+     memset(base, 0, CVPixelBufferGetBytesPerRow(pixbuf) * CVPixelBufferGetHeight(pixbuf));
+     CVPixelBufferUnlockBaseAddress(pixbuf, 0);
++    tag_osd_image(vo, pixbuf);
+     CMSampleBufferRef buf = create_osd_image_sample(vo, pixbuf, pts_ns);
+     CVPixelBufferRelease(pixbuf);
+     return buf;
+@@ -2823,21 +2898,24 @@ static struct avf_overlay_color get_overlay_color(struct vo *vo, CVPixelBufferRe
+         .transfer = AVF_BT1886,
+     };
+     get_yuv_coefficients(videoBuffer, &color.kr, &color.kb);
+-    CFTypeRef trc = CVBufferGetAttachment(videoBuffer, kCVImageBufferTransferFunctionKey, NULL);
++    CFTypeRef trc = avf_copy_attachment(videoBuffer, kCVImageBufferTransferFunctionKey);
+     if (trc) {
+         if (CFEqual(trc, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) color.transfer = AVF_PQ;
+         else if (CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) color.transfer = AVF_HLG;
+         else if (CFEqual(trc, kCVImageBufferTransferFunction_sRGB)) color.transfer = AVF_SRGB;
+         else if (CFEqual(trc, kCVImageBufferTransferFunction_Linear)) color.transfer = AVF_LINEAR;
++        CFRelease(trc);
+     }
+     enum pl_color_primaries prim = vo->params->color.primaries;
+-    CFTypeRef cvprim = CVBufferGetAttachment(videoBuffer, kCVImageBufferColorPrimariesKey, NULL);
++    CFTypeRef cvprim = avf_copy_attachment(videoBuffer, kCVImageBufferColorPrimariesKey);
+     const enum pl_color_primaries candidates[] = {
+         PL_COLOR_PRIM_BT_601_525, PL_COLOR_PRIM_BT_601_625, PL_COLOR_PRIM_BT_709,
+         PL_COLOR_PRIM_BT_2020, PL_COLOR_PRIM_DCI_P3, PL_COLOR_PRIM_DISPLAY_P3,
+     };
+     for (int i = 0; cvprim && i < MP_ARRAY_SIZE(candidates); i++)
+         if (CFEqual(cvprim, get_cv_color_primaries(candidates[i]))) prim = candidates[i];
++    if (cvprim)
++        CFRelease(cvprim);
+     if (prim == PL_COLOR_PRIM_UNKNOWN) prim = PL_COLOR_PRIM_BT_709;
+     if (!p->overlay_matrix_valid || p->overlay_matrix_primaries != prim) {
+         pl_matrix3x3 matrix = pl_get_color_mapping_matrix(
+@@ -3172,7 +3250,7 @@ static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuf
+ 
+     if (!p->has_subtitle)
+         return NULL;
+-    if (CVBufferGetAttachment(videoBuffer, CFSTR("DolbyVisionRPUData"), NULL)) {
++    if (avf_has_attachment(videoBuffer, CFSTR("DolbyVisionRPUData"))) {
+         if (!p->dovi_geometry_skip_logged) {
+             MP_WARN(vo, "Dolby Vision RPU frame: native OSD composition skipped\n");
+             p->dovi_geometry_skip_logged = true;
+@@ -3381,12 +3459,15 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
+                                        CVPixelBufferRef pixbuf)
+ {
+     struct priv *p = vo->priv;
+-    CFTypeRef converted = pixbuf ? CVBufferGetAttachment(pixbuf,
+-        CFSTR("MPVUI.NativeDolbyVisionProfile7To81"), NULL) : NULL;
++    CFTypeRef converted_value = pixbuf ? avf_copy_attachment(pixbuf,
++        CFSTR("MPVUI.NativeDolbyVisionProfile7To81")) : NULL;
++    bool converted = converted_value != NULL;
++    bool converted_enabled = converted && CFEqual(converted_value, kCFBooleanTrue);
++    if (converted_value)
++        CFRelease(converted_value);
+     // Converted DV still requires native session identity and decoder RPU,
+     // even without container color tags.
+-    if (converted && (!CFEqual(converted, kCFBooleanTrue) ||
+-                      !p->opts->native_dovi_profile7)) {
++    if (converted && (!converted_enabled || !p->opts->native_dovi_profile7)) {
+         report_unsupported_dovi(vo, "P7 conversion was not explicitly enabled for this output");
+         return false;
+     }
+@@ -3414,42 +3495,55 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
+         report_unsupported_dovi(vo, "software Dolby Vision needs libplacebo reshaping");
+         return false;
+     }
+-    CFTypeRef native = CVBufferGetAttachment(pixbuf,
+-        CFSTR("MPVUI.NativeDolbyVisionSession"), NULL);
+-    CFTypeRef rpu = CVBufferGetAttachment(pixbuf, CFSTR("DolbyVisionRPUData"), NULL);
+-    if (!native || !CFEqual(native, kCFBooleanTrue) || !rpu ||
+-        CFGetTypeID(rpu) != CFDataGetTypeID() || CFDataGetLength((CFDataRef)rpu) == 0) {
+-        struct priv *p = vo->priv;
++    bool native = avf_attachment_equals(pixbuf,
++        CFSTR("MPVUI.NativeDolbyVisionSession"), kCFBooleanTrue);
++    CFTypeRef rpu = avf_copy_attachment(pixbuf, CFSTR("DolbyVisionRPUData"));
++    bool rpu_data = rpu && CFGetTypeID(rpu) == CFDataGetTypeID();
++    long rpu_bytes = rpu_data ? (long)CFDataGetLength((CFDataRef)rpu) : -1L;
++    unsigned long rpu_type = rpu ? (unsigned long)CFGetTypeID(rpu) : 0;
++    bool rpu_present = rpu != NULL;
++    if (rpu)
++        CFRelease(rpu);
++    if (!native || rpu_bytes <= 0) {
+         if (!p->dovi_unsupported_logged) {
+-            CFTypeRef primaries = CVBufferGetAttachment(pixbuf, kCVImageBufferColorPrimariesKey, NULL);
+-            CFTypeRef transfer = CVBufferGetAttachment(pixbuf, kCVImageBufferTransferFunctionKey, NULL);
+-            CFTypeRef matrix = CVBufferGetAttachment(pixbuf, kCVImageBufferYCbCrMatrixKey, NULL);
+-            bool rpu_data = rpu && CFGetTypeID(rpu) == CFDataGetTypeID();
++            CFTypeRef primaries = avf_copy_attachment(pixbuf, kCVImageBufferColorPrimariesKey);
++            CFTypeRef transfer = avf_copy_attachment(pixbuf, kCVImageBufferTransferFunctionKey);
++            CFTypeRef matrix = avf_copy_attachment(pixbuf, kCVImageBufferYCbCrMatrixKey);
+             MP_VERBOSE(vo, "Native Dolby Vision metadata: marker=%s RPU=%s "
+                            "RPUtype=%lu expectedDataType=%lu RPUbytes=%ld "
+                            "pixelFormat=%08x primaries=%s transfer=%s matrix=%s\n",
+-                       native && CFEqual(native, kCFBooleanTrue) ? "yes" : "no",
+-                       rpu ? "present" : "absent",
+-                       rpu ? (unsigned long)CFGetTypeID(rpu) : 0,
++                       native ? "yes" : "no",
++                       rpu_present ? "present" : "absent",
++                       rpu_type,
+                        (unsigned long)CFDataGetTypeID(),
+-                       rpu_data ? (long)CFDataGetLength((CFDataRef)rpu) : -1L,
++                       rpu_bytes,
+                        (unsigned int)CVPixelBufferGetPixelFormatType(pixbuf),
+                        primaries ? [[(__bridge id)primaries description] UTF8String] : "unset",
+                        transfer ? [[(__bridge id)transfer description] UTF8String] : "unset",
+                        matrix ? [[(__bridge id)matrix description] UTF8String] : "unset");
++            if (primaries)
++                CFRelease(primaries);
++            if (transfer)
++                CFRelease(transfer);
++            if (matrix)
++                CFRelease(matrix);
+         }
+         report_unsupported_dovi(vo, "decoder supplied no validated native Dolby Vision sample metadata");
+         return false;
+     }
+     int profile = -1, compatibility = -1;
+-    CFTypeRef profile_value = CVBufferGetAttachment(pixbuf,
+-        CFSTR("MPVUI.NativeDolbyVisionSessionProfile"), NULL);
+-    CFTypeRef compatibility_value = CVBufferGetAttachment(pixbuf,
+-        CFSTR("MPVUI.NativeDolbyVisionSessionCompatibility"), NULL);
++    CFTypeRef profile_value = avf_copy_attachment(pixbuf,
++        CFSTR("MPVUI.NativeDolbyVisionSessionProfile"));
++    CFTypeRef compatibility_value = avf_copy_attachment(pixbuf,
++        CFSTR("MPVUI.NativeDolbyVisionSessionCompatibility"));
+     if (profile_value && CFGetTypeID(profile_value) == CFNumberGetTypeID())
+         CFNumberGetValue(profile_value, kCFNumberIntType, &profile);
+     if (compatibility_value && CFGetTypeID(compatibility_value) == CFNumberGetTypeID())
+         CFNumberGetValue(compatibility_value, kCFNumberIntType, &compatibility);
++    if (profile_value)
++        CFRelease(profile_value);
++    if (compatibility_value)
++        CFRelease(compatibility_value);
+     int state = (converted ? 20000 : 10000) + (profile + 1) * 100 + compatibility + 1;
+     if (p->dovi_validated_state != state) {
+         MP_INFO(vo, "MPVUI_NATIVE_DOLBY_VISION_VALIDATED: profile7-to81=%s "
+@@ -3460,6 +3554,20 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
+     return true;
+ }
+ 
++// The buffer's propagated attachments as an owned copy, and in *equal whether
++// they equal `cached`. CVBufferGetAttachments returns the buffer's own
++// dictionary without retaining it, and another thread may change it while it
++// is read: a paused redraw hands over a buffer the display layer holds.
++static CFDictionaryRef copy_format_attachments(CVPixelBufferRef buffer,
++                                               CFDictionaryRef cached, bool *equal)
++{
++    CFDictionaryRef attachments =
++        CVBufferCopyAttachments(buffer, kCVAttachmentMode_ShouldPropagate);
++    *equal = attachments == cached ||
++             (attachments && cached && CFEqual(attachments, cached));
++    return attachments;
++}
++
+ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *mpi)
+ {
+     @autoreleasepool {
+@@ -3496,7 +3604,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+         // invalidates metadata and makes DV output near-black. Preserve
+         // unzoomed, correct passthrough.
+         if (applyGeometry && pixbuf &&
+-            CVBufferGetAttachment(pixbuf, CFSTR("DolbyVisionRPUData"), NULL)) {
++            avf_has_attachment(pixbuf, CFSTR("DolbyVisionRPUData"))) {
+             if (!p->dovi_geometry_skip_logged) {
+                 MP_WARN(vo, "Dolby Vision passthrough frame; ignoring video "
+                             "zoom/pan instead of destroying DV output\n");
+@@ -3587,28 +3695,39 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+             .decodeTimeStamp = kCMTimeInvalid
+         };
+ 
+-        // DVD/anamorphic aspect requires sample-aspect buffer attachment;
+-        // AVSampleBufferDisplayLayer ignores other forms.
+-        tag_pixel_buffer_pixel_aspect(vo, finalBuffer);
+-
+-        // P5 may keep RPU but lose VideoToolbox PQ tag. Leave
+-        // primaries/matrix unspecified.
+-        if (mpi->imgfmt == IMGFMT_VIDEOTOOLBOX && finalBuffer == pixbuf)
+-            restore_dolby_vision_transfer(finalBuffer, &mpi->params);
++        // A paused redraw hands over the buffer the display layer received
++        // last, which it may still hold.
++        CVPixelBufferRef tagged = tag_source_buffer(vo, finalBuffer, &mpi->params,
++            mpi->imgfmt == IMGFMT_VIDEOTOOLBOX && finalBuffer == pixbuf,
++            finalBuffer == pixbuf && pixbuf == p->handed_off_pixbuf);
++        if (!tagged) {
++            MP_ERR(vo, "Failed to copy a redrawn frame to tag it\n");
++            if (needsRelease)
++                CVPixelBufferRelease(finalBuffer);
++            if (pixbufNeedsRelease)
++                CVPixelBufferRelease(pixbuf);
++            return NULL;
++        }
++        if (needsRelease)
++            CVPixelBufferRelease(finalBuffer);
++        finalBuffer = tagged;
++        needsRelease = true;
+ 
+         // Cache format description while
+         // CMVideoFormatDescriptionMatchesImageBuffer matches dimensions,
+         // format, and attachments. Reconfig, geometry/compositing, or color
+         // changes invalidate it.
+         CMVideoFormatDescriptionRef format = p->video_format_desc;
+-        CFDictionaryRef attachments = CVBufferGetAttachments(finalBuffer, kCVAttachmentMode_ShouldPropagate);
+-        bool metadata_equal = attachments == p->video_format_attachments ||
+-            (attachments && p->video_format_attachments && CFEqual(attachments, p->video_format_attachments));
++        bool metadata_equal;
++        CFDictionaryRef attachments = copy_format_attachments(
++            finalBuffer, p->video_format_attachments, &metadata_equal);
+         if (!format || !metadata_equal || !CMVideoFormatDescriptionMatchesImageBuffer(format, finalBuffer)) {
+             CMVideoFormatDescriptionRef new_format = NULL;
+             OSStatus desc_err = CMVideoFormatDescriptionCreateForImageBuffer(
+                 NULL, finalBuffer, &new_format);
+             if (desc_err != noErr || !new_format) {
++                if (attachments)
++                    CFRelease(attachments);
+                 MP_ERR(vo, "Failed to create format description: %d\n", (int)desc_err);
+                 if (needsRelease)
+                     CVPixelBufferRelease(finalBuffer);
+@@ -3620,9 +3739,12 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+                 CFRelease(p->video_format_desc);
+             p->video_format_desc = new_format;
+             if (p->video_format_attachments) CFRelease(p->video_format_attachments);
+-            p->video_format_attachments = attachments ? CFDictionaryCreateCopy(NULL, attachments) : NULL;
++            p->video_format_attachments = attachments;
++            attachments = NULL;
+             format = new_format;
+         }
++        if (attachments)
++            CFRelease(attachments);
+ 
+         CMSampleBufferRef buf = NULL;
+         OSStatus err = CMSampleBufferCreateReadyWithImageBuffer(NULL, finalBuffer, format, &info, &buf);
+@@ -3669,6 +3791,15 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+             }
+         }
+ 
++        // An upload is a new buffer on every call; only the decoder's buffer
++        // comes back on a redraw.
++        CVPixelBufferRef handed_off = pixbufNeedsRelease ? NULL : pixbuf;
++        if (p->handed_off_pixbuf != handed_off) {
++            if (p->handed_off_pixbuf)
++                CVPixelBufferRelease(p->handed_off_pixbuf);
++            p->handed_off_pixbuf = handed_off ? CVPixelBufferRetain(handed_off) : NULL;
++        }
++
+         // Release owned composite buffer.
+         if (needsRelease)
+             CVPixelBufferRelease(finalBuffer);
+@@ -4008,6 +4139,8 @@ static void uninit(struct vo *vo)
+ 
+     if (p->video_format_attachments) CFRelease(p->video_format_attachments);
+     p->video_format_attachments = NULL;
++    if (p->handed_off_pixbuf) CVPixelBufferRelease(p->handed_off_pixbuf);
++    p->handed_off_pixbuf = NULL;
+     release_ci_compositor(p);
+ 
+     [p->displayLayer release];

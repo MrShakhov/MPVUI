@@ -383,6 +383,18 @@ struct MPVDisplayMatchingCoordinatorTests {
     }
 
     @Test
+    func `a preparation applies the criteria while the load seeks to the start`() throws {
+        let content = try #require(MPVDisplayMatchingContent(media: media(), outputUsesHDR: true))
+        var state = MPVDisplayMatchingState()
+
+        // mpv's load restarts playback at the start: the decoded signal comes
+        // while the state reads seeking, and the first frame only after it.
+        #expect(update(&state, content, playback: .seeking) == .keep)
+        #expect(update(&state, content, playback: .seeking, preparing: true) == .apply(content))
+        #expect(update(&state, content, playback: .paused, preparing: true) == .keep)
+    }
+
+    @Test
     func `blackout defers next item criteria until switch completes`() throws {
         let first = try #require(MPVDisplayMatchingContent(media: media(), outputUsesHDR: true))
         let next = try #require(MPVDisplayMatchingContent(media: media(fps: 60), outputUsesHDR: true))
@@ -512,7 +524,8 @@ struct MPVDisplayMatchingCoordinatorTests {
         active: Bool = true,
         switching: Bool = false,
         noVideo: Bool = false,
-        frame: Bool = false
+        frame: Bool = false,
+        preparing: Bool = false
     ) -> MPVDisplayMatchingState.Action {
         state.update(
             candidate: candidate,
@@ -522,7 +535,8 @@ struct MPVDisplayMatchingCoordinatorTests {
             isActive: active,
             modeSwitchInProgress: switching,
             hasNoVideo: noVideo,
-            hasVideoFrame: frame
+            hasVideoFrame: frame,
+            isPreparing: preparing
         )
     }
 }
