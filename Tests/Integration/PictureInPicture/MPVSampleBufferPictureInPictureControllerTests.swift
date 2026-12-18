@@ -203,6 +203,49 @@ struct MPVSampleBufferPictureInPictureControllerTests {
     }
 
     @Test
+    func `ending native rendering can release the last reference to the player`() {
+        weak var releasedPlayer: MPVPlayer?
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.isHidden = false
+
+        // UIKit autoreleases views it moves, so each step drains its pool.
+        let pip = autoreleasepool {
+            let player = MPVPlayer(configuration: .init(
+                additionalOptions: ["ao": "null"],
+                automaticallyPlays: false,
+                hardwareDecoding: .disabled,
+                videoOutput: .sampleBuffer
+            ))
+            releasedPlayer = player
+
+            let surface = MPVPlatformVideoPlayer(player: player)
+            host.view.addSubview(surface)
+            surface.activateRenderingSurface()
+
+            let pip = player.pictureInPicture
+            pip.setNativeRendering(true)
+
+            // The app hands the player over while picture in picture runs:
+            // only the controller's overlay surface still holds the player.
+            surface.detach()
+            surface.removeFromSuperview()
+            return pip
+        }
+        #expect(releasedPlayer != nil)
+
+        // The player's deinit invalidates the controller from inside this call.
+        autoreleasepool {
+            pip.setNativeRendering(false)
+        }
+
+        #expect(releasedPlayer == nil)
+        window.isHidden = true
+        window.rootViewController = nil
+    }
+
+    @Test
     func `start before native video is ready reports failure without a pending transition`() {
         let player = MPVPlayer()
 
