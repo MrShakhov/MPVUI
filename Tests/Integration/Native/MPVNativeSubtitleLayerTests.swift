@@ -82,6 +82,12 @@ struct MPVNativeSubtitleLayerTests {
         let subtitle = try alpha(overlay)
         #expect(subtitle.height == 90)
         #expect(subtitle.visible < subtitle.width * subtitle.height)
+        // The raster carries its tags from its creation; the layer blends by them.
+        let raster = try #require(overlay.sampleBufferRenderer.displayedPixelBuffer())
+        let tags = CVBufferCopyAttachments(raster, .shouldPropagate) as? [String: Any] ?? [:]
+        #expect(tags[kCVImageBufferTransferFunctionKey as String] as? String == kCVImageBufferTransferFunction_sRGB as String)
+        #expect(tags[kCVImageBufferAlphaChannelModeKey as String] as? String
+            == kCVImageBufferAlphaChannelMode_PremultipliedAlpha as String)
         #expect(try luma(video) == original)
 
         // Acknowledgment requires a frame from the new route, including when

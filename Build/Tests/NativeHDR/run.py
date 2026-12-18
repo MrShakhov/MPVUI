@@ -122,6 +122,9 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
         "static bool copy_pixel_buffer_planes(",
         "static CVPixelBufferRef copy_held_pixel_buffer(",
         "static CVPixelBufferRef tag_source_buffer(",
+        "static CMTime cm_time_from_ns(",
+        "static void tag_osd_image(",
+        "static CMSampleBufferRef create_osd_image_sample(",
     ]:
         start = vo_source.index(signature)
         end = vo_source.index("\n}", start) + 2

@@ -25,6 +25,10 @@ only when the buffer lacks them, and on a redraw of the last decoder buffer
 handed over (handed_off_pixbuf) puts a tag the buffer needs now on a copy
 of its pixels and attachments.
 
+The subtitle layer is a display layer too, and a paused redraw hands it the
+cached raster again: tag_osd_image() tags the raster once, when it is
+created, instead of with every sample.
+
 diff --git a/video/out/avfoundation_color.h b/video/out/avfoundation_color.h
 --- a/video/out/avfoundation_color.h
 +++ b/video/out/avfoundation_color.h
@@ -282,7 +286,96 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      clear_sw_upload_metadata(p);
      p->sw_upload_attachments = snapshot;
      p->sw_upload_params = stable;
-@@ -2823,21 +2887,24 @@ static struct avf_overlay_color get_overlay_color(struct vo *vo, CVPixelBufferRe
+@@ -2383,6 +2447,36 @@ static CGImageRef render_subtitle_image(struct vo *vo, struct sub_bitmaps *imgs)
+     return result;
+ }
+ 
++// Tag an OSD image once, when it is created. A redraw while paused hands the
++// cached raster over again, and the layer may still hold it. The tags depend on
++// nothing that can change under a raster: new video parameters come with a
++// reconfig(), which drops it.
++static void tag_osd_image(struct vo *vo, CVPixelBufferRef pixbuf)
++{
++    // This raster can be smaller than the coded frame. Unlike transformed
++    // video buffers it still uses the coded grid and needs its source PAR.
++    int p_w = vo->params ? vo->params->p_w : 1;
++    int p_h = vo->params ? vo->params->p_h : 1;
++    if (p_w > 0 && p_h > 0 && p_w != p_h) {
++        NSDictionary *par = @{
++            (id)kCVImageBufferPixelAspectRatioHorizontalSpacingKey: @(p_w),
++            (id)kCVImageBufferPixelAspectRatioVerticalSpacingKey: @(p_h),
++        };
++        CVBufferSetAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey,
++            (__bridge CFDictionaryRef)par, kCVAttachmentMode_ShouldPropagate);
++    } else {
++        CVBufferRemoveAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey);
++    }
++    CVBufferSetAttachment(pixbuf, kCVImageBufferAlphaChannelIsOpaque,
++        kCFBooleanFalse, kCVAttachmentMode_ShouldPropagate);
++    CVBufferSetAttachment(pixbuf, kCVImageBufferAlphaChannelModeKey,
++        kCVImageBufferAlphaChannelMode_PremultipliedAlpha, kCVAttachmentMode_ShouldPropagate);
++    CVBufferSetAttachment(pixbuf, kCVImageBufferColorPrimariesKey,
++        kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
++    CVBufferSetAttachment(pixbuf, kCVImageBufferTransferFunctionKey,
++        kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
++}
++
+ static CVPixelBufferRef create_empty_osd_pixel_buffer(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+@@ -2433,6 +2527,7 @@ static CVPixelBufferRef create_empty_osd_pixel_buffer(struct vo *vo)
+     p->perf.clear_ns += mp_time_ns() - t;
+ 
+     CVPixelBufferUnlockBaseAddress(pixbuf, 0);
++    tag_osd_image(vo, pixbuf);
+     return pixbuf;
+ }
+ 
+@@ -2489,33 +2584,12 @@ static CVPixelBufferRef render_subtitle_pixel_buffer(struct vo *vo,
+     return pixbuf;
+ }
+ 
++// The image carries its tags already (tag_osd_image()): the layer may hold it
++// from an earlier sample.
+ static CMSampleBufferRef create_osd_image_sample(struct vo *vo,
+                                                 CVPixelBufferRef pixbuf,
+                                                 int64_t media_pts_ns)
+ {
+-    // This raster can be smaller than the coded frame. Unlike transformed
+-    // video buffers it still uses the coded grid and needs its source PAR.
+-    int p_w = vo->params ? vo->params->p_w : 1;
+-    int p_h = vo->params ? vo->params->p_h : 1;
+-    if (p_w > 0 && p_h > 0 && p_w != p_h) {
+-        NSDictionary *par = @{
+-            (id)kCVImageBufferPixelAspectRatioHorizontalSpacingKey: @(p_w),
+-            (id)kCVImageBufferPixelAspectRatioVerticalSpacingKey: @(p_h),
+-        };
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey,
+-            (__bridge CFDictionaryRef)par, kCVAttachmentMode_ShouldPropagate);
+-    } else {
+-        CVBufferRemoveAttachment(pixbuf, kCVImageBufferPixelAspectRatioKey);
+-    }
+-    CVBufferSetAttachment(pixbuf, kCVImageBufferAlphaChannelIsOpaque,
+-        kCFBooleanFalse, kCVAttachmentMode_ShouldPropagate);
+-    CVBufferSetAttachment(pixbuf, kCVImageBufferAlphaChannelModeKey,
+-        kCVImageBufferAlphaChannelMode_PremultipliedAlpha, kCVAttachmentMode_ShouldPropagate);
+-    CVBufferSetAttachment(pixbuf, kCVImageBufferColorPrimariesKey,
+-        kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+-    CVBufferSetAttachment(pixbuf, kCVImageBufferTransferFunctionKey,
+-        kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
+-
+     CMSampleTimingInfo info = {
+         .presentationTimeStamp = cm_time_from_ns(media_pts_ns),
+         .duration = kCMTimeInvalid,
+@@ -2564,6 +2638,7 @@ static CMSampleBufferRef create_transparent_osd_sample(struct vo *vo, int64_t pt
+     }
+     memset(base, 0, CVPixelBufferGetBytesPerRow(pixbuf) * CVPixelBufferGetHeight(pixbuf));
+     CVPixelBufferUnlockBaseAddress(pixbuf, 0);
++    tag_osd_image(vo, pixbuf);
+     CMSampleBufferRef buf = create_osd_image_sample(vo, pixbuf, pts_ns);
+     CVPixelBufferRelease(pixbuf);
+     return buf;
+@@ -2823,21 +2898,24 @@ static struct avf_overlay_color get_overlay_color(struct vo *vo, CVPixelBufferRe
          .transfer = AVF_BT1886,
      };
      get_yuv_coefficients(videoBuffer, &color.kr, &color.kb);
@@ -309,7 +402,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      if (prim == PL_COLOR_PRIM_UNKNOWN) prim = PL_COLOR_PRIM_BT_709;
      if (!p->overlay_matrix_valid || p->overlay_matrix_primaries != prim) {
          pl_matrix3x3 matrix = pl_get_color_mapping_matrix(
-@@ -3172,7 +3239,7 @@ static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuf
+@@ -3172,7 +3250,7 @@ static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuf
  
      if (!p->has_subtitle)
          return NULL;
@@ -318,7 +411,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          if (!p->dovi_geometry_skip_logged) {
              MP_WARN(vo, "Dolby Vision RPU frame: native OSD composition skipped\n");
              p->dovi_geometry_skip_logged = true;
-@@ -3381,12 +3448,15 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
+@@ -3381,12 +3459,15 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
                                         CVPixelBufferRef pixbuf)
  {
      struct priv *p = vo->priv;
@@ -338,7 +431,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          report_unsupported_dovi(vo, "P7 conversion was not explicitly enabled for this output");
          return false;
      }
-@@ -3414,42 +3484,55 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
+@@ -3414,42 +3495,55 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
          report_unsupported_dovi(vo, "software Dolby Vision needs libplacebo reshaping");
          return false;
      }
@@ -412,7 +505,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      int state = (converted ? 20000 : 10000) + (profile + 1) * 100 + compatibility + 1;
      if (p->dovi_validated_state != state) {
          MP_INFO(vo, "MPVUI_NATIVE_DOLBY_VISION_VALIDATED: profile7-to81=%s "
-@@ -3460,6 +3543,20 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
+@@ -3460,6 +3554,20 @@ static bool validate_native_dovi_frame(struct vo *vo, struct mp_image *mpi,
      return true;
  }
  
@@ -433,7 +526,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *mpi)
  {
      @autoreleasepool {
-@@ -3496,7 +3593,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3496,7 +3604,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
          // invalidates metadata and makes DV output near-black. Preserve
          // unzoomed, correct passthrough.
          if (applyGeometry && pixbuf &&
@@ -442,7 +535,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
              if (!p->dovi_geometry_skip_logged) {
                  MP_WARN(vo, "Dolby Vision passthrough frame; ignoring video "
                              "zoom/pan instead of destroying DV output\n");
-@@ -3587,28 +3684,39 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3587,28 +3695,39 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
              .decodeTimeStamp = kCMTimeInvalid
          };
  
@@ -493,7 +586,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
                  MP_ERR(vo, "Failed to create format description: %d\n", (int)desc_err);
                  if (needsRelease)
                      CVPixelBufferRelease(finalBuffer);
-@@ -3620,9 +3728,12 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3620,9 +3739,12 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
                  CFRelease(p->video_format_desc);
              p->video_format_desc = new_format;
              if (p->video_format_attachments) CFRelease(p->video_format_attachments);
@@ -507,7 +600,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  
          CMSampleBufferRef buf = NULL;
          OSStatus err = CMSampleBufferCreateReadyWithImageBuffer(NULL, finalBuffer, format, &info, &buf);
-@@ -3669,6 +3780,15 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+@@ -3669,6 +3791,15 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
              }
          }
  
@@ -523,7 +616,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          // Release owned composite buffer.
          if (needsRelease)
              CVPixelBufferRelease(finalBuffer);
-@@ -4008,6 +4128,8 @@ static void uninit(struct vo *vo)
+@@ -4008,6 +4139,8 @@ static void uninit(struct vo *vo)
  
      if (p->video_format_attachments) CFRelease(p->video_format_attachments);
      p->video_format_attachments = NULL;
