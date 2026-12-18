@@ -45,6 +45,16 @@ package enum MPVRenderingOptions {
             options["hwdec-threads"] = "2"
         }
 
+        if backend == .sampleBuffer {
+            // Decode on a thread of its own, a few frames ahead, so a switch between software
+            // and VideoToolbox decoding (80-150 ms on an A10X) or a slow software frame doesn't
+            // hold up frames past the display layer's queue lead. max-bytes doesn't count VideoToolbox frames, so frames
+            // and seconds bound it (~25 MB at 1080p NV12, ~200 MB at 4K P010).
+            options["vd-queue-enable"] = "yes"
+            options["vd-queue-max-secs"] = "0.35"
+            options["vd-queue-max-samples"] = "8"
+        }
+
         return options
     }
 

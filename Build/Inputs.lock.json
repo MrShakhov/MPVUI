@@ -1297,6 +1297,30 @@
           "sha256": "8f94c950fbd683c6208377f0aa4ce5df3aa187721634f6a927fb65009c1a85fc"
         },
         {
+          "id": "0032-videotoolbox-return-at-idr",
+          "path": "Build/Patches/mpv/0032-videotoolbox-return-at-idr.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "136abe69efbbfeafb36c4c531f9bd56fd155aafa2e6a409b73145dfc9423bc38"
+        },
+        {
+          "id": "0033-frame-gap-counts-as-one-frame",
+          "path": "Build/Patches/mpv/0033-frame-gap-counts-as-one-frame.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "b77f9e95471472fdf70c3d3284b0940562da33e78c9061693af37e62a1355ab3"
+        },
+        {
+          "id": "0034-decoder-switch-keeps-queue-lead",
+          "path": "Build/Patches/mpv/0034-decoder-switch-keeps-queue-lead.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "dda84f54b315ddadc4874678b5d6981629fb56669e4d848e91c5ed8e214b9b2e"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
