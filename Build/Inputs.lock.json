@@ -1321,6 +1321,22 @@
           "sha256": "dda84f54b315ddadc4874678b5d6981629fb56669e4d848e91c5ed8e214b9b2e"
         },
         {
+          "id": "0035-avfoundation-host-queue-lead-and-pause-timebase",
+          "path": "Build/Patches/mpv/0035-avfoundation-host-queue-lead-and-pause-timebase.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "ef6ded4109e6df24dd3dbe330f4a8323a6023fe1ecf69a313b79640abee515df"
+        },
+        {
+          "id": "0036-avfoundation-paused-reset-keeps-picture",
+          "path": "Build/Patches/mpv/0036-avfoundation-paused-reset-keeps-picture.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "493ea3a18b409efe91acf79b3fbf14659d97fd430e3fb7024b84c146c5d3026e"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

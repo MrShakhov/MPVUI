@@ -15,17 +15,19 @@
 #define MP_WARN(...) assert(!"CoreMedia timebase operation failed")
 
 #include "timing_core.h"
+#include "vo_pause_clock.h"
 
 struct mp_image {
     double pts;
 };
 struct vo_frame {
     struct mp_image *current;
-    bool repeat, redraw;
+    bool repeat, redraw, still;
     int64_t pts;
     double playback_rate;
     bool display_synced;
     double ideal_frame_duration, duration;
+    struct mp_pause_clock pause_clock;
 };
 struct priv {
     struct mp_image *next_image;
@@ -40,6 +42,9 @@ struct priv {
     int64_t last_rate_update_ns, last_servo_eval_ns, diag_drift_peak_ns;
     int diag_rate_update_count, diag_anchor_count;
     int64_t pool_frame_duration_ns;
+    int64_t next_sample_pts_ns;
+    bool presentation_host, host_replace_paused;
+    bool reset_flush_pending;
 };
 struct vo {
     struct priv *priv;
@@ -52,6 +57,12 @@ static int64_t mp_time_ns(void) {
 // Image ownership is unrelated to timing. The test retains all synthetic frames.
 static void mp_image_unrefp(struct mp_image **image) { *image = NULL; }
 static struct mp_image *mp_image_new_ref(struct mp_image *image) { return image; }
+// Host presentation isn't exercised here (presentation_host stays false).
+static void prepare_host_sample_time(struct vo *vo, struct vo_frame *frame) {
+    (void)vo;
+    (void)frame;
+    assert(!"host presentation");
+}
 
 #include "timing_functions.h"
 
@@ -100,7 +111,34 @@ int main(void) {
     present(&vo, 3, 1.25, false);
     present(&vo, 3.2, 1.25, false);
 
+    // A frame with nothing to draw takes its sample time from the pause clock
+    // it was queued with, which stands still while paused.
+    struct vo_frame empty = {.pause_clock = {0}};
+    p.host_replace_paused = true;
+    mp_pause_clock_set(&empty.pause_clock, true, mp_time_ns() - MP_TIME_MS_TO_NS(500));
+    int64_t paused_at = mp_pause_clock_time(&empty.pause_clock, mp_time_ns());
+    assert(draw_frame(&vo, &empty));
+    assert(p.next_sample_pts_ns == paused_at);
+    assert(!p.host_replace_paused);
+
+    // A redraw while a paused reset waits for the seek's first frame draws
+    // nothing: mpv's current frame is from before the seek. The seek's frame
+    // itself (a real deadline) is drawn.
+    struct mp_image before_seek = {.pts = 30};
+    p.reset_flush_pending = true;
+    struct vo_frame redraw = {.current = &before_seek, .redraw = true, .still = true};
+    assert(draw_frame(&vo, &redraw));
+    assert(!p.next_image);
+    struct vo_frame seek_frame = {.current = &before_seek, .still = true, .pts = mp_time_ns(), .playback_rate = 1};
+    assert(draw_frame(&vo, &seek_frame));
+    assert(p.next_image == &before_seek);
+    mp_image_unrefp(&p.next_image);
+    p.reset_flush_pending = false;
+    assert(draw_frame(&vo, &redraw));
+    assert(p.next_image == &before_seek);
+    mp_image_unrefp(&p.next_image);
+
     CFRelease(p.timebase);
-    puts("Presentation timing: first-frame speed changes, paused redraw, seek and irregular cadence passed");
+    puts("Presentation timing: first-frame speed changes, paused redraw, seek, irregular cadence, empty frames on the pause clock and redraws during a paused reset passed");
     return 0;
 }
