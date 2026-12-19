@@ -12,19 +12,21 @@ enum LoopbackTransport {
         return true
     }
 
+    /// A free port whose successor is free too: an RTP reader on it also binds the next port for RTCP.
     static func availablePort(ipProtocol: Int32 = 0) throws -> UInt16 {
-        let socket = try openSocket(ipProtocol: ipProtocol)
-        defer { Darwin.close(socket) }
-        var address = endpoint(0)
-        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
-        try withUnsafeMutablePointer(to: &address) { pointer in
-            try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { endpoint in
-                guard Darwin.bind(socket, endpoint, size) == 0,
-                      Darwin.getsockname(socket, endpoint, &size) == 0
-                else { throw socketError() }
+        while true {
+            let socket = try openSocket(ipProtocol: ipProtocol)
+            defer { Darwin.close(socket) }
+            guard let port = bind(socket, to: 0) else { throw socketError() }
+            guard port < UInt16.max else { continue }
+
+            let nextSocket = try openSocket(ipProtocol: ipProtocol)
+            defer { Darwin.close(nextSocket) }
+            if bind(nextSocket, to: port + 1) != nil {
+                return port
             }
+            guard errno == EADDRINUSE else { throw socketError() }
         }
-        return UInt16(bigEndian: address.sin_port)
     }
 
     static func isUDPPortBound(_ port: UInt16) throws -> Bool {
@@ -94,6 +96,19 @@ enum LoopbackTransport {
             let packet = fixture.loopTicks == 0 ? packets.nextRecorded() : packets.next()
             return packet.map { ($0.data, .microseconds($0.delay)) }
         }
+    }
+
+    /// Binds on every address, as FFmpeg's readers do, and returns the bound port.
+    private static func bind(_ socket: Int32, to port: UInt16) -> UInt16? {
+        var address = endpoint(port)
+        address.sin_addr = in_addr(s_addr: INADDR_ANY)
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let result = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { endpoint in
+                Darwin.bind(socket, endpoint, size) == 0 ? Darwin.getsockname(socket, endpoint, &size) : -1
+            }
+        }
+        return result == 0 ? UInt16(bigEndian: address.sin_port) : nil
     }
 
     private static func send(to port: UInt16, ipProtocol: Int32 = 0, nextPacket: () -> (Data, Duration)?) async throws {
