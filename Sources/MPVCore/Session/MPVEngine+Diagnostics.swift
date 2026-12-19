@@ -47,6 +47,10 @@ package extension MPVSession {
 
         recordPersistentCommandMutation(arguments)
 
+        if MPVOptionOwnership.movesPlayback(arguments) {
+            cancelPauses()
+        }
+
         switch command {
         case "loadfile":
             lifecycleDiagnostics.loadCommands &+= 1

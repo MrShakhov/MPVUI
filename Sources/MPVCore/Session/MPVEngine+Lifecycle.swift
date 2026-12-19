@@ -224,6 +224,7 @@ package extension MPVSession {
         diagnosticsTimer?.cancel()
         diagnosticsTimer = nil
         cancelPendingSeek()
+        cancelPauses()
 
         // A deferred load has no native session to retire. Preserve its
         // pending state across surface changes, but fully clear it on shutdown.

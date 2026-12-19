@@ -609,6 +609,12 @@ struct MPVExternalPlaybackTests {
         #expect(player.externalPlayback.systemPlayer.isMuted)
         player.seek(to: .seconds(2))
         try await eventually("system seek") { abs(player.position.seconds - 2) < 0.2 && player.state == .paused }
+        player.play()
+        try await eventually("system playback") { player.externalPlayback.systemPlayer.rate > 0 }
+        #expect(await player.pauseAndWait() == nil)
+        #expect(player.externalPlayback.systemPlayer.rate == 0)
+        player.seek(to: .seconds(2))
+        try await eventually("system seek after a pause") { abs(player.position.seconds - 2) < 0.2 && player.state == .paused }
         player.externalPlayback.stop()
         try await eventually("local playback restored") { player.isPaused && abs(player.position.seconds - 2) < 0.2 }
 
@@ -660,7 +666,7 @@ struct MPVExternalPlaybackTests {
     }
 
     @Test
-    func `native inspection preserves errors and cancellation without starting output`() async throws {
+    func `native inspection preserves errors and cancellation without starting output`() async {
         let missing = URL(fileURLWithPath: "/missing-native-inspection.mp4")
 
         await #expect(throws: MPVPlayerError.self) {

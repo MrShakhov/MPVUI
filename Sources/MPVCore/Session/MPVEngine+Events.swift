@@ -265,6 +265,7 @@ package extension MPVSession {
                 return
             }
 
+            cancelPauses()
             clearTextSubtitleSnapshot()
             pendingSeek?.sawSeek = true
             seekUptime = DispatchTime.now().uptimeNanoseconds
@@ -393,6 +394,7 @@ package extension MPVSession {
         case MPV_EVENT_QUEUE_OVERFLOW:
             cancelSubtitleQueries()
             failPendingSeek(MPVPlayerError.eventQueueOverflow)
+            cancelPauses()
             // Native command replies have reserved queue slots even during overflow.
             cancelExternalTrackRequests()
 
@@ -478,9 +480,14 @@ package extension MPVSession {
             isPaused = isWaitingForDisplayPreparation ? !shouldAutoPlay : (getFlag(name) ?? isPaused)
             refreshState()
 
+            if !isPaused {
+                cancelPauses()
+            }
+
         case "core-idle", "idle-active":
             isIdle = (getFlag("idle-active") ?? getFlag("core-idle")) ?? isIdle
             refreshState()
+            completePausesIfIdle()
 
         case "seeking":
             isSeeking = getFlag(name) ?? isSeeking
@@ -571,6 +578,7 @@ package extension MPVSession {
     }
 
     private func handleEndFile(_ event: mpv_event) {
+        cancelPauses()
         guard playbackRequestIsActive else {
             return
         }

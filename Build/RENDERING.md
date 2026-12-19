@@ -37,7 +37,7 @@ Display matching is tvOS-only. When unavailable, native HDR presentation continu
 
 ### Coordinated playback
 
-Hosts that keep several players in step start them at one host clock time with `play(atHostTime:)`. Sample-buffer video, PCM audio and AC3/E-AC3 passthrough start at that time. With Metal output, or a time that has passed, playback starts at once and mpv logs why. `setPreparesStartWhilePaused(true)` makes a paused load or seek prepare passthrough audio before it reports ready, so a later start is on time too. In tvOS host presentation a pause stops on the frame on screen, and `pauseReadingPosition()` returns that frame's time for the other players.
+Hosts that keep several players in step start them at one host clock time with `play(atHostTime:)`. Sample-buffer video, PCM audio and AC3/E-AC3 passthrough start at that time. With Metal output, or a time that has passed, playback starts at once and mpv logs why. `setPreparesStartWhilePaused(true)` makes a paused load or seek prepare passthrough audio before it reports ready, so a later start is on time too. In tvOS host presentation a pause stops on the frame on screen, and `pauseReadingPosition()` returns that frame's time for the other players. The pause takes effect only when that frame has had its turn, and a start before then ignores its host time. `pauseAndWait()` returns once playback has stopped.
 
 ### Subtitles and fonts
 

@@ -181,28 +181,6 @@ package extension MPVSession {
         }
     }
 
-    /// Pauses and returns where mpv stopped, read right after the pause on the engine's queue,
-    /// so no later report moves it: the frame a scheduled pause ends on (`pause-stop-pts`), the
-    /// frame on screen (`video-pts-on-screen`; time-pos runs on between frames), or time-pos
-    /// where mpv can't tell. `nil` when no file plays.
-    func pauseReadingPosition() async -> Duration? {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self, !self.isClosed else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-
-                self.setPlayingImmediately(false)
-                let position = self.handle != nil && self.isFileLoaded
-                    ? (self.getDouble("pause-stop-pts") ?? self.getDouble("video-pts-on-screen") ?? self.getDouble("time-pos"))
-                    .flatMap(Duration.init(mpvSeconds:))
-                    : nil
-                continuation.resume(returning: position)
-            }
-        }
-    }
-
     /// The audio position heard now (mpv's `audio-pts`, which counts the output's delay), with
     /// the host clock time it was read at in nanoseconds. `nil` while no audio plays.
     func audioPositionReading() async -> (position: Duration, hostNanoseconds: UInt64)? {
@@ -222,16 +200,6 @@ package extension MPVSession {
                 mach_timebase_info(&timebase)
                 let host = mach_absolute_time() * UInt64(timebase.numer) / UInt64(timebase.denom)
                 continuation.resume(returning: (position, host))
-            }
-        }
-    }
-
-    /// Waits for mpv to pause before another player takes over audio playback.
-    func pauseAndWait() async {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                self?.setPlayingImmediately(false)
-                continuation.resume()
             }
         }
     }
@@ -633,43 +601,13 @@ package extension MPVSession {
         securityScopedURL = nil
     }
 
-    private func releaseDisplayPreparation() {
-        isWaitingForDisplayPreparation = false
-        guard playbackRequestIsActive, fatalPlaybackError == nil else { return }
-
-        applyDisplayPause()
-        refreshState()
-    }
-
-    private func applyDisplayPause() {
-        guard handle != nil else { return }
-
-        let status = applyNativePause()
-        if status < 0 {
-            publishCommandError(status, context: "Apply playback intent during display matching")
-        }
-    }
-
-    private func applyNativePause() -> Int32 {
-        // A client created during a switch doesn't have the hold yet.
-        if isDisplaySwitchInProgress {
-            let status = applyDisplaySwitchHold()
-            guard status >= 0 else { return status }
-        }
-
-        return setPropertyImmediately(
-            "pause",
-            to: Self.pauseValue(playing: shouldAutoPlay, heldForDisplay: isWaitingForDisplayPreparation)
-        )
-    }
-
     /// A switching display shows nothing, so playback stops at once. The `pause` option would play
     /// the frames already queued first.
-    private func applyDisplaySwitchHold() -> Int32 {
+    func applyDisplaySwitchHold() -> Int32 {
         setPropertyImmediately("playback-hold", to: isDisplaySwitchInProgress ? "yes" : "no")
     }
 
-    private func setPlayingImmediately(_ playing: Bool) {
+    func setPlayingImmediately(_ playing: Bool) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !isClosed else { return }
 
@@ -712,5 +650,35 @@ package extension MPVSession {
         if status < 0 {
             publishCommandError(status, context: playing ? "Play" : "Pause")
         }
+    }
+
+    private func releaseDisplayPreparation() {
+        isWaitingForDisplayPreparation = false
+        guard playbackRequestIsActive, fatalPlaybackError == nil else { return }
+
+        applyDisplayPause()
+        refreshState()
+    }
+
+    private func applyDisplayPause() {
+        guard handle != nil else { return }
+
+        let status = applyNativePause()
+        if status < 0 {
+            publishCommandError(status, context: "Apply playback intent during display matching")
+        }
+    }
+
+    private func applyNativePause() -> Int32 {
+        // A client created during a switch doesn't have the hold yet.
+        if isDisplaySwitchInProgress {
+            let status = applyDisplaySwitchHold()
+            guard status >= 0 else { return status }
+        }
+
+        return setPropertyImmediately(
+            "pause",
+            to: Self.pauseValue(playing: shouldAutoPlay, heldForDisplay: isWaitingForDisplayPreparation)
+        )
     }
 }

@@ -372,9 +372,9 @@ public final class MPVPlayer {
         return await engine?.audioPositionReading()
     }
 
-    /// Pauses playback and returns where it stopped, as mpv reads it right after the pause: the
-    /// time of the video frame the pause ends on, which can be up to a frame before
-    /// ``position``. `nil` with external playback or when no file plays.
+    /// Pauses playback and returns where it stops, without waiting for it: the time of the video
+    /// frame the pause ends on, which can be up to a frame before ``position``. Use
+    /// ``pauseAndWait()`` to wait for the stop. `nil` with external playback or when no file plays.
     public func pauseReadingPosition() async -> Duration? {
         if isUsingExternalPlayback {
             storedExternalPlayback?.setPlaying(false)
@@ -382,6 +382,25 @@ public final class MPVPlayer {
         }
 
         return await engine?.pauseReadingPosition()
+    }
+
+    /// Pauses playback, waits until it has stopped, and returns where.
+    ///
+    /// ``isPaused`` changes at once, but sample-buffer output first plays the frames it has queued.
+    /// Until it stops, ``play(atHostTime:)`` can't start at its host time.
+    ///
+    /// Returns `nil` when playing, seeking, stopping, loading other media, or canceling the task
+    /// ends the wait, with external playback, or when no file plays. Canceling doesn't undo the pause.
+    public func pauseAndWait() async -> Duration? {
+        if isUsingExternalPlayback {
+            storedExternalPlayback?.setPlaying(false)
+            return nil
+        }
+
+        let generation = playbackGeneration
+        let position = await engine?.pauseAndWait()
+
+        return generation == playbackGeneration ? position : nil
     }
 
     /// Pauses playback.
@@ -895,8 +914,8 @@ extension MPVPlayer {
     func setDisplaySwitchInProgress(_ switching: Bool, for token: UUID) {
         // Deferred cleanup from a retiring view must not release the current
         // surface's mode-switch pause. A final detach can still release it.
-        guard activeRenderSurfaceToken == token || (activeRenderSurfaceToken == nil && !switching) else { return }
-        guard isDisplayModeSwitchInProgress != switching else { return }
+        guard activeRenderSurfaceToken == token || (activeRenderSurfaceToken == nil && !switching),
+              isDisplayModeSwitchInProgress != switching else { return }
 
         isDisplayModeSwitchInProgress = switching
         engine?.setDisplaySwitchInProgress(switching)
