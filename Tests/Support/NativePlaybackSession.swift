@@ -98,6 +98,12 @@ final class NativePlaybackSession {
         try #require(mpv_command_string(handle, commands) >= 0, "Command list failed: \(commands)")
     }
 
+    /// Sends commands one by one with as little time between them as possible; checks come after the last one.
+    func commandsInARow(_ commands: String...) throws {
+        let statuses = commands.map { mpv_command_string(handle, $0) }
+        try #require(statuses.allSatisfy { $0 >= 0 }, "Commands failed: \(commands)")
+    }
+
     func load(_ url: URL) async throws {
         if url.isFileURL {
             try #require(FileManager.default.fileExists(atPath: url.path))
