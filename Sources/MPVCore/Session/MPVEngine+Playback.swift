@@ -614,6 +614,10 @@ package extension MPVSession {
         shouldAutoPlay = playing
         isPaused = !playing
 
+        if playing {
+            cancelPauses()
+        }
+
         if playing, !isFileLoaded, !isLoading, let sourceURL {
             isStoppedForResourceRelease = false
 

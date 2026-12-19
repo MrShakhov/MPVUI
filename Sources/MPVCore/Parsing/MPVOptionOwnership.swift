@@ -58,9 +58,6 @@ package enum MPVOptionOwnership {
         ]
     )
 
-    /// Properties whose writes are seeks.
-    package static let positionProperties: Set<String> = ["time-pos", "percent-pos", "chapter"]
-
     package static func normalizedProperty(_ name: String) -> String {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
@@ -69,19 +66,6 @@ package enum MPVOptionOwnership {
         }
 
         return name
-    }
-
-    /// Whether a raw command seeks or steps, leaving the position earlier operations wait for.
-    package static func movesPlayback(_ arguments: [String]) -> Bool {
-        guard let name = arguments.first else { return false }
-
-        let (command, values) = commandComponents(name, arguments: Array(arguments.dropFirst()))
-
-        if ["seek", "frame-step", "frame-back-step", "revert-seek"].contains(command) {
-            return true
-        }
-
-        return ["set", "add", "cycle"].contains(command) && values.first.map(positionProperties.contains) == true
     }
 
     package static func rendererPropertyModified(by rawName: String, arguments: [String]) -> String? {

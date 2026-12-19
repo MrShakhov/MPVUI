@@ -84,6 +84,8 @@ public final class MPVPlayer {
 
     /// Whether plain text subtitles are intercepted for app presentation.
     public private(set) var isTextSubtitleInterceptionEnabled = false
+    @ObservationIgnored
+    private(set) var engine: MPVSession?
     private var hasPlaybackFrame = false
 
     @ObservationIgnored
@@ -110,8 +112,6 @@ public final class MPVPlayer {
     @ObservationIgnored
     private var requestedVideoFeatures: Set<MPVVideoFeature> = []
 
-    @ObservationIgnored
-    private var engine: MPVSession?
     @ObservationIgnored
     private var activeRenderSurfaceToken: UUID?
     private var playbackGeneration: UInt64 = 0
@@ -390,7 +390,8 @@ public final class MPVPlayer {
     /// Until it stops, ``play(atHostTime:)`` can't start at its host time.
     ///
     /// Returns `nil` when playing, seeking, stopping, loading other media, or canceling the task
-    /// ends the wait, with external playback, or when no file plays. Canceling doesn't undo the pause.
+    /// ends the wait, when an earlier seek hasn't finished, with external playback, or when no file
+    /// plays. Canceling doesn't undo the pause.
     public func pauseAndWait() async -> Duration? {
         if isUsingExternalPlayback {
             storedExternalPlayback?.setPlaying(false)
@@ -914,8 +915,8 @@ extension MPVPlayer {
     func setDisplaySwitchInProgress(_ switching: Bool, for token: UUID) {
         // Deferred cleanup from a retiring view must not release the current
         // surface's mode-switch pause. A final detach can still release it.
-        guard activeRenderSurfaceToken == token || (activeRenderSurfaceToken == nil && !switching),
-              isDisplayModeSwitchInProgress != switching else { return }
+        guard activeRenderSurfaceToken == token || (activeRenderSurfaceToken == nil && !switching) else { return }
+        guard isDisplayModeSwitchInProgress != switching else { return }
 
         isDisplayModeSwitchInProgress = switching
         engine?.setDisplaySwitchInProgress(switching)

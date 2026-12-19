@@ -253,8 +253,15 @@ package extension MPVSession {
                 return
             }
 
-            if MPVOptionOwnership.movesPlayback(arguments) {
-                self.cancelPendingSeek()
+            if let name = arguments.first {
+                let (command, values) = MPVOptionOwnership.commandComponents(name, arguments: Array(arguments.dropFirst()))
+                if ["seek", "frame-step", "frame-back-step", "revert-seek"].contains(command)
+                    ||
+                    (["set", "add", "cycle"].contains(command) && values.first
+                        .map { ["time-pos", "percent-pos", "chapter"].contains($0) } == true)
+                {
+                    self.cancelPendingSeek()
+                }
             }
 
             if allowsStoppedClient {
@@ -361,6 +368,7 @@ package extension MPVSession {
         }
 
         recordPlaybackPolicyMutation(name)
+        confirmPauses()
 
         if Self.canonicalOptionName(name) == "vid" {
             continuePreloadIfPossible()
@@ -388,10 +396,6 @@ package extension MPVSession {
 
         if status >= 0 {
             renderingOptionsDirty = true
-
-            if MPVOptionOwnership.positionProperties.contains(property) {
-                cancelPauses()
-            }
         }
 
         return status

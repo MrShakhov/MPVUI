@@ -666,7 +666,7 @@ struct MPVExternalPlaybackTests {
     }
 
     @Test
-    func `native inspection preserves errors and cancellation without starting output`() async {
+    func `native inspection preserves errors and cancellation without starting output`() async throws {
         let missing = URL(fileURLWithPath: "/missing-native-inspection.mp4")
 
         await #expect(throws: MPVPlayerError.self) {
