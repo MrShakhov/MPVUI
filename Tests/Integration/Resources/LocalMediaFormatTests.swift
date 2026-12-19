@@ -1145,8 +1145,8 @@ struct LocalMediaFormatTests {
             try session.command(["add", "chapter", String(step)])
             try await eventually("CUE chapter \(index) is selected") {
                 session.property("chapter")?.integerValue == Int64(index)
-                    && session.property("seeking")?.boolValue == false
                     && abs((session.property("time-pos")?.doubleValue ?? -1) - Double(index)) < 0.05
+                    && session.property("seeking")?.boolValue == false
             }
         }
 
@@ -4559,8 +4559,10 @@ struct LocalMediaFormatTests {
     private func seek(_ session: NativePlaybackSession, to time: Double) async throws {
         try session.command(["seek", String(time), "absolute+exact"])
         try await eventually("decoded frame at \(time) seconds") {
-            session.property("seeking")?.boolValue == false
-                && abs((session.property("time-pos")?.doubleValue ?? -1) - time) < 0.1
+            // The two reads aren't atomic. The position reports the target only once the seek has begun, so read it
+            // first: "seeking" read before that is still false from before the seek.
+            abs((session.property("time-pos")?.doubleValue ?? -1) - time) < 0.1
+                && session.property("seeking")?.boolValue == false
         }
     }
 
