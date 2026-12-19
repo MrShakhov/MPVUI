@@ -1,0 +1,130 @@
+Subject: [PATCH] player, vo_avfoundation: hold playback at once beside the user's pause
+
+A user's pause waits for the last frame queued (0038). A display that
+changes its mode shows nothing meanwhile, so holding playback for it with
+the pause option played a queue lead of film (~220 ms) into the black
+screen. playback-hold pauses at once, as paused_for_cache does, and leaves
+the pause option to the user. A user's pause still waiting for its stop
+stops too.
+
+The frames queued past the stop stay queued and play when the hold ends. A
+frame the VO was still handing over waited for room in the layer, which a
+stopped timebase never makes, and was dropped at its deadline: it goes in.
+
+diff --git a/options/options.c b/options/options.c
+--- a/options/options.c
++++ b/options/options.c
+@@ -611,6 +611,7 @@
+         M_RANGE(0, INT_MAX)},
+ 
+     {"pause", OPT_BOOL(pause)},
++    {"playback-hold", OPT_BOOL(playback_hold)},
+     {"unpause-host-time", OPT_INT64(unpause_host_time)},
+     {"audio-prepare-paused", OPT_BOOL(audio_prepare_paused)},
+     {"keep-open", OPT_CHOICE(keep_open,
+diff --git a/options/options.h b/options/options.h
+--- a/options/options.h
++++ b/options/options.h
+@@ -300,6 +300,7 @@
+     bool save_watch_history;
+     char *watch_history_path;
+     bool pause;
++    bool playback_hold;
+     int64_t unpause_host_time;
+     bool audio_prepare_paused;
+     int keep_open;
+diff --git a/player/command.c b/player/command.c
+--- a/player/command.c
++++ b/player/command.c
+@@ -8347,6 +8347,9 @@
+     if (opt_ptr == &opts->pause)
+         set_pause_state_user(mpctx, opts->pause);
+ 
++    if (opt_ptr == &opts->playback_hold)
++        update_playback_hold(mpctx);
++
+     if (opt_ptr == &opts->audio_delay) {
+         if (mpctx->ao_chain) {
+             mpctx->delay += mpctx->opts->audio_delay - mpctx->ao_chain->delay;
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -632,6 +632,7 @@
+ void set_pause_state_user(struct MPContext *mpctx, bool user_pause);
+ double get_video_pts_on_screen(struct MPContext *mpctx);
+ void update_internal_pause_state(struct MPContext *mpctx);
++void update_playback_hold(struct MPContext *mpctx);
+ void update_core_idle_state(struct MPContext *mpctx);
+ void add_step_frame(struct MPContext *mpctx, int dir, bool use_seek);
+ void step_frame_mute(struct MPContext *mpctx, bool mute);
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -159,7 +159,7 @@
+ bool get_internal_paused(struct MPContext *mpctx)
+ {
+     return (mpctx->opts->pause && !mpctx->pause_stop.pending) ||
+-           mpctx->paused_for_cache;
++           mpctx->opts->playback_hold || mpctx->paused_for_cache;
+ }
+ 
+ // The host time unpause-host-time asks this unpause to start at, as
+@@ -380,6 +380,17 @@
+ void update_internal_pause_state(struct MPContext *mpctx)
+ {
+     set_pause_state(mpctx, mpctx->opts->pause);
++}
++
++// playback-hold: the app stops playback for a reason of its own (the display
++// changes its mode and shows nothing), beside the user's pause. Frames played
++// now would be lost, so it doesn't wait for the frames already queued, nor
++// does a user's pause that still waits for them.
++void update_playback_hold(struct MPContext *mpctx)
++{
++    if (mpctx->opts->playback_hold)
++        finish_pause_stop(mpctx, false, "early (playback held)");
++    update_internal_pause_state(mpctx);
+ }
+ 
+ void update_screensaver_state(struct MPContext *mpctx)
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -1240,6 +1240,15 @@
+         vo->want_redraw = true;
+ }
+ 
++// Host mode: the timebase stands still, so the layer doesn't drain, and a frame
++// queued for after the pause has no deadline. It goes in although the layer
++// isn't ready: the core queues at most one more frame while paused.
++static bool host_layer_stopped(struct priv *p)
++{
++    return host_pause_pending(p) ||
++           (p->presentation_host && p->host_clock.paused && !p->host_replace_paused);
++}
++
+ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_host_ns)
+ {
+     struct priv *p = vo->priv;
+@@ -1266,7 +1275,7 @@
+             ? present_host_ns - MP_TIME_MS_TO_NS(4)
+             : start + MP_TIME_MS_TO_NS(2);
+ 
+-    if (give_up <= start) {
++    if (give_up <= start && !host_layer_stopped(p)) {
+         MP_VERBOSE(vo, "Display layer not ready %.2f ms before PTS; dropping frame\n",
+                    (present_host_ns - start) / 1000000.0);
+         record_deadline_drop(vo);
+@@ -1274,11 +1283,7 @@
+     }
+ 
+     while (!sample_buffer_renderer_is_ready(p->displayLayer)) {
+-        // The core paused meanwhile and stopped the timebase (pause_now): the
+-        // layer won't drain, and VOCTRL_PAUSE must not wait for this frame's
+-        // deadline. The frame goes in anyway; the pause re-queues the layer.
+-        if (p->presentation_host &&
+-            atomic_load(&p->host_now_paused_seq) > p->host_clock.seq)
++        if (host_layer_stopped(p))
+             return true;
+         if (mp_time_ns() >= give_up) {
+             MP_VERBOSE(vo, "Display layer not ready at PTS deadline; dropping frame\n");

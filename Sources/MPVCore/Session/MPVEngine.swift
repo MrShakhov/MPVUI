@@ -128,10 +128,6 @@ public final class MPVSession: @unchecked Sendable {
 
     private let updateDeliveryTask: Task<Void, Never>
 
-    var isPlaybackHeldForDisplay: Bool {
-        isWaitingForDisplayPreparation || isDisplaySwitchInProgress
-    }
-
     // MARK: - Initialization and teardown
 
     package init(settings configuration: MPVSessionConfiguration, platform: MPVPlatformServices, sink: @escaping Sink) {

@@ -276,7 +276,12 @@ package extension MPVSession {
             guard let self, self.isDisplaySwitchInProgress != switching else { return }
 
             self.isDisplaySwitchInProgress = switching
-            self.applyDisplayPause()
+            guard self.handle != nil else { return }
+
+            let status = self.applyDisplaySwitchHold()
+            if status < 0 {
+                self.publishCommandError(status, context: "Hold playback during a display switch")
+            }
         }
     }
 
@@ -646,7 +651,22 @@ package extension MPVSession {
     }
 
     private func applyNativePause() -> Int32 {
-        setPropertyImmediately("pause", to: Self.pauseValue(playing: shouldAutoPlay, heldForDisplay: isPlaybackHeldForDisplay))
+        // A client created during a switch doesn't have the hold yet.
+        if isDisplaySwitchInProgress {
+            let status = applyDisplaySwitchHold()
+            guard status >= 0 else { return status }
+        }
+
+        return setPropertyImmediately(
+            "pause",
+            to: Self.pauseValue(playing: shouldAutoPlay, heldForDisplay: isWaitingForDisplayPreparation)
+        )
+    }
+
+    /// A switching display shows nothing, so playback stops at once. The `pause` option would play
+    /// the frames already queued first.
+    private func applyDisplaySwitchHold() -> Int32 {
+        setPropertyImmediately("playback-hold", to: isDisplaySwitchInProgress ? "yes" : "no")
     }
 
     private func setPlayingImmediately(_ playing: Bool) {

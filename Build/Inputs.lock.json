@@ -1361,6 +1361,14 @@
           "sha256": "c48de22d05ff7c66693a3bbde5fcd38fd0e9ada2e5db5bfd2754502078ff38ed"
         },
         {
+          "id": "0040-playback-hold",
+          "path": "Build/Patches/mpv/0040-playback-hold.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "207f62ebfecc59f89a3bc0e226f3353bef0429260fe40e571fb4e8de61effbd3"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

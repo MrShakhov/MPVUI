@@ -92,6 +92,9 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
         "static void reset_media_timing(",
         "static void update_media_timebase_for_frame(",
         "static bool draw_frame(",
+        "static bool host_pause_pending(",
+        "static bool host_layer_stopped(",
+        "static bool wait_until_ready_for_more_media_data(",
     ]:
         start = vo_source.index(signature)
         end = vo_source.index("\n}", start) + 2

@@ -23,6 +23,7 @@ package enum MPVOptionOwnership {
         "gpu-context",
         "mute",
         "pause",
+        "playback-hold",
         "speed",
         "sub-text-intercept",
         "sub-text-snapshot",

@@ -475,7 +475,7 @@ package extension MPVSession {
 
         switch name {
         case "pause":
-            isPaused = isPlaybackHeldForDisplay ? !shouldAutoPlay : (getFlag(name) ?? isPaused)
+            isPaused = isWaitingForDisplayPreparation ? !shouldAutoPlay : (getFlag(name) ?? isPaused)
             refreshState()
 
         case "core-idle", "idle-active":

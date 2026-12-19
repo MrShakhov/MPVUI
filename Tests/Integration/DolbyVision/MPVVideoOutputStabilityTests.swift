@@ -160,7 +160,8 @@ struct MPVVideoOutputStabilityTests {
         let position = player.position
 
         #expect(!player.isPaused)
-        try await Task.sleep(for: .milliseconds(150))
+        // Longer than the output's queue lead: a hold that plays the queued frames first shows by now.
+        try await Task.sleep(for: .milliseconds(400))
 
         #expect(abs((player.position - position).seconds) < 0.05)
         player.pause()
@@ -174,6 +175,55 @@ struct MPVVideoOutputStabilityTests {
 
         try await waitUntil("playback resumes after user request") {
             player.position > position + .milliseconds(100)
+        }
+
+        #expect(player.lastError == nil)
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func `a display switch stops at once and playback goes on from there`(afterUserPause: Bool) async throws {
+        let player = MPVPlayer(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            hardwareDecoding: .disabled,
+            videoOutput: .sampleBuffer
+        ))
+
+        let host = Host(player: player)
+        defer { host.close() }
+        let display = Display()
+        host.surface.displayMatchingTargetOverrideForTesting = display
+        player.load(TestPaths.baselineMedia)
+
+        try await waitUntil("native video is playing") {
+            player.state == .playing && player.position > .milliseconds(100)
+        }
+
+        if afterUserPause {
+            // The user's pause is still playing the frames queued when the switch starts.
+            player.pause()
+        }
+
+        display.setSwitching(true)
+        _ = await player.lifecycleDiagnostics()
+        try await Task.sleep(for: .milliseconds(50))
+        let held = player.position
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(abs((player.position - held).seconds) < 0.05)
+
+        let released = ContinuousClock.now
+        display.setSwitching(false)
+
+        if afterUserPause {
+            _ = await player.lifecycleDiagnostics()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(player.state == .paused)
+            #expect(abs((player.position - held).seconds) < 0.05)
+        } else {
+            try await waitUntil("playback goes on") { player.position > held + .milliseconds(100) }
+            // Playback can't get further than the time passed unless it skipped film.
+            let position = player.position
+            #expect(position - held < released.duration(to: .now) + .milliseconds(50))
         }
 
         #expect(player.lastError == nil)
