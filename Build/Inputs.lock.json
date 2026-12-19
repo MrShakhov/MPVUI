@@ -1369,6 +1369,14 @@
           "sha256": "207f62ebfecc59f89a3bc0e226f3353bef0429260fe40e571fb4e8de61effbd3"
         },
         {
+          "id": "0041-demux-end-refresh-on-seek",
+          "path": "Build/Patches/mpv/0041-demux-end-refresh-on-seek.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "c5dfc9f8ebfd8743d5eee7ab805017a70c18faf0dd5ea28115cf4958a105843f"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

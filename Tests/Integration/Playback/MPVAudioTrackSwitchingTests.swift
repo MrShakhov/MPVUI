@@ -86,6 +86,25 @@ struct MPVAudioTrackSwitchingTests {
         }
     }
 
+    @Test
+    func `a seek right after an audio switch lands on its target`() async throws {
+        // A local file plays without the seekable packet cache.
+        let session = try NativePlaybackSession(options: ["audio": "1", "sid": "no", "sub-auto": "no"])
+        defer { session.close() }
+        try await session.load(TestPaths.multitrackMedia)
+
+        for (index, target) in [7.5, 3.5, 12.5, 5.5, 16.5, 9.5].enumerated() {
+            try session.command(["set", "aid", index.isMultiple(of: 2) ? "2" : "1"])
+            try session.command(["seek", String(target), "absolute+exact"])
+
+            // Keyframes are a second apart: without the one before the target, playback lands half a second later.
+            try await eventually("decoded frame at \(target) seconds") {
+                abs((session.property("time-pos")?.doubleValue ?? -1) - target) < 0.1
+                    && session.property("seeking")?.boolValue == false
+            }
+        }
+    }
+
     @Test(arguments: ["no", "1", "2"])
     func `paused audio selection recovers when the packet cache is full`(initialTrack: String) async throws {
         let session = try NativePlaybackSession(options: [

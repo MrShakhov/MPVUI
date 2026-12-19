@@ -1,0 +1,24 @@
+Subject: [PATCH] demux: don't drop the first keyframe of a seek after a track switch
+
+A track switch re-reads the other selected streams from an earlier position
+and drops their packets until the old one (ds->refreshing). A seek before
+that position is reached clears the queues. With the seekable cache off,
+switch_to_fresh_cache_range() cleared them without resetting refreshing, so
+the first packet after the seek was dropped, and playback started at the
+next keyframe. switch_current_range() already resets it.
+
+diff --git a/demux/demux.c b/demux/demux.c
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -3795,6 +3795,11 @@
+ {
+     if (!in->seekable_cache && in->current_range) {
+         clear_cached_range(in, in->current_range);
++        // A refresh seek that is still running ends with the packets it was
++        // to replace. Otherwise the next packet, the keyframe the seek lands
++        // on, is dropped (switch_current_range() resets this as well).
++        for (int n = 0; n < in->num_streams; n++)
++            in->streams[n]->ds->refreshing = false;
+         return;
+     }
+ 
