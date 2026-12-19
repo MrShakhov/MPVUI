@@ -122,11 +122,65 @@ static void seek_while_paused(void) {
     assert(mp_pause_clock_sample_time(&c, resume + FRAME) == pts + FRAME);
 }
 
+// A pause and a seek within one wait of the VO thread: the pause goes first,
+// so the reset sees the paused state.
+static void pause_before_reset(void) {
+    int pending = MP_VO_PENDING_RESET | MP_VO_PENDING_PAUSE;
+    assert(mp_vo_pending_next(&pending) == MP_VO_PENDING_PAUSE);
+    assert(mp_vo_pending_next(&pending) == MP_VO_PENDING_RESET);
+    assert(mp_vo_pending_next(&pending) == 0 && pending == 0);
+    pending = MP_VO_PENDING_RESET;
+    assert(mp_vo_pending_next(&pending) == MP_VO_PENDING_RESET);
+    assert(mp_vo_pending_next(&pending) == 0);
+    pending = 0;
+    assert(mp_vo_pending_next(&pending) == 0);
+}
+
+static void scheduled_resume(void) {
+    // Paused at 1 s, resume asked at 2 s for 2.4 s: still until 2.4 s, then
+    // running from the paused point.
+    struct mp_pause_clock c = {0};
+    mp_pause_clock_set(&c, true, 1000 * MS);
+    mp_pause_clock_set(&c, false, 2400 * MS);
+    assert(mp_pause_clock_time(&c, 2000 * MS) == 1000 * MS);
+    assert(mp_pause_clock_time(&c, 2400 * MS) == 1000 * MS);
+    assert(mp_pause_clock_time(&c, 2500 * MS) == 1100 * MS);
+    // A frame the core queues at 2 s for 2.6 s (its timer counts from the
+    // scheduled start) is shown 200 ms after the paused point.
+    assert(mp_pause_clock_sample_time(&c, 2600 * MS) == 1200 * MS);
+    // A redraw due now, before the start, shows the paused point.
+    assert(mp_pause_clock_sample_time(&c, 2000 * MS) == 1000 * MS);
+}
+
+static void pause_before_scheduled_resume(void) {
+    // Paused again at 2.1 s, before the resume at 2.4 s: the clock never
+    // moved, and a later resume continues from the same point.
+    struct mp_pause_clock c = {0};
+    mp_pause_clock_set(&c, true, 1000 * MS);
+    mp_pause_clock_set(&c, false, 2400 * MS);
+    mp_pause_clock_set(&c, true, 2100 * MS);
+    assert(c.seq == 3);
+    assert(mp_pause_clock_time(&c, 2100 * MS) == 1000 * MS);
+    assert(mp_pause_clock_time(&c, 3000 * MS) == 1000 * MS);
+    mp_pause_clock_set(&c, false, 5000 * MS);
+    assert(mp_pause_clock_time(&c, 5000 * MS) == 1000 * MS);
+    assert(mp_pause_clock_time(&c, 5050 * MS) == 1050 * MS);
+    // A pause after the scheduled resume was reached counts as usual.
+    struct mp_pause_clock d = {0};
+    mp_pause_clock_set(&d, true, 1000 * MS);
+    mp_pause_clock_set(&d, false, 2400 * MS);
+    mp_pause_clock_set(&d, true, 2500 * MS);
+    assert(mp_pause_clock_time(&d, 9000 * MS) == 1100 * MS);
+}
+
 int main(void) {
     transitions();
     collapsed_transitions();
     frames_across_pauses();
     seek_while_paused();
-    puts("VO pause clock: transitions, collapsed, frames across pauses and seek while paused passed");
+    pause_before_reset();
+    scheduled_resume();
+    pause_before_scheduled_resume();
+    puts("VO pause clock: transitions, collapsed, frames across pauses, seek while paused, pause before reset and scheduled resume passed");
     return 0;
 }

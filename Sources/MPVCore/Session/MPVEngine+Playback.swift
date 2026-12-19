@@ -162,6 +162,70 @@ package extension MPVSession {
         }
     }
 
+    /// Unpauses so that output starts at a host clock time, in nanoseconds of
+    /// `CMClockGetHostTimeClock()`. mpv starts at once instead, with a warning in its log,
+    /// when that time has passed or its outputs can't.
+    func play(atHostTime hostNanoseconds: UInt64) {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+
+            if self.handle != nil, self.isFileLoaded {
+                let status = self.setPropertyImmediately("unpause-host-time", to: String(hostNanoseconds))
+
+                if status < 0 {
+                    self.publishCommandError(status, context: "Set unpause-host-time")
+                }
+            }
+
+            self.setPlayingImmediately(true)
+        }
+    }
+
+    /// Pauses and returns where mpv stopped, read right after the pause on the engine's queue,
+    /// so no later report moves it: the frame a scheduled pause ends on (`pause-stop-pts`), the
+    /// frame on screen (`video-pts-on-screen`; time-pos runs on between frames), or time-pos
+    /// where mpv can't tell. `nil` when no file plays.
+    func pauseReadingPosition() async -> Duration? {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self, !self.isClosed else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                self.setPlayingImmediately(false)
+                let position = self.handle != nil && self.isFileLoaded
+                    ? (self.getDouble("pause-stop-pts") ?? self.getDouble("video-pts-on-screen") ?? self.getDouble("time-pos"))
+                    .flatMap(Duration.init(mpvSeconds:))
+                    : nil
+                continuation.resume(returning: position)
+            }
+        }
+    }
+
+    /// The audio position heard now (mpv's `audio-pts`, which counts the output's delay), with
+    /// the host clock time it was read at in nanoseconds. `nil` while no audio plays.
+    func audioPositionReading() async -> (position: Duration, hostNanoseconds: UInt64)? {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self,
+                      !self.isClosed,
+                      self.handle != nil,
+                      self.isFileLoaded,
+                      let position = self.getDouble("audio-pts").flatMap(Duration.init(mpvSeconds:))
+                else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                var timebase = mach_timebase_info_data_t()
+                mach_timebase_info(&timebase)
+                let host = mach_absolute_time() * UInt64(timebase.numer) / UInt64(timebase.denom)
+                continuation.resume(returning: (position, host))
+            }
+        }
+    }
+
     /// Waits for mpv to pause before another player takes over audio playback.
     func pauseAndWait() async {
         await withCheckedContinuation { continuation in
@@ -212,7 +276,12 @@ package extension MPVSession {
             guard let self, self.isDisplaySwitchInProgress != switching else { return }
 
             self.isDisplaySwitchInProgress = switching
-            self.applyDisplayPause()
+            guard self.handle != nil else { return }
+
+            let status = self.applyDisplaySwitchHold()
+            if status < 0 {
+                self.publishCommandError(status, context: "Hold playback during a display switch")
+            }
         }
     }
 
@@ -582,7 +651,22 @@ package extension MPVSession {
     }
 
     private func applyNativePause() -> Int32 {
-        setPropertyImmediately("pause", to: Self.pauseValue(playing: shouldAutoPlay, heldForDisplay: isPlaybackHeldForDisplay))
+        // A client created during a switch doesn't have the hold yet.
+        if isDisplaySwitchInProgress {
+            let status = applyDisplaySwitchHold()
+            guard status >= 0 else { return status }
+        }
+
+        return setPropertyImmediately(
+            "pause",
+            to: Self.pauseValue(playing: shouldAutoPlay, heldForDisplay: isWaitingForDisplayPreparation)
+        )
+    }
+
+    /// A switching display shows nothing, so playback stops at once. The `pause` option would play
+    /// the frames already queued first.
+    private func applyDisplaySwitchHold() -> Int32 {
+        setPropertyImmediately("playback-hold", to: isDisplaySwitchInProgress ? "yes" : "no")
     }
 
     private func setPlayingImmediately(_ playing: Bool) {

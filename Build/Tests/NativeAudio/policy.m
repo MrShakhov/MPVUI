@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include "audio/out/ao_avfoundation_iec.h"
+#include "audio/out/ao_avfoundation_start.h"
 
 #define MP_TIME_MS_TO_NS(x) ((int64_t)(x) * 1000000LL)
 #define MP_TIME_S_TO_NS(x) ((int64_t)(x) * 1000000000LL)
@@ -18,15 +19,27 @@
 @interface TestItem : NSObject
 @property AVPlayerItemStatus status;
 @property(retain) NSError *error;
-@property CMTimebaseRef timebase;
+// The item's clock: a stopped timebase at observedTime, none while that isn't
+// numeric (before ReadyToPlay).
+@property(readonly) CMTimebaseRef timebase;
 @property CMTime observedTime;
 @property int seeks;
 - (CMTime)currentTime;
 - (void)seekToTime:(CMTime)time completionHandler:(void (^)(BOOL))completion;
 @end
-@implementation TestItem
+@implementation TestItem {
+    CMTimebaseRef _clock;
+}
 - (CMTime)currentTime {
     return self.observedTime;
+}
+- (CMTimebaseRef)timebase {
+    if (!CMTIME_IS_NUMERIC(self.observedTime))
+        return NULL;
+    if (!_clock)
+        assert(CMTimebaseCreateWithSourceClock(NULL, CMClockGetHostTimeClock(), &_clock) == noErr);
+    assert(CMTimebaseSetRateAndAnchorTime(_clock, 0, self.observedTime, CMClockGetTime(CMClockGetHostTimeClock())) == noErr);
+    return _clock;
 }
 - (void)seekToTime:(CMTime)time completionHandler:(void (^)(BOOL))completion {
     (void)time;
@@ -34,6 +47,8 @@
     self.seeks++;
 }
 - (void)dealloc {
+    if (_clock)
+        CFRelease(_clock);
     [_error release];
     [super dealloc];
 }
@@ -65,6 +80,10 @@ struct priv {
     bool avp_bounded_length, avp_eof_response;
     int64_t es_served_until, es_head;
     int64_t avp_eof_parked_since, avp_eof_parked_position, avp_eof_parked_end;
+    struct avf_scheduled_start start;
+    bool start_waiting, start_is_restart;
+    int restarts;
+    bool restart_result;
 };
 struct ao {
     struct priv *priv;
@@ -78,6 +97,16 @@ static void ao_request_pcm_fallback(struct ao *ao) { ao->fallback_requests++; }
 static void ao_update_streaming_clock(struct ao *ao, int64_t delay, double rate, bool playing) {
     assert(delay == 0 && rate == 0 && !playing);
     ao->stopped_clocks++;
+}
+// The restart itself (a feed top-up and setRate:time:atHostTime:) needs a real
+// player; the watchdog's choice is what is checked here.
+static bool avp_restart_on_timeline(struct ao *ao, const char *why) {
+    (void)why;
+    struct priv *p = ao->priv;
+    p->restarts++;
+    if (p->restart_result)
+        p->start_is_restart = true;
+    return p->restart_result;
 }
 #include "policy.h"
 
@@ -182,6 +211,33 @@ static void test_startup(void) {
     assert(slow.avp_start_deadline < 0 && slow.avp_last_position == 500000000);
 }
 
+// A host start that never moves is restarted on its timeline instead of
+// seeking to the stream start; without a timeline to restart on, or for a
+// restart that didn't move either, the watchdog goes on as for any start.
+static void test_host_start_watchdog(void) {
+    for (int restartable = 0; restartable < 2; restartable++) {
+        struct priv p = state();
+        struct ao a = {.priv = &p, .gain = 1};
+        now = MP_TIME_S_TO_NS(1);
+        p.avp_playing = true;
+        p.es_pts = MP_TIME_S_TO_NS(10);
+        p.start = (struct avf_scheduled_start){.at_ns = now, .media_ns = 0};
+        p.start_waiting = true;
+        p.restart_result = restartable;
+        avp_update_transport(&a);
+        now += AVP_START_GRACE_NS + 1;
+        avp_update_transport(&a);
+        assert(p.restarts == 1 && !p.start_waiting);
+        assert(p.item.seeks == (restartable ? 0 : 1));
+        if (restartable) {
+            // The restart didn't move either: no second restart.
+            p.avp_start_deadline = now - 1;
+            avp_update_transport(&a);
+            assert(p.restarts == 1 && p.item.seeks == 1 && !a.fallback_requests);
+        }
+    }
+}
+
 static void test_stalls(void) {
     for (int eof = 0; eof < 2; eof++) {
         struct priv p = state();
@@ -281,10 +337,11 @@ int main(void) {
         test_ranges();
         test_clock();
         test_startup();
+        test_host_start_watchdog();
         test_stalls();
         test_tail();
         test_volume();
     }
-    puts("Native audio: 7 production-policy checks passed with ASan/UBSan");
+    puts("Native audio: 8 production-policy checks passed with ASan/UBSan");
     return 0;
 }

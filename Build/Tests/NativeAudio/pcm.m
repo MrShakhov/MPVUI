@@ -9,6 +9,8 @@
 #define MPCLAMP(x, low, high) MPMIN(MPMAX(x, low), high)
 #define MP_VERBOSE(...) ((void)0)
 #define MP_FATAL(...) ((void)0)
+#define MP_WARN(...) ((void)0)
+#include "ao_avfoundation_start.h"
 
 // Exercise the production mobile and desktop branches on the host. Only the
 // platform clock, renderer readiness, timer delivery, and source are simulated.
@@ -37,6 +39,7 @@ static int64_t mp_time_ns(void) { return now; }
 @interface TestPCMSynchronizer : NSObject
 @property CMTime observedTime;
 @property(nonatomic) float rate;
+@property int scheduledStarts;
 - (CMTime)currentTime;
 @end
 @implementation TestPCMSynchronizer
@@ -47,6 +50,20 @@ static int64_t mp_time_ns(void) { return now; }
 - (void)setRate:(float)rate {
     assert(dispatch_get_specific(&avfoundation_queue_key));
     _rate = rate;
+}
+- (void)setRate:(float)rate time:(CMTime)time {
+    assert(dispatch_get_specific(&avfoundation_queue_key));
+    _rate = rate;
+    self.observedTime = time;
+}
+- (void)setRate:(float)rate time:(CMTime)time atHostTime:(CMTime)host {
+    assert(dispatch_get_specific(&avfoundation_queue_key));
+    assert(CMTIME_IS_NUMERIC(host));
+    _rate = rate;
+    // As AVSampleBufferRenderSynchronizer: until the host time it reads as
+    // having run from earlier, so that it reaches `time` at `host`.
+    self.observedTime = CMTimeSubtract(time, CMTimeSubtract(host, CMClockGetTime(CMClockGetHostTimeClock())));
+    self.scheduledStarts++;
 }
 @end
 
@@ -144,6 +161,9 @@ struct priv {
     dispatch_source_t feed_timer;
     bool feed_enabled;
     double opt_max_lookahead;
+    struct avf_scheduled_start start;
+    uint64_t start_generation;
+    bool start_waiting, start_is_restart;
 };
 struct ao {
     struct priv *priv;
@@ -153,6 +173,7 @@ struct ao {
     int available;
     bool eof;
     int64_t read_samples, deadline;
+    int64_t scheduled_start_ns;
 };
 static int ao_read_data(struct ao *ao, void **data, int count, int64_t deadline, bool *eof, bool pad, bool blocking) {
     assert(!pad && blocking && count > 0);
@@ -168,6 +189,11 @@ static int ao_read_data(struct ao *ao, void **data, int count, int64_t deadline,
 static void ao_stop_streaming(struct ao *ao) { ao->stops++; }
 static void ao_request_reload(struct ao *ao) { ao->reloads++; }
 
+// Records a start; the production one also arms a diagnostic timer.
+static void begin_scheduled_start(struct ao *ao, int64_t at, int64_t media, const char *kind) {
+    (void)kind;
+    ao->priv->start = (struct avf_scheduled_start){.at_ns = at, .media_ns = media};
+}
 #define dispatch_source_create test_timer_create
 #define dispatch_source_set_event_handler test_timer_handler
 #define dispatch_source_set_timer test_timer_schedule
@@ -383,6 +409,32 @@ static void test_pause_seek_and_teardown(void) {
     teardown(&a);
 }
 
+// unpause-host-time: a cold start runs the synchronizer from its position at
+// the host time and enqueues from there before it; a pause before the start
+// stops at that position; a start without a time runs at once.
+static void test_scheduled_start(void) {
+    __block struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 2, 48000);
+    p.synchronizer.observedTime = CMTimeMake(30, 1);
+    int64_t at = now + MP_TIME_MS_TO_NS(400);
+    a.scheduled_start_ns = at;
+    pcm_start(&a);
+    assert(p.synchronizer.scheduledStarts == 1 && p.synchronizer.rate == 1);
+    assert(p.start.at_ns == at && p.start.media_ns == MP_TIME_MS_TO_NS(30000));
+    // It reads 400 ms earlier now, yet the queue starts at the start position.
+    assert(CMTimeGetSeconds(p.synchronizer.observedTime) < 29.7);
+    pump(&a);
+    assert(a.reads > 0 && p.end_time_av == MP_TIME_MS_TO_NS(30000) + p.pcm_lookahead_ns);
+    pcm_set_pause(&a, true);
+    assert(!p.synchronizer.rate && !p.start.at_ns);
+    assert(CMTimeCompare(p.synchronizer.observedTime, CMTimeMake(30, 1)) == 0);
+    a.scheduled_start_ns = 0;
+    pcm_set_pause(&a, false);
+    assert(p.synchronizer.scheduledStarts == 1 && p.synchronizer.rate == 1);
+    teardown(&a);
+}
+
 static void test_invalid_clock_and_remaining_capacity(void) {
     __block struct ao a;
     struct priv p;
@@ -408,7 +460,8 @@ int main(void) {
         test_short_reads_and_eof();
         test_pause_seek_and_teardown();
         test_invalid_clock_and_remaining_capacity();
+        test_scheduled_start();
     }
-    printf("PCM feeder: 7 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
+    printf("PCM feeder: 8 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
     return 0;
 }

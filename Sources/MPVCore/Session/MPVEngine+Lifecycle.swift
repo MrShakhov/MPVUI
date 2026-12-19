@@ -240,7 +240,7 @@ package extension MPVSession {
             pendingStartTime = lastPosition
             pendingSeekAfterLoad = nil
 
-            if !isPlaybackHeldForDisplay {
+            if !isWaitingForDisplayPreparation {
                 shouldAutoPlay = !(getFlag("pause") ?? isPaused)
             }
 

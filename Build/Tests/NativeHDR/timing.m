@@ -3,6 +3,7 @@
 #import <CoreMedia/CoreMedia.h>
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 
@@ -45,6 +46,10 @@ struct priv {
     int64_t next_sample_pts_ns;
     bool presentation_host, host_replace_paused;
     bool reset_flush_pending;
+    void *displayLayer;
+    struct mp_pause_clock host_clock;
+    _Atomic uint64_t host_now_paused_seq;
+    int64_t not_ready_drop_count, last_not_ready_drop_ns, diag_wait_count, diag_wait_total_ns;
 };
 struct vo {
     struct priv *priv;
@@ -63,6 +68,18 @@ static void prepare_host_sample_time(struct vo *vo, struct vo_frame *frame) {
     (void)frame;
     assert(!"host presentation");
 }
+
+// A layer that stays full, as it does while its timebase stands still.
+static int dropped;
+static bool sample_buffer_renderer_is_ready(void *layer) { (void)layer; return false; }
+static bool display_layer_needs_recovery(void *layer) { (void)layer; return false; }
+static void recover_display_layer(struct vo *vo, const char *reason, bool force) {
+    (void)vo;
+    (void)reason;
+    (void)force;
+}
+static void record_deadline_drop(struct vo *vo) { (void)vo; dropped++; }
+static void mp_sleep_ns(int64_t ns) { nanosleep(&(struct timespec){.tv_nsec = ns}, NULL); }
 
 #include "timing_functions.h"
 
@@ -138,7 +155,23 @@ int main(void) {
     assert(p.next_image == &before_seek);
     mp_image_unrefp(&p.next_image);
 
+    // A frame queued just before a pause that doesn't wait for it (a display
+    // switch) reaches a full layer whose timebase stands still. It plays after
+    // the pause, so it is kept, even past the deadline it had.
+    p.presentation_host = true;
+    mp_pause_clock_set(&p.host_clock, true, mp_time_ns());
+    for (int late = 0; late < 2; late++) {
+        int64_t start = mp_time_ns();
+        assert(wait_until_ready_for_more_media_data(&vo, start + MP_TIME_MS_TO_NS(late ? -1 : 100)));
+        assert(mp_time_ns() - start < MP_TIME_MS_TO_NS(50));
+    }
+    assert(!dropped);
+    // While playing, a frame the layer doesn't take by its deadline is dropped.
+    mp_pause_clock_set(&p.host_clock, false, mp_time_ns());
+    assert(!wait_until_ready_for_more_media_data(&vo, mp_time_ns() + MP_TIME_MS_TO_NS(20)));
+    assert(dropped == 1);
+
     CFRelease(p.timebase);
-    puts("Presentation timing: first-frame speed changes, paused redraw, seek, irregular cadence, empty frames on the pause clock and redraws during a paused reset passed");
+    puts("Presentation timing: first-frame speed changes, paused redraw, seek, irregular cadence, empty frames on the pause clock, redraws during a paused reset and frames queued across a pause passed");
     return 0;
 }

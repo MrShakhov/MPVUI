@@ -53,10 +53,14 @@ struct MPVDolbyVisionRemuxTests {
         for position in [0.25, 1.25] {
             try await fixture.loadForVideoReadback(TestPaths.testMedia(name), startTime: .seconds(position))
 
+            // The previous load's picture stays up and the position starts at the target, so only
+            // the layer's clock tells this load's frame. The decoder's name arrives on its own.
             try await eventually("native remuxed frame in \(name)") {
                 player.lastError != nil || player.state == .paused
                     && layer.sampleBufferRenderer.displayedPixelBuffer() != nil
                     && abs(player.position.seconds - position) < 0.1
+                    && layer.controlTimebase.map { abs(CMTimebaseGetTime($0).seconds - position) < 0.1 } == true
+                    && player.mediaInformation.hardwareDecoder != nil
             }
 
             try #require(player.lastError == nil, "\(String(describing: player.lastError))")

@@ -1,0 +1,21 @@
+Subject: [PATCH] player: report the chapter after a seek that replaced a chapter seek
+
+Setting the chapter property queues a seek and reports its chapter until
+the seek runs (last_chapter_flag). Another seek queued before that replaced
+it and reset last_chapter_seek, but not the flag, so the chapter property
+stayed unavailable until the next chapter seek.
+
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -487,8 +487,9 @@
+     if (!mpctx->demuxer || !seek.type || seek.amount == MP_NOPTS_VALUE)
+         return;
+ 
++    // Also when this seek replaced a queued chapter seek.
++    mpctx->last_chapter_flag = false;
+     if (seek.type == MPSEEK_CHAPTER) {
+-        mpctx->last_chapter_flag = false;
+         seek.type = MPSEEK_ABSOLUTE;
+     } else {
+         mpctx->last_chapter_seek = -2;

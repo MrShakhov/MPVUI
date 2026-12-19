@@ -15,6 +15,34 @@ import UIKit
 @Suite(.tags(.integration, .dolbyVision), .serialized)
 struct MPVVideoOutputStabilityTests {
 
+    /// A display that switches modes only when the test says so. The surface reconciles its
+    /// hold with the display's state, so a switch must come from the display.
+    @MainActor
+    private final class Display: MPVDisplayMatchingTarget {
+
+        var isMatchingEnabled = true
+        var isModeSwitchInProgress = false
+        private var onChange: (@MainActor () -> Void)?
+
+        var identity: ObjectIdentifier {
+            ObjectIdentifier(self)
+        }
+
+        func apply(_ content: MPVDisplayMatchingContent?) -> Bool {
+            true
+        }
+
+        func observeChanges(_ onChange: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
+            self.onChange = onChange
+            return { [weak self] in self?.onChange = nil }
+        }
+
+        func setSwitching(_ switching: Bool) {
+            isModeSwitchInProgress = switching
+            onChange?()
+        }
+    }
+
     @MainActor
     private final class Host {
 
@@ -116,25 +144,29 @@ struct MPVVideoOutputStabilityTests {
 
         let host = Host(player: player)
         defer { host.close() }
+        let display = Display()
+        host.surface.displayMatchingTargetOverrideForTesting = display
         player.load(TestPaths.baselineMedia)
 
         try await waitUntil("native video is playing") {
             player.state == .playing && player.position > .milliseconds(100)
         }
 
-        player.setDisplaySwitchInProgress(true, for: host.surface.surfaceToken)
+        display.setSwitching(true)
+        try await waitUntil("the switch holds playback") { player.isDisplayModeSwitchInProgress }
         _ = await player.lifecycleDiagnostics()
         try await Task.sleep(for: .milliseconds(50))
 
         let position = player.position
 
         #expect(!player.isPaused)
-        try await Task.sleep(for: .milliseconds(150))
+        // Longer than the output's queue lead: a hold that plays the queued frames first shows by now.
+        try await Task.sleep(for: .milliseconds(400))
 
         #expect(abs((player.position - position).seconds) < 0.05)
         player.pause()
         _ = await player.lifecycleDiagnostics()
-        player.setDisplaySwitchInProgress(false, for: host.surface.surfaceToken)
+        display.setSwitching(false)
         try await waitUntil("user pause survives display recovery") { player.state == .paused }
 
         #expect(player.isPaused)
@@ -143,6 +175,55 @@ struct MPVVideoOutputStabilityTests {
 
         try await waitUntil("playback resumes after user request") {
             player.position > position + .milliseconds(100)
+        }
+
+        #expect(player.lastError == nil)
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func `a display switch stops at once and playback goes on from there`(afterUserPause: Bool) async throws {
+        let player = MPVPlayer(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            hardwareDecoding: .disabled,
+            videoOutput: .sampleBuffer
+        ))
+
+        let host = Host(player: player)
+        defer { host.close() }
+        let display = Display()
+        host.surface.displayMatchingTargetOverrideForTesting = display
+        player.load(TestPaths.baselineMedia)
+
+        try await waitUntil("native video is playing") {
+            player.state == .playing && player.position > .milliseconds(100)
+        }
+
+        if afterUserPause {
+            // The user's pause is still playing the frames queued when the switch starts.
+            player.pause()
+        }
+
+        display.setSwitching(true)
+        _ = await player.lifecycleDiagnostics()
+        try await Task.sleep(for: .milliseconds(50))
+        let held = player.position
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(abs((player.position - held).seconds) < 0.05)
+
+        let released = ContinuousClock.now
+        display.setSwitching(false)
+
+        if afterUserPause {
+            _ = await player.lifecycleDiagnostics()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(player.state == .paused)
+            #expect(abs((player.position - held).seconds) < 0.05)
+        } else {
+            try await waitUntil("playback goes on") { player.position > held + .milliseconds(100) }
+            // Playback can't get further than the time passed unless it skipped film.
+            let position = player.position
+            #expect(position - held < released.duration(to: .now) + .milliseconds(50))
         }
 
         #expect(player.lastError == nil)

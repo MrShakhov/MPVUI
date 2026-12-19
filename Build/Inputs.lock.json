@@ -844,7 +844,7 @@
     "metadataVersion": "1.0.0-mpvui.2",
     "publication": {
       "nativePrefix": "native-",
-      "repository": "LePips/MPVUI"
+      "repository": "MrShakhov/MPVUI"
     },
     "recipeSource": {
       "commit": "288527dffbc6d3e63cce147fc7b520c64a791603",
@@ -1326,7 +1326,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "ef6ded4109e6df24dd3dbe330f4a8323a6023fe1ecf69a313b79640abee515df"
+          "sha256": "ccbf98411fb804bea38b9b32d34361180b57152b600c669443f0c16460dde866"
         },
         {
           "id": "0036-avfoundation-paused-reset-keeps-picture",
@@ -1334,7 +1334,23 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "493ea3a18b409efe91acf79b3fbf14659d97fd430e3fb7024b84c146c5d3026e"
+          "sha256": "4dc8f531b3d271e0f5d1486a1c058bec69575df972dcfc1407b2acaedf345ca6"
+        },
+        {
+          "id": "0037-avfoundation-start-at-host-time",
+          "path": "Build/Patches/mpv/0037-avfoundation-start-at-host-time.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "3ccc79062a2b4d7c2471ef083287347e1870b7ab606c695c8c165bbeca6599bf"
+        },
+        {
+          "id": "0038-pause-stops-on-shown-frame",
+          "path": "Build/Patches/mpv/0038-pause-stops-on-shown-frame.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "c63d0583a00fb94f042d5a846454bab71460f7a0e1989b046cffbb0691cdbfee"
         },
         {
           "id": "0039-avfoundation-copy-buffer-attachments",
@@ -1343,6 +1359,38 @@
             "apple"
           ],
           "sha256": "c48de22d05ff7c66693a3bbde5fcd38fd0e9ada2e5db5bfd2754502078ff38ed"
+        },
+        {
+          "id": "0040-playback-hold",
+          "path": "Build/Patches/mpv/0040-playback-hold.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "207f62ebfecc59f89a3bc0e226f3353bef0429260fe40e571fb4e8de61effbd3"
+        },
+        {
+          "id": "0041-demux-end-refresh-on-seek",
+          "path": "Build/Patches/mpv/0041-demux-end-refresh-on-seek.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "c5dfc9f8ebfd8743d5eee7ab805017a70c18faf0dd5ea28115cf4958a105843f"
+        },
+        {
+          "id": "0042-chapter-after-replaced-seek",
+          "path": "Build/Patches/mpv/0042-chapter-after-replaced-seek.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "26e1d322fe190f188dd90faf86db7870dcb7d98b2a24b2e2afde8dc05556e02d"
+        },
+        {
+          "id": "0043-disc-seek-keeps-its-data",
+          "path": "Build/Patches/mpv/0043-disc-seek-keeps-its-data.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "1b071a8b8c006804312ee4b0ee85f696468e263ede14470cac06f7668cad2aed"
         },
         {
           "id": "0012-display-untimed-bitmap-subtitles",

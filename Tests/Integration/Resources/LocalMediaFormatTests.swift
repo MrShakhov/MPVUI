@@ -1098,6 +1098,28 @@ struct LocalMediaFormatTests {
     }
 
     @Test
+    func `a Blu-ray seek that interrupts another one lands on its target`() async throws {
+        let disc = try TestPaths.testMedia("bluray/BDMV/MovieObject.bdmv")
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let session = try NativePlaybackSession(options: ["audio": "auto", "sid": "1", "aid": "1"])
+        defer { session.close() }
+        try await session.load(disc)
+
+        // A broken seek loses data once it interrupts the first one just after its first packets, and from then on every
+        // pair does. Without the fix that took at most 24 pairs in 60 runs, so one check after 150 pairs is enough.
+        for pair in 0 ..< 150 {
+            let (first, second) = pair.isMultiple(of: 2) ? (1, 0.5) : (3, 2.5)
+            try session.commandsInARow("seek \(first) absolute+exact", "seek \(second) absolute+exact")
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await eventually("decoded frame at 2.5 seconds") {
+            abs((session.property("time-pos")?.doubleValue ?? -1) - 2.5) < 0.1
+                && session.property("seeking")?.boolValue == false
+        }
+    }
+
+    @Test
     func `standalone Blu-ray transport clips preserve both authored pictures and tones`() async throws {
         let options = ["vd": "h264,-", "ad": "pcm_bluray,-", "audio": "auto"]
         for (number, channel, frequency) in [("00001", 0, 440), ("00002", 2, 880)] {
@@ -1124,6 +1146,22 @@ struct LocalMediaFormatTests {
     }
 
     @Test
+    func `a seek right after a chapter selection reports its own chapter`() async throws {
+        let session = try NativePlaybackSession(options: ["audio": "auto"])
+        defer { session.close() }
+        try session.command(["loadfile", TestPaths.testMedia("codecs-album.cue").path])
+        try await eventually("CUE album opens at its first track") { session.property("chapter")?.integerValue == 0 }
+
+        // One command list, so the second seek finds the chapter's seek still queued.
+        try session.commandList("set chapter 2; seek 1.5 absolute+exact")
+        try await eventually("the later seek lands") {
+            abs((session.property("time-pos")?.doubleValue ?? -1) - 1.5) < 0.1
+                && session.property("seeking")?.boolValue == false
+        }
+        #expect(session.property("chapter")?.integerValue == 1)
+    }
+
+    @Test
     func `CUE opens its relative FLAC and navigates authored chapters`() async throws {
         let source = try TestPaths.testMedia("codecs-album.cue")
         let session = try NativePlaybackSession(options: ["audio": "auto", "ad": "flac,-"])
@@ -1145,8 +1183,8 @@ struct LocalMediaFormatTests {
             try session.command(["add", "chapter", String(step)])
             try await eventually("CUE chapter \(index) is selected") {
                 session.property("chapter")?.integerValue == Int64(index)
-                    && session.property("seeking")?.boolValue == false
                     && abs((session.property("time-pos")?.doubleValue ?? -1) - Double(index)) < 0.05
+                    && session.property("seeking")?.boolValue == false
             }
         }
 
@@ -4559,8 +4597,10 @@ struct LocalMediaFormatTests {
     private func seek(_ session: NativePlaybackSession, to time: Double) async throws {
         try session.command(["seek", String(time), "absolute+exact"])
         try await eventually("decoded frame at \(time) seconds") {
-            session.property("seeking")?.boolValue == false
-                && abs((session.property("time-pos")?.doubleValue ?? -1) - time) < 0.1
+            // The two reads aren't atomic. The position reports the target only once the seek has begun, so read it
+            // first: "seeking" read before that is still false from before the seek.
+            abs((session.property("time-pos")?.doubleValue ?? -1) - time) < 0.1
+                && session.property("seeking")?.boolValue == false
         }
     }
 
