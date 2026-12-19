@@ -1377,6 +1377,14 @@
           "sha256": "c5dfc9f8ebfd8743d5eee7ab805017a70c18faf0dd5ea28115cf4958a105843f"
         },
         {
+          "id": "0042-chapter-after-replaced-seek",
+          "path": "Build/Patches/mpv/0042-chapter-after-replaced-seek.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "26e1d322fe190f188dd90faf86db7870dcb7d98b2a24b2e2afde8dc05556e02d"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

@@ -1124,6 +1124,22 @@ struct LocalMediaFormatTests {
     }
 
     @Test
+    func `a seek right after a chapter selection reports its own chapter`() async throws {
+        let session = try NativePlaybackSession(options: ["audio": "auto"])
+        defer { session.close() }
+        try session.command(["loadfile", TestPaths.testMedia("codecs-album.cue").path])
+        try await eventually("CUE album opens at its first track") { session.property("chapter")?.integerValue == 0 }
+
+        // One command list, so the second seek finds the chapter's seek still queued.
+        try session.commandList("set chapter 2; seek 1.5 absolute+exact")
+        try await eventually("the later seek lands") {
+            abs((session.property("time-pos")?.doubleValue ?? -1) - 1.5) < 0.1
+                && session.property("seeking")?.boolValue == false
+        }
+        #expect(session.property("chapter")?.integerValue == 1)
+    }
+
+    @Test
     func `CUE opens its relative FLAC and navigates authored chapters`() async throws {
         let source = try TestPaths.testMedia("codecs-album.cue")
         let session = try NativePlaybackSession(options: ["audio": "auto", "ad": "flac,-"])

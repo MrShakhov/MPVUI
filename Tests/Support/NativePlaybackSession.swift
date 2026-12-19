@@ -93,6 +93,11 @@ final class NativePlaybackSession {
         return MPVNodeValue(copying: node)
     }
 
+    /// Runs commands separated by ";" with nothing of mpv's loop in between.
+    func commandList(_ commands: String) throws {
+        try #require(mpv_command_string(handle, commands) >= 0, "Command list failed: \(commands)")
+    }
+
     func load(_ url: URL) async throws {
         if url.isFileURL {
             try #require(FileManager.default.fileExists(atPath: url.path))
