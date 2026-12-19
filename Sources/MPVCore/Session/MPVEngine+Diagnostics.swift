@@ -46,6 +46,7 @@ package extension MPVSession {
         let (command, _) = MPVOptionOwnership.commandComponents(name, arguments: Array(arguments.dropFirst()))
 
         recordPersistentCommandMutation(arguments)
+        confirmPauses()
 
         switch command {
         case "loadfile":

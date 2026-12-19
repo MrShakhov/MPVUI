@@ -109,6 +109,7 @@ public final class MPVSession: @unchecked Sendable {
     // MARK: - Picture in picture
 
     package var pendingSeek: SeekRequest?
+    package var pauseRequests: [PauseRequest] = []
     package var nativePiPCompositionRequestID: UInt64 = 0
 
     // MARK: - Diagnostics and color updates

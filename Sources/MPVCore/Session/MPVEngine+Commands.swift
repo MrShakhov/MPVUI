@@ -368,6 +368,7 @@ package extension MPVSession {
         }
 
         recordPlaybackPolicyMutation(name)
+        confirmPauses()
 
         if Self.canonicalOptionName(name) == "vid" {
             continuePreloadIfPossible()
