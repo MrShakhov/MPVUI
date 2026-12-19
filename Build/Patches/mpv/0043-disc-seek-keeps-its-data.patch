@@ -1,0 +1,28 @@
+Subject: [PATCH] demux_lavf: don't read from a disc while dropping buffers
+
+After a disc's stream has moved to the seek target, the disc demuxer drops
+the libavformat demuxer's buffers, which called av_seek_frame(). Depending
+on how much had been read before, that read up to 128 KiB from the stream
+and threw it away: playback started past the target's keyframe, with
+timestamps counted from the wrong packet. Reset the buffer directly instead.
+
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -1315,10 +1315,14 @@
+ static void demux_drop_buffers_lavf(demuxer_t *demuxer)
+ {
+     lavf_priv_t *priv = demuxer->priv;
+-    av_seek_frame(priv->avfc, -1, 0, 1);
++    AVIOContext *pb = priv->avfc->pb;
++    // The stream has already moved. av_seek_frame() could read from it, and the
++    // data the seek is for would be lost. Only drop what was read before: with
++    // an empty buffer, avio_seek() always resets the position and the EOF flag.
++    pb->buf_ptr = pb->buf_end = pb->buffer;
++    avio_seek(pb, 0, SEEK_SET);
+     demux_flush(demuxer);
+     stream_drop_buffers(priv->stream);
+-    avio_flush(priv->avfc->pb);
+     avformat_flush(priv->avfc);
+ }
+ 

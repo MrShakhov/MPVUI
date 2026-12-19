@@ -1385,6 +1385,14 @@
           "sha256": "26e1d322fe190f188dd90faf86db7870dcb7d98b2a24b2e2afde8dc05556e02d"
         },
         {
+          "id": "0043-disc-seek-keeps-its-data",
+          "path": "Build/Patches/mpv/0043-disc-seek-keeps-its-data.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "1b071a8b8c006804312ee4b0ee85f696468e263ede14470cac06f7668cad2aed"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
