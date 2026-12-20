@@ -837,6 +837,9 @@ class GeneratedMediaContractTests(unittest.TestCase):
             ("color-bt2020.mkv", "bt2020-10", None),
             ("color-hdr10-vp9-container.mkv", "smpte2084", 16),
             ("video-vp9.mkv", None, None),
+            # Their headers declare PQ, their frames nothing.
+            ("color-h264-wrong-header.mkv", None, None),
+            ("color-hevc-wrong-header.mkv", None, None),
         ]:
             with self.subTest(name=name):
                 self.assertEqual(self.first_frame(name).get("color_transfer"), transfer)

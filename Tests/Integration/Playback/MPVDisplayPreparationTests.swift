@@ -190,6 +190,28 @@ struct MPVDisplayPreparationTests {
         #expect(hdr.contains { $0 as String == transfer } == item.isHDR)
     }
 
+    /// The header declares HDR, and the frames bring parameter sets that declare nothing.
+    @Test(arguments: ["color-h264-wrong-header.mkv", "color-hevc-wrong-header.mkv"])
+    func `decoded frames replace a wrong declaration`(file: String) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            videoOutput: .sampleBuffer
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        try player.load(TestPaths.testMedia(file), playAutomatically: false)
+        try await eventually("first frame decoded") {
+            player.isPlaybackReady && player.mediaInformation.hdr.decoded != .unknown
+        }
+        let engine = try #require(player.engine)
+
+        #expect(engine.queue.sync { engine.getString("current-tracks/video/declared-gamma") } == "pq")
+        #expect(player.mediaInformation.hdr.decoded.transferFunction == .bt1886)
+        #expect(player.mediaInformation.hdr.decoded.primaries == "bt.709")
+        #expect(!player.mediaInformation.hdr.isHDRContent)
+    }
+
     @Test
     func `preparation timeout leaves paused playback recoverable`() async throws {
         let fixture = PlaybackFixture()

@@ -110,6 +110,8 @@ struct MPVHDRSignalParsingTests {
         #expect(MPVVideoSignalParser.parse(nil, track: track) == .init(transferFunction: .hlg))
         #expect(MPVVideoSignalParser.parse(.map(["gamma": .string("pq")]), track: track).transferFunction == .pq)
         #expect(MPVVideoSignalParser.parse(nil, track: .map([:])).transferFunction == .unknown)
+        // A decoded frame that declares none.
+        #expect(MPVVideoSignalParser.parse(.map(["gamma": .string("auto")]), track: track).transferFunction == .unknown)
     }
 
     @Test
