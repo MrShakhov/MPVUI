@@ -505,13 +505,13 @@ struct MPVDisplayMatchingCoordinatorTests {
     private func media(
         fps: Double = 24,
         source: MPVVideoSignal = .init(primaries: "bt.2020", transferFunction: .pq),
-        decoded: MPVVideoSignal = .unknown
+        decoded: MPVVideoSignal? = nil
     ) -> MPVMediaInformation {
         MPVMediaInformation(
             videoCodec: "hevc",
             dimensions: .init(width: 3840, height: 2160),
             framesPerSecond: fps,
-            hdr: .init(source: source, decoded: decoded)
+            hdr: .init(source: source, decoded: decoded ?? source)
         )
     }
 

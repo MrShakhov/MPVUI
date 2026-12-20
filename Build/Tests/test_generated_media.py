@@ -831,6 +831,23 @@ class GeneratedMediaContractTests(unittest.TestCase):
         self.assertEqual(metadata["Content light level metadata"]["max_content"], 1000)
         self.assertEqual(metadata["Mastering display metadata"]["max_luminance"], "10000000/10000")
 
+    def test_declared_transfer_fixtures_tag_only_the_header_or_only_the_container(self):
+        for name, transfer, container in [
+            ("color-hlg-h264-header.mkv", "arib-std-b67", None),
+            ("color-bt2020.mkv", "bt2020-10", None),
+            ("color-hdr10-vp9-container.mkv", "smpte2084", 16),
+            ("video-vp9.mkv", None, None),
+            # Their headers declare PQ, their frames nothing.
+            ("color-h264-wrong-header.mkv", None, None),
+            ("color-hevc-wrong-header.mkv", None, None),
+        ]:
+            with self.subTest(name=name):
+                self.assertEqual(self.first_frame(name).get("color_transfer"), transfer)
+                header = (self.output / name).read_bytes().partition(b"\x1f\x43\xb6\x75")[0]
+                # Matroska's TransferCharacteristics element with a one-byte value.
+                _, element, value = header.partition(b"\x55\xba\x81")
+                self.assertEqual(value[0] if element else None, container)
+
     def test_hdr_luma_bars_preserve_the_source_code_values(self):
         for name, transfer in [("color-hdr10-luma.mkv", "smpte2084"), ("color-hlg-luma.mkv", "arib-std-b67")]:
             with self.subTest(name=name):

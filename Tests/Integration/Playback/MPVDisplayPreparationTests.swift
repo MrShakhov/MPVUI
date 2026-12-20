@@ -1,3 +1,4 @@
+import CoreMedia
 import Foundation
 @testable import MPVCore
 @testable import MPVUI
@@ -133,6 +134,82 @@ struct MPVDisplayPreparationTests {
             fixture.player.state == .playing && fixture.player.position > .milliseconds(300)
         }
         #expect(target.requests.compactMap(\.self).count == 1)
+    }
+
+    @Test(arguments: [
+        ("video-h264-long-gop.mkv", "bt.1886"),
+        ("video-h264-long-gop.mp4", "bt.1886"),
+        ("video-h264-long-gop.ts", "bt.1886"),
+        ("video-hevc-8bit.mkv", "bt.1886"),
+        ("video-av1-10bit.mkv", "bt.1886"),
+        ("color-hdr10.mkv", "pq"),
+        ("color-hlg.mkv", "hlg"),
+        ("color-hlg-h264-header.mkv", "hlg"),
+        ("color-hdr10-vp9-container.mkv", "pq"),
+        // An SEI message may replace this transfer function with HLG.
+        ("color-bt2020.mkv", nil),
+        // VP9 has no header outside its frames, and the container declares nothing.
+        ("video-vp9.mkv", nil),
+    ] as [(String, String?)])
+    func `a track declares its transfer function when the decoder opens`(file: String, expected: String?) async throws {
+        let session = try NativePlaybackSession(options: ["pause": "yes"])
+        defer { session.close() }
+        try await session.load(TestPaths.testMedia(file))
+
+        #expect(session.property("current-tracks/video/declared-gamma")?.stringValue == expected)
+    }
+
+    @Test(arguments: [
+        ("video-h264-long-gop.mkv", false),
+        ("video-hevc-8bit.mkv", false),
+        ("color-hdr10.mkv", true),
+        ("color-hlg-h264-header.mkv", true),
+        ("color-bt2020.mkv", false),
+        ("video-vp9.mkv", false),
+    ], [MPVPlayerConfiguration.VideoOutput.sampleBuffer, .metal])
+    func `an item asks for its mode once`(item: (file: String, isHDR: Bool), output: MPVPlayerConfiguration.VideoOutput) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            videoOutput: output
+        ))
+        defer { fixture.close() }
+        let target = Target()
+        target.startsSwitchOnApply = false
+        fixture.surface.edrHeadroomOverrideForTesting = (current: 2, potential: 8)
+        fixture.surface.displayMatchingTargetOverrideForTesting = target
+        try fixture.player.load(TestPaths.testMedia(item.file), playAutomatically: false)
+        try await eventually("first frame decoded") {
+            fixture.player.isPlaybackReady && fixture.player.mediaInformation.hdr.decoded != .unknown
+        }
+        let format = try #require(target.requests.compactMap(\.self).first?.makeFormatDescription())
+        let transfer = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+        let hdr = [kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG] as [CFString]
+
+        #expect(target.requests.count == 1)
+        #expect(hdr.contains { $0 as String == transfer } == item.isHDR)
+    }
+
+    /// The header declares HDR, and the frames bring parameter sets that declare nothing.
+    @Test(arguments: ["color-h264-wrong-header.mkv", "color-hevc-wrong-header.mkv"])
+    func `decoded frames replace a wrong declaration`(file: String) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            videoOutput: .sampleBuffer
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        try player.load(TestPaths.testMedia(file), playAutomatically: false)
+        try await eventually("first frame decoded") {
+            player.isPlaybackReady && player.mediaInformation.hdr.decoded != .unknown
+        }
+        let engine = try #require(player.engine)
+
+        #expect(engine.queue.sync { engine.getString("current-tracks/video/declared-gamma") } == "pq")
+        #expect(player.mediaInformation.hdr.decoded.transferFunction == .bt1886)
+        #expect(player.mediaInformation.hdr.decoded.primaries == "bt.709")
+        #expect(!player.mediaInformation.hdr.isHDRContent)
     }
 
     @Test

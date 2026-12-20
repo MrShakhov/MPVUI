@@ -29,6 +29,72 @@ def generate(output):
         encode(output, f"{name}-luma", moving_luma_bars(), transfer, code, x265 + ":lossless=1:keyint=18:scenecut=0")
         if name == "color-hdr10":
             generate_hdr10plus(output, transfer, code, x265)
+    encode(output, "color-bt2020", "testsrc2=size=320x180:rate=24:duration=2", "bt2020-10", 14, "")
+    generate_header_only_hlg(output)
+    generate_container_only_hdr10(output)
+    for codec, options in [
+        ("h264", ["-c:v", "libx264", "-x264-params", "repeat-headers=1"]),
+        ("hevc", ["-c:v", "libx265", "-x265-params", "log-level=error:pools=2:repeat-headers=1"]),
+    ]:
+        generate_wrong_header(output, codec, options)
+
+
+def generate_header_only_hlg(output):
+    """Write H.264 that declares HLG in its header, in a container that declares nothing."""
+    ffmpeg = ["ffmpeg", "-v", "error", "-nostdin", "-y"]
+    with TemporaryDirectory(prefix="hlg-header-") as directory:
+        untagged = Path(directory) / "untagged.mkv"
+        subprocess.run(
+            [*ffmpeg, "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=2", "-c:v", "libx264"]
+            + ["-pix_fmt", "yuv420p", "-preset", "ultrafast", "-threads", "2", "-map_metadata", "-1", untagged],
+            check=True,
+        )
+        subprocess.run(
+            [*ffmpeg, "-i", untagged, "-c", "copy", "-map_metadata", "-1"]
+            + ["-bsf:v", "h264_metadata=colour_primaries=9:transfer_characteristics=18:matrix_coefficients=9"]
+            + [output / "color-hlg-h264-header.mkv"],
+            check=True,
+        )
+
+
+def generate_wrong_header(output, codec, options):
+    """Write a file whose header declares PQ, with frames whose own parameter sets declare no color."""
+    ffmpeg = ["ffmpeg", "-v", "error", "-nostdin", "-y"]
+    with TemporaryDirectory(prefix="wrong-header-") as directory:
+        untagged, tagged, joined = (Path(directory) / f"{name}.{codec}" for name in ("untagged", "tagged", "joined"))
+        subprocess.run(
+            [*ffmpeg, "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=2", *options]
+            + ["-pix_fmt", "yuv420p", "-preset", "ultrafast", "-threads", "2", "-g", "12", "-bf", "0", untagged],
+            check=True,
+        )
+        color = "colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9"
+        subprocess.run([*ffmpeg, "-i", untagged, "-c", "copy", "-bsf:v", f"{codec}_metadata={color}", tagged], check=True)
+        joined.write_bytes(tagged.read_bytes() + untagged.read_bytes())
+        # The header comes from the first parameter sets. The frames they belong to are dropped.
+        path = output / f"color-{codec}-wrong-header.mkv"
+        subprocess.run(
+            [*ffmpeg, "-r", "24", "-i", joined, "-c", "copy", "-map_metadata", "-1", "-write_crc32", "0"]
+            + ["-bsf:v", r"noise=drop=lt(n\,48),setts=ts=(N-48)/(24*TB)", path],
+            check=True,
+        )
+        # FFmpeg copies the header's color to the container. Void Matroska's Colour element, which has a one-byte size.
+        data = bytearray(path.read_bytes())
+        colour = data.index(b"\x55\xb0")
+        size = data[colour + 2] & 0x7F
+        data[colour : colour + 3 + size] = bytes([0xEC, 0x40, size]) + bytes(size)
+        path.write_bytes(data)
+
+
+def generate_container_only_hdr10(output):
+    """Write VP9, which has no header outside its frames, in a container that declares PQ."""
+    color = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi"]
+        + ["-i", f"testsrc2=size=320x180:rate=24:duration=2,format=yuv420p10le,{color}"]
+        + ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-threads", "2", "-map_metadata", "-1"]
+        + [output / "color-hdr10-vp9-container.mkv"],
+        check=True,
+    )
 
 
 def moving_luma_bars():

@@ -1399,6 +1399,14 @@
             "apple"
           ],
           "sha256": "64def4d9c9077be28f33c6bd71423365b566ede21e4a476a1f0515a060480c34"
+          },
+          {
+          "id": "0045-declared-transfer-function",
+          "path": "Build/Patches/mpv/0045-declared-transfer-function.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "94bd3751456f6c111af1bc31c9cfbde546892d7b06d04761db38a5c2144f824b"
         },
         {
           "id": "0012-display-untimed-bitmap-subtitles",
@@ -1560,6 +1568,14 @@
             "android"
           ],
           "sha256": "9f596ecbc0aa644b698bea1b6e1810702c7b59a6e18d634a3af299f5244a16ca"
+        },
+        {
+          "id": "0017-h264-export-header",
+          "path": "Build/Patches/ffmpeg/0017-h264-export-header.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "813c84132da57cfb00349ebde82b5a099f53c9a5a2452e664f8b79f23a0a4264"
         },
         {
           "id": "0001-mediacodec-dolby-vision",

@@ -62,6 +62,11 @@ struct MPVDisplayMatchingContent {
     let convertsHDRToSDR: Bool
     let dolbyVision: DolbyVision?
 
+    /// The display's dynamic range this hint asks for, without Dolby Vision.
+    private var dynamicRange: MPVTransferFunction? {
+        signal.transferFunction.isHDR && !convertsHDRToSDR ? signal.transferFunction : nil
+    }
+
     init?(
         media: MPVMediaInformation,
         playbackRate: Double = 1,
@@ -99,6 +104,15 @@ struct MPVDisplayMatchingContent {
             ) : nil
 
         self.codec = dolbyVision == nil ? codec : kCMVideoCodecType_DolbyVisionHEVC
+    }
+
+    /// Whether a hint can ask for the item's dynamic range. The decoded signal
+    /// tells it for every item, but comes late when a decoder rejects the first
+    /// keyframe, so the transfer function the file declares is enough. Dolby
+    /// Vision waits for the decoder, which validates the native output first.
+    static func knowsDynamicRange(of media: MPVMediaInformation) -> Bool {
+        media.hdr.decoded != .unknown
+            || (media.hdr.source.transferFunction != .unknown && media.hdr.source.dolbyVisionProfile == nil)
     }
 
     /// Preserve the NTSC rational families, including when mpv reports their
@@ -272,29 +286,13 @@ struct MPVDisplayMatchingContent {
 
 extension MPVDisplayMatchingContent: Equatable {
 
+    /// Two hints are equal when they select the same mode. `AVDisplayCriteria`
+    /// keeps only the refresh rate and the dynamic range of a format. Size,
+    /// primaries and light levels that arrive with the first decoded frame are
+    /// no reason to write it again.
     static func == (lhs: Self, rhs: Self) -> Bool {
-        guard lhs.width == rhs.width,
-              lhs.height == rhs.height,
-              lhs.refreshRate == rhs.refreshRate,
-              lhs.codec == rhs.codec,
-              lhs.convertsHDRToSDR == rhs.convertsHDRToSDR,
-              lhs.dolbyVision == rhs.dolbyVision
-        else {
-            return false
-        }
-
-        if lhs.convertsHDRToSDR {
-            return true
-        }
-
-        // Dynamic scene metadata and signal-peak changes do not select a new
-        // HDMI mode. Compare only fields represented by this display hint.
-        return lhs.signal.primaries == rhs.signal.primaries
-            && lhs.signal.transferFunction == rhs.signal.transferFunction
-            && lhs.signal.matrix == rhs.signal.matrix
-            && lhs.signal.range == rhs.signal.range
-            && lhs.signal.bitDepth == rhs.signal.bitDepth
-            && lhs.signal.maxContentLightLevel == rhs.signal.maxContentLightLevel
-            && lhs.signal.maxFrameAverageLightLevel == rhs.signal.maxFrameAverageLightLevel
+        lhs.refreshRate == rhs.refreshRate
+            && lhs.dynamicRange == rhs.dynamicRange
+            && lhs.dolbyVision == rhs.dolbyVision
     }
 }
