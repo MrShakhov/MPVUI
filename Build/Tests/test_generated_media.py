@@ -826,22 +826,26 @@ class GeneratedMediaContractTests(unittest.TestCase):
         self.assertAlmostEqual(keyframes[1] - keyframes[0], 10, delta=0.01)
 
     def test_open_gop_video_has_recovery_points_between_its_idrs(self):
-        path = str(self.output / "video-h264-open-gop.mkv")
+        for name, has_sei in [("video-h264-open-gop.mkv", True), ("video-h264-open-gop-no-sei.mkv", False)]:
+            with self.subTest(name=name):
+                path = str(self.output / name)
 
-        probe = ["ffprobe", "-v", "error", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", path]
-        entries = [line.split(",") for line in subprocess.check_output(probe, text=True).splitlines()]
-        keyframes = [round(float(time), 2) for time, flags in entries if "K" in flags]
+                probe = ["ffprobe", "-v", "error", "-show_entries", "frame=pts_time,pict_type", "-of", "csv=p=0", path]
+                entries = [line.split(",") for line in subprocess.check_output(probe, text=True).splitlines()]
+                intra = [round(float(time), 2) for time, picture in entries if picture == "I"]
 
-        # Keep only the IDR slices. The output's time base is a millisecond.
-        output = subprocess.check_output(
-            ["ffmpeg", "-v", "error", "-i", path, "-c:v", "copy", "-bsf:v", "filter_units=pass_types=5"]
-            + ["-f", "framecrc", "-"],
-            text=True,
-        )
-        idrs = [int(line.split(",")[2]) / 1000 for line in output.splitlines() if not line.startswith("#")]
+                def frames(types):
+                    # The output's time base is a millisecond.
+                    output = subprocess.check_output(
+                        ["ffmpeg", "-v", "error", "-i", path, "-c:v", "copy", "-bsf:v", f"filter_units=pass_types={types}"]
+                        + ["-f", "framecrc", "-"],
+                        text=True,
+                    )
+                    return [int(line.split(",")[2]) / 1000 for line in output.splitlines() if not line.startswith("#")]
 
-        self.assertEqual(keyframes, list(range(12)))
-        self.assertEqual(idrs, [0, 8])
+                self.assertEqual(intra, list(range(12)))
+                self.assertEqual(frames(5), [0, 8])
+                self.assertEqual(bool(frames(6)), has_sei)
 
     def test_color_transfer_tags_and_static_metadata_survive_muxing(self):
         for name, transfer in [("color-hdr10", "smpte2084"), ("color-hlg", "arib-std-b67")]:

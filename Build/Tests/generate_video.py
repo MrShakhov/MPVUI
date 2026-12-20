@@ -38,8 +38,19 @@ def generate(output):
             ["-preset", "fast", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-bf", "2", "-refs", "4"]
             + ["-x264-params", "open-gop=1", "-force_key_frames", "8", "-forced-idr", "1"],
         ),
+        # The same without recovery point SEI. libavcodec then counts an I picture as a recovery
+        # point only when the stream uses few references, hence two.
+        (
+            "video-h264-open-gop-no-sei.mkv",
+            "libx264",
+            "yuv420p",
+            24,
+            ["-preset", "fast", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-bf", "2", "-refs", "2"]
+            + ["-x264-params", "open-gop=1", "-force_key_frames", "8", "-forced-idr", "1"]
+            + ["-bsf:v", "filter_units=remove_types=6"],
+        ),
     ]:
-        duration = 12 if filename in ("video-h264-long-gop.mkv", "video-h264-open-gop.mkv") else 2
+        duration = 12 if filename in ("video-h264-long-gop.mkv", "video-h264-open-gop.mkv", "video-h264-open-gop-no-sei.mkv") else 2
         subprocess.run(
             [
                 "ffmpeg",

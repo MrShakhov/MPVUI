@@ -1583,7 +1583,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "5af5e3b88c5e788655a0c3f5c562c220b9f0e70c9e62bdf12e49ddd53a540a5f"
+          "sha256": "f1b8fd935ad1bff9ef73f9de5f08487bb466ce285bfcdff59de9fb344c13b913"
         },
         {
           "id": "0001-mediacodec-dolby-vision",

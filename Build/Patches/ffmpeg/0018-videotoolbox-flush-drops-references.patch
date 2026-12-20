@@ -11,7 +11,8 @@ drops the old ones.
 The new session has no references for the pictures that follow such a recovery
 point but are output before it. VideoToolbox can refuse those and then every
 picture up to the next IDR. They are never output, so they're no longer sent,
-like HEVC's RASL pictures.
+like HEVC's RASL pictures. A session that starts at any non-IDR I picture
+counts it as such a recovery point.
 
 With frame threads a thread-unsafe hwaccel's state is stashed between frames,
 and no thread context holds it at a flush. ff_thread_flush() now calls the
@@ -43,7 +44,7 @@ diff --git a/libavcodec/pthread_frame.c b/libavcodec/pthread_frame.c
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
-@@ -1454,6 +1454,31 @@
+@@ -1454,6 +1454,33 @@
          return AVERROR_UNKNOWN;
  
      return videotoolbox_buffer_create(avctx, frame);
@@ -61,7 +62,9 @@ diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
 +    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
 +
 +    if (vtctx->reconfig_needed || !vtctx->h264_started) {
-+        bool recovery_point = !h->picture_idr && pic->recovered &&
++        /* With frame threads, pic->recovered of a recovery point that only
++         * the heuristic finds is set with the next frame, so it isn't asked. */
++        bool recovery_point = !h->picture_idr &&
 +                              h->slice_ctx[0].slice_type_nos == AV_PICTURE_TYPE_I;
 +        vtctx->h264_recovery_poc = recovery_point ? pic->poc : INT_MIN;
 +        vtctx->h264_started = true;
@@ -75,7 +78,7 @@ diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
  }
  
  static int videotoolbox_h264_end_frame(AVCodecContext *avctx)
-@@ -1461,7 +1486,10 @@
+@@ -1461,7 +1488,10 @@
      H264Context *h = avctx->priv_data;
      AVFrame *frame = h->cur_pic_ptr->f;
      VTContext *vtctx = avctx->internal->hwaccel_priv_data;
@@ -87,7 +90,7 @@ diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
      vtctx->bitstream_size = 0;
      return ret;
  }
-@@ -1954,6 +1982,15 @@
+@@ -1954,6 +1984,15 @@
      .priv_data_size = sizeof(VTContext),
  };
  
@@ -103,7 +106,7 @@ diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
  const FFHWAccel ff_h264_videotoolbox_hwaccel = {
      .p.name         = "h264_videotoolbox",
      .p.type         = AVMEDIA_TYPE_VIDEO,
-@@ -1965,6 +2002,7 @@
+@@ -1965,6 +2004,7 @@
      .decode_params  = videotoolbox_h264_decode_params,
      .end_frame      = videotoolbox_h264_end_frame,
      .frame_params   = ff_videotoolbox_frame_params,

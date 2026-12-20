@@ -5,7 +5,8 @@ import Testing
 import VideoToolbox
 
 /// Seeks onto keyframes that aren't IDR pictures, compared with software decoding.
-/// The test file has a keyframe every second and an IDR only at 0 and 8 seconds.
+/// The test files have a keyframe every second and an IDR only at 0 and 8 seconds.
+/// One of them marks its recovery points with SEI, the other doesn't. Two threads is the Metal default.
 @Suite(
     .tags(.integration, .nativePatch),
     .serialized,
@@ -16,11 +17,11 @@ struct MPVHardwareDecodingSeekTests {
 
     private static let frameDuration = 1.0 / 24
 
-    @Test
-    func `frames after a seek don't use references from before it`() async throws {
-        let hardware = try await session(hwdec: "videotoolbox-copy")
+    @Test(arguments: ["video-h264-open-gop.mkv", "video-h264-open-gop-no-sei.mkv"], [1, 2, 4])
+    func `frames after a seek don't use references from before it`(file: String, threads: Int) async throws {
+        let hardware = try await session(hwdec: "videotoolbox-copy", file: file, threads: threads)
         defer { hardware.close() }
-        let software = try await session(hwdec: "no")
+        let software = try await session(hwdec: "no", file: file)
         defer { software.close() }
 
         for target in [2.5, 3.25, 6.25, 2.0, 5.25, 3.0, 9.25, 2.25, 7.25, 4.25, 10.25, 1.25] {
@@ -70,11 +71,11 @@ struct MPVHardwareDecodingSeekTests {
         #expect(failure.rejectedFrames == rejected)
     }
 
-    private func session(hwdec: String) async throws -> NativePlaybackSession {
-        let session = try NativePlaybackSession(options: ["hwdec": hwdec])
+    private func session(hwdec: String, file: String = "video-h264-open-gop.mkv", threads: Int = 1) async throws -> NativePlaybackSession {
+        let session = try NativePlaybackSession(options: ["hwdec": hwdec, "hwdec-threads": String(threads)])
 
         do {
-            try await session.load(TestPaths.testMedia("video-h264-open-gop.mkv"))
+            try await session.load(TestPaths.testMedia(file))
         } catch {
             session.close()
             throw error
