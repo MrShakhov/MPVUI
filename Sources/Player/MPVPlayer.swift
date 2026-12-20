@@ -392,7 +392,9 @@ public final class MPVPlayer {
     ///
     /// Returns `nil` when playing, seeking, stopping, loading other media, or canceling the task
     /// ends the wait, when an earlier seek hasn't finished, with external playback, or when no file
-    /// plays. Canceling doesn't undo the pause.
+    /// plays. A speed change, a `video-aspect-override` change, or a frame step can end the wait
+    /// too, because mpv seeks or steps for it. Playback stays paused in all these cases except
+    /// after playing: `nil` means the position is unknown, not that the pause failed.
     public func pauseAndWait() async -> Duration? {
         if isUsingExternalPlayback {
             storedExternalPlayback?.setPlaying(false)
