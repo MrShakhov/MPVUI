@@ -1393,6 +1393,14 @@
           "sha256": "1b071a8b8c006804312ee4b0ee85f696468e263ede14470cac06f7668cad2aed"
         },
         {
+          "id": "0044-avfoundation-resume-with-a-full-layer",
+          "path": "Build/Patches/mpv/0044-avfoundation-resume-with-a-full-layer.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "c900994427d8db61ca152faebb358109dafd88255451acba516a7b8c54a5f1b8"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

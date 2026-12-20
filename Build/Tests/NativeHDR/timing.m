@@ -37,7 +37,7 @@ struct priv {
     int64_t next_present_host_ns, next_media_pts_ns, last_media_pts_ns;
     bool next_media_pts_valid, last_media_pts_valid;
     double next_timebase_rate;
-    bool next_timebase_rate_valid;
+    bool next_timebase_rate_valid, next_is_redraw;
     bool timebase_anchor_valid, timebase_paused, playback_paused;
     double timebase_rate, timebase_applied_rate, servo_integral;
     int64_t last_rate_update_ns, last_servo_eval_ns, diag_drift_peak_ns;
@@ -121,6 +121,31 @@ int main(void) {
     p.playback_paused = false;
     present(&vo, 4.041, 0.75, false);
 
+    // A redraw while playing is drawn now, but its frame can be up to the queue
+    // lead ahead. It leaves the timebase to the frames that have a schedule, also
+    // when it is the first one after a pause.
+    for (int resumed = 0; resumed < 2; resumed++) {
+        if (resumed)
+            p.timebase_anchor_valid = false;
+        int anchors = p.diag_anchor_count;
+        struct mp_image ahead = {.pts = 4.291};
+        struct vo_frame overlay = {.current = &ahead, .redraw = true, .still = true, .playback_rate = 0.75};
+        assert(draw_frame(&vo, &overlay));
+        update_media_timebase_for_frame(&vo);
+        assert(p.diag_anchor_count == anchors);
+        assert(fabs(CMTimeGetSeconds(CMTimebaseGetTime(p.timebase)) - 4.041) < 0.02);
+        mp_image_unrefp(&p.next_image);
+    }
+    // While paused it shows its frame at once.
+    p.playback_paused = true;
+    struct mp_image shown = {.pts = 4.291};
+    struct vo_frame paused_overlay = {.current = &shown, .redraw = true, .still = true, .playback_rate = 0.75};
+    assert(draw_frame(&vo, &paused_overlay));
+    update_media_timebase_for_frame(&vo);
+    assert(fabs(CMTimeGetSeconds(CMTimebaseGetTime(p.timebase)) - 4.291) < 0.001);
+    mp_image_unrefp(&p.next_image);
+    p.playback_paused = false;
+
     // Seek resets must not delay the first frame's new rate or infer speed from
     // the timestamp discontinuity. The same applies to irregular frame cadence.
     reset_media_timing(&p);
@@ -172,6 +197,6 @@ int main(void) {
     assert(dropped == 1);
 
     CFRelease(p.timebase);
-    puts("Presentation timing: first-frame speed changes, paused redraw, seek, irregular cadence, empty frames on the pause clock, redraws during a paused reset and frames queued across a pause passed");
+    puts("Presentation timing: first-frame speed changes, paused and playing redraws, seek, irregular cadence, empty frames on the pause clock, redraws during a paused reset and frames queued across a pause passed");
     return 0;
 }

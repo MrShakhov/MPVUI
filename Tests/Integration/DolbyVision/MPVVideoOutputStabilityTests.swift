@@ -229,6 +229,49 @@ struct MPVVideoOutputStabilityTests {
         #expect(player.lastError == nil)
     }
 
+    /// The display layer makes no room while its clock stands still, so a resume that waits for
+    /// room before it starts the clock drops every frame until the layer is flushed.
+    @MainActor
+    @Test
+    func `a short hold with a full display layer drops no frames`() async throws {
+        let player = MPVPlayer(configuration: .init(
+            // Fills the layer. With 500 ms or more the fault doesn't show.
+            additionalOptions: ["ao": "null", "avfoundation-queue-lead-ms": "250"],
+            hardwareDecoding: .disabled,
+            videoOutput: .sampleBuffer
+        ))
+
+        let host = Host(player: player)
+        defer { host.close() }
+        let display = Display()
+        host.surface.displayMatchingTargetOverrideForTesting = display
+        player.load(TestPaths.baselineMedia)
+
+        try await waitUntil("the display layer is full") {
+            player.state == .playing && player.position > .seconds(1)
+        }
+
+        let engine = try #require(player.engine)
+        func droppedFrames() -> Int64? {
+            engine.queue.sync { engine.getInt64("frame-drop-count") }
+        }
+        let dropped = try #require(droppedFrames())
+
+        for _ in 0 ..< 4 {
+            display.setSwitching(true)
+            try await waitUntil("the switch holds playback") {
+                engine.queue.sync { engine.getFlag("playback-hold") == true }
+            }
+            let held = player.position
+            display.setSwitching(false)
+            // Longer than the queue lead: a frame the layer doesn't take is dropped at its deadline.
+            try await waitUntil("playback goes on") { player.position > held + .seconds(1) }
+            #expect(droppedFrames() == dropped)
+        }
+
+        #expect(player.lastError == nil)
+    }
+
     @MainActor
     private func waitUntil(_ context: String, _ predicate: () -> Bool) async throws {
         for _ in 0 ..< 300 {
