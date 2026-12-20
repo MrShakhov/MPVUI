@@ -105,6 +105,14 @@ struct MPVHDRSignalParsingTests {
     }
 
     @Test
+    func `a track's declared transfer function stands in until a frame decodes`() {
+        let track = MPVNodeValue.map(["declared-gamma": .string("hlg")])
+        #expect(MPVVideoSignalParser.parse(nil, track: track) == .init(transferFunction: .hlg))
+        #expect(MPVVideoSignalParser.parse(.map(["gamma": .string("pq")]), track: track).transferFunction == .pq)
+        #expect(MPVVideoSignalParser.parse(nil, track: .map([:])).transferFunction == .unknown)
+    }
+
+    @Test
     func `unknown and malformed signal metadata stays unknown`() {
         let signal = MPVVideoSignalParser.parse(.map([
             "pixelformat": .string("videotoolbox"),

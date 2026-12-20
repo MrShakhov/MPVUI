@@ -1,0 +1,109 @@
+Subject: [PATCH] player: report the transfer function a video track declares
+
+video-params has the transfer function only once a frame was decoded, which
+can take a second when a hardware decoder rejects the first keyframe. A
+display mode has to be chosen earlier. Report what the container or the
+codec's header declares as soon as the decoder is open.
+
+diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
+--- a/DOCS/man/input.rst
++++ b/DOCS/man/input.rst
+@@ -3478,6 +3478,14 @@
+         Dolby Vision profile and level. May not be available if the container
+         does not provide this information.
+ 
++    ``track-list/N/declared-gamma``
++        Transfer function the container or the codec's header declares, with the
++        values of ``video-params/gamma``. ``bt.1886`` if the header was read and
++        declares none. Unlike ``video-params``, this is available before the
++        first frame is decoded. Unavailable if the header wasn't read, or if
++        the video itself may still replace the transfer function (HLG signaled
++        over a BT.2020 one).
++
+     ``track-list/N/metadata``,
+         Works like the ``metadata`` property, but it accesses metadata that is
+         set per track/stream instead of global values for the entire file.
+@@ -3535,6 +3543,7 @@
+                 "replaygain-album-gain" MPV_FORMAT_DOUBLE
+                 "dolby-vision-profile" MPV_FORMAT_INT64
+                 "dolby-vision-level" MPV_FORMAT_INT64
++                "declared-gamma"    MPV_FORMAT_STRING
+                 "metadata"           MPV_FORMAT_NODE_MAP
+                     (key and string value for each metadata entry)
+ 
+diff --git a/demux/stheader.h b/demux/stheader.h
+--- a/demux/stheader.h
++++ b/demux/stheader.h
+@@ -122,6 +122,8 @@
+     struct pl_color_space color; // colorspace info where available
+     struct pl_color_repr repr;   // color representation info where available
+     enum pl_chroma_location chroma_location; // chroma location
++    enum pl_color_transfer declared_transfer; // known before decoding, set by
++                          // the decoder when it opens (0 if unknown)
+     struct mp_rect crop;         // crop to be applied
+ 
+     bool dovi;
+diff --git a/player/command.c b/player/command.c
+--- a/player/command.c
++++ b/player/command.c
+@@ -2203,6 +2203,9 @@
+         {"demux-bitrate",  SUB_PROP_INT(p.bitrate), .unavailable = p.bitrate <= 0},
+         {"demux-rotation", SUB_PROP_INT(p.rotate),  .unavailable = p.rotate <= 0},
+         {"demux-par",      SUB_PROP_DOUBLE(par),    .unavailable = par <= 0},
++        {"declared-gamma",
++            SUB_PROP_STR(m_opt_choice_str(pl_csp_trc_names, p.declared_transfer)),
++                        .unavailable = !p.declared_transfer},
+         {"format-name", SUB_PROP_STR(p.format_name), .unavailable = !p.format_name},
+         {"replaygain-track-peak", SUB_PROP_FLOAT(rg.track_peak),
+                         .unavailable = !has_rg},
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -29,6 +29,8 @@
+ #include <libavutil/intreadwrite.h>
+ #include <libavutil/pixdesc.h>
+ 
++#include <libplacebo/utils/libav.h>
++
+ #include "mpv_talloc.h"
+ #include "common/msg.h"
+ #include "options/m_config.h"
+@@ -709,7 +711,29 @@
+         do {
+             force_fallback(vd);
+         } while (!ctx->avctx);
++    }
++}
++
++// Tell what the stream declares before a frame is decoded. A decoder that read
++// the codec's header when it opened has set the profile. An SEI message can
++// still signal HLG over a BT.2020 transfer, so that one isn't final.
++static void export_declared_transfer(struct mp_filter *vd)
++{
++    vd_ffmpeg_ctx *ctx = vd->priv;
++    AVCodecContext *avctx = ctx->avctx;
++    bool may_change = avctx->color_trc == AVCOL_TRC_BT2020_10 ||
++                      avctx->color_trc == AVCOL_TRC_BT2020_12;
++
++    // The container takes precedence, as it does for decoded frames.
++    enum pl_color_transfer trc = ctx->codec->color.transfer;
++    if (!trc && avctx->profile != AV_PROFILE_UNKNOWN) {
++        trc = pl_transfer_from_av(avctx->color_trc);
++        if (!trc)
++            trc = PL_COLOR_TRC_BT_1886; // the guess for an untagged frame
+     }
++    if (may_change && !pl_color_transfer_is_hdr(trc))
++        trc = PL_COLOR_TRC_UNKNOWN;
++    ctx->codec->declared_transfer = trc;
+ }
+ 
+ static void init_avctx(struct mp_filter *vd)
+@@ -880,6 +904,8 @@
+         avcodec_flush_buffers(ctx->avctx);
+     }
+ 
++    export_declared_transfer(vd);
++
+     return;
+ 
+ error:

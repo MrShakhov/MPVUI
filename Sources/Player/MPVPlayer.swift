@@ -313,8 +313,9 @@ public final class MPVPlayer {
     /// so keep any startup cover in place until preparation finishes.
     ///
     /// Criteria must remain unchanged and the platform must report no switch for
-    /// 500 milliseconds. The deadline includes decoding the first frame, whose
-    /// signal the criteria need, so a slow stream start counts. Cancellation,
+    /// 500 milliseconds. For Dolby Vision, and for an item that doesn't
+    /// declare its dynamic range, the deadline includes decoding the first
+    /// frame, so a slow stream start counts. Cancellation,
     /// timeout, and unsupported routes leave the user's pause intent unchanged.
     /// Later metadata or display changes can still trigger another mode switch.
     public func prepareDisplayMatching(

@@ -29,6 +29,39 @@ def generate(output):
         encode(output, f"{name}-luma", moving_luma_bars(), transfer, code, x265 + ":lossless=1:keyint=18:scenecut=0")
         if name == "color-hdr10":
             generate_hdr10plus(output, transfer, code, x265)
+    encode(output, "color-bt2020", "testsrc2=size=320x180:rate=24:duration=2", "bt2020-10", 14, "")
+    generate_header_only_hlg(output)
+    generate_container_only_hdr10(output)
+
+
+def generate_header_only_hlg(output):
+    """Write H.264 that declares HLG in its header, in a container that declares nothing."""
+    ffmpeg = ["ffmpeg", "-v", "error", "-nostdin", "-y"]
+    with TemporaryDirectory(prefix="hlg-header-") as directory:
+        untagged = Path(directory) / "untagged.mkv"
+        subprocess.run(
+            [*ffmpeg, "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=2", "-c:v", "libx264"]
+            + ["-pix_fmt", "yuv420p", "-preset", "ultrafast", "-threads", "2", "-map_metadata", "-1", untagged],
+            check=True,
+        )
+        subprocess.run(
+            [*ffmpeg, "-i", untagged, "-c", "copy", "-map_metadata", "-1"]
+            + ["-bsf:v", "h264_metadata=colour_primaries=9:transfer_characteristics=18:matrix_coefficients=9"]
+            + [output / "color-hlg-h264-header.mkv"],
+            check=True,
+        )
+
+
+def generate_container_only_hdr10(output):
+    """Write VP9, which has no header outside its frames, in a container that declares PQ."""
+    color = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi"]
+        + ["-i", f"testsrc2=size=320x180:rate=24:duration=2,format=yuv420p10le,{color}"]
+        + ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-threads", "2", "-map_metadata", "-1"]
+        + [output / "color-hdr10-vp9-container.mkv"],
+        check=True,
+    )
 
 
 def moving_luma_bars():

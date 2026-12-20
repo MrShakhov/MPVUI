@@ -1,0 +1,45 @@
+Subject: [PATCH] avcodec/h264dec: export the header's profile and color at init
+
+The decoder parsed the parameter sets in the extradata when it opened, but
+set the profile and the color description only with the first slice. The HEVC
+and AV1 decoders export them at once. A caller can now tell what the stream
+declares before it decodes a frame.
+
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -380,7 +380,26 @@
+ }
+ 
+ static AVOnce h264_vlc_init = AV_ONCE_INIT;
++
++/* Export what the first SPS declares, as the first slice will. */
++static av_cold void h264_export_header(AVCodecContext *avctx,
++                                       const H264ParamSets *ps)
++{
++    const SPS *sps = NULL;
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(ps->sps_list) && !sps; i++)
++        sps = ps->sps_list[i];
++    if (!sps)
++        return;
+ 
++    avctx->profile = ff_h264_get_profile(sps);
++    if (sps->vui.colour_description_present_flag) {
++        avctx->color_primaries = sps->vui.colour_primaries;
++        avctx->color_trc       = sps->vui.transfer_characteristics;
++        avctx->colorspace      = sps->vui.matrix_coeffs;
++    }
++}
++
+ static av_cold int h264_decode_init(AVCodecContext *avctx)
+ {
+     H264Context *h = avctx->priv_data;
+@@ -410,6 +429,7 @@
+                }
+                ret = 0;
+            }
++           h264_export_header(avctx, &h->ps);
+         }
+     }
+ 
