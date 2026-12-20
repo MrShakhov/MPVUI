@@ -25,7 +25,10 @@ package enum MPVVideoSignalParser {
 
         return MPVVideoSignal(
             primaries: string(values["primaries"]),
-            transferFunction: MPVTransferFunction(mpvValue: string(values["gamma"])),
+            // The file's declaration may be wrong, so it only stands in until a frame decodes.
+            transferFunction: MPVTransferFunction(
+                mpvValue: string(values["gamma"]) ?? (values.isEmpty ? string(track["declared-gamma"]) : nil)
+            ),
             matrix: string(values["colormatrix"]),
             range: string(values["colorlevels"]),
             bitDepth: integer(values["bit-depth"]) ?? format.depth,

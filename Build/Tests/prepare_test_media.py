@@ -46,7 +46,18 @@ GROUPS = {
     ),
     "color": (
         ("ffmpeg",),
-        ("color-hdr10.mkv", "color-hlg.mkv", "color-hdr10-luma.mkv", "color-hlg-luma.mkv", "color-hdr10plus-scenes.mkv"),
+        (
+            "color-hdr10.mkv",
+            "color-hlg.mkv",
+            "color-hdr10-luma.mkv",
+            "color-hlg-luma.mkv",
+            "color-hdr10plus-scenes.mkv",
+            "color-bt2020.mkv",
+            "color-hlg-h264-header.mkv",
+            "color-hdr10-vp9-container.mkv",
+            "color-h264-wrong-header.mkv",
+            "color-hevc-wrong-header.mkv",
+        ),
     ),
     "dolby-vision": (
         ("ffmpeg", "ffprobe", "dovi_tool"),

@@ -244,9 +244,10 @@ final class MPVDisplayMatchingCoordinator {
         setModeSwitchInProgress(false)
     }
 
-    /// Waits without changing playback intent. The first hint comes with the
-    /// first decoded frame's signal, while the load may still report loading,
-    /// seeking or buffering.
+    /// Waits without changing playback intent. The first hint may come
+    /// while the load still reports loading, seeking or buffering, and for an
+    /// item that doesn't declare its dynamic range it comes with the first
+    /// decoded frame.
     func prepare(timeout: Duration, forAutoplay: Bool = false) async -> MPVDisplayMatchingPreparationResult {
         guard !Task.isCancelled else { return .cancelled }
         guard let target, let input = latestInput,
@@ -335,18 +336,15 @@ final class MPVDisplayMatchingCoordinator {
             }
         }
 
-        // Criteria come with the decoded signal. mpv reports the color signal
-        // (video-dec-params and video-params) only once the first frame
-        // decodes; before that only the size, frame rate and codec are known,
-        // and criteria without the signal would ask for SDR and be replaced
-        // when it arrives: a second mode switch.
-        let candidate = input.media.hdr.decoded == .unknown ? nil : MPVDisplayMatchingContent(
+        // Criteria with a wrong dynamic range switch the display twice, so an
+        // item that declares none waits for its first decoded frame.
+        let candidate = MPVDisplayMatchingContent.knowsDynamicRange(of: input.media) ? MPVDisplayMatchingContent(
             media: input.media,
             playbackRate: input.playbackRate,
             outputUsesHDR: input.outputUsesHDR,
             videoOutput: input.videoOutput,
             dolbyVisionStatus: input.dolbyVisionStatus
-        )
+        ) : nil
         let hasUnsupportedCadence = input.media.framesPerSecond != nil
             && MPVDisplayMatchingContent.refreshRate(
                 for: input.media.framesPerSecond,
