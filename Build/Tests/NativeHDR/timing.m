@@ -37,7 +37,7 @@ struct priv {
     int64_t next_present_host_ns, next_media_pts_ns, last_media_pts_ns;
     bool next_media_pts_valid, last_media_pts_valid;
     double next_timebase_rate;
-    bool next_timebase_rate_valid, next_is_redraw;
+    bool next_timebase_rate_valid, next_is_redraw, next_queued_before_pause;
     bool timebase_anchor_valid, timebase_paused, playback_paused;
     double timebase_rate, timebase_applied_rate, servo_integral;
     int64_t last_rate_update_ns, last_servo_eval_ns, diag_drift_peak_ns;
@@ -90,6 +90,7 @@ static void present(struct vo *vo, double pts, double rate, bool redraw) {
         .pts = mp_time_ns(),
         .playback_rate = rate,
         .redraw = redraw,
+        .still = redraw,
     };
     assert(draw_frame(vo, &frame));
     update_media_timebase_for_frame(vo);
@@ -179,6 +180,43 @@ int main(void) {
     assert(draw_frame(&vo, &redraw));
     assert(p.next_image == &before_seek);
     mp_image_unrefp(&p.next_image);
+
+    // In media presentation a frame queued before such a pause and drawn after it
+    // goes behind the frames in the layer. It doesn't replace the picture, move
+    // the timebase or wait for a deadline.
+    reset_media_timing(&p);
+    present(&vo, 40, 1, false);
+    p.playback_paused = true;
+    assert(CMTimebaseSetRate(p.timebase, 0) == noErr);
+    CMTime stopped = CMTimebaseGetTime(p.timebase);
+    struct mp_image next = {.pts = 40.25};
+    struct vo_frame in_flight = {.current = &next, .pts = mp_time_ns() - MP_TIME_MS_TO_NS(1), .playback_rate = 1};
+    // Also when the first pause ended just before, with no frame drawn since.
+    for (int again = 0; again < 2; again++) {
+        p.timebase_anchor_valid = !again;
+        assert(draw_frame(&vo, &in_flight));
+        assert(!replaces_paused_picture(&p));
+        update_media_timebase_for_frame(&vo);
+        assert(CMTimeCompare(CMTimebaseGetTime(p.timebase), stopped) == 0);
+        assert(wait_until_ready_for_more_media_data(&vo, p.next_present_host_ns));
+        assert(!dropped);
+        mp_image_unrefp(&p.next_image);
+    }
+    // A stepped frame, a frame queued while paused and the first one after a
+    // seek are what the pause is to show.
+    struct vo_frame shown_frames[] = {in_flight, in_flight, in_flight};
+    shown_frames[0].still = true;
+    mp_pause_clock_set(&shown_frames[1].pause_clock, true, mp_time_ns());
+    for (int i = 0; i < 3; i++) {
+        if (i == 2) {
+            reset_media_timing(&p);
+            p.playback_paused = true;
+        }
+        assert(draw_frame(&vo, &shown_frames[i]));
+        assert(replaces_paused_picture(&p));
+        mp_image_unrefp(&p.next_image);
+    }
+    p.playback_paused = false;
 
     // A frame queued just before a pause that doesn't wait for it (a display
     // switch) reaches a full layer whose timebase stands still. It plays after

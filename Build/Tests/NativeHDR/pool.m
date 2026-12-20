@@ -14,7 +14,7 @@ struct options {
     int queue_lead_ms;
 };
 struct priv {
-    bool playback_paused, presentation_host, host_replace_paused;
+    bool playback_paused, presentation_host, host_replace_paused, next_queued_before_pause;
     int64_t next_present_host_ns, pool_frame_duration_ns;
     struct options *opts;
 };
@@ -61,6 +61,19 @@ int main(void) {
         assert(avf_pool_get_buffer_with_limit(pool, 7, &extra) == kCVReturnWouldExceedAllocationThreshold);
         assert(avf_pool_get_buffer_with_limit(reserve_pool, 1, &extra) == kCVReturnWouldExceedAllocationThreshold);
         assert(extra == NULL);
+
+        // A frame queued before the pause plays after it. It gets one more
+        // regular buffer and leaves the reserve to the replacement.
+        CVPixelBufferRelease(held[7]);
+        p.next_queued_before_pause = true;
+        assert(avf_pool_get_buffer_for_frame(&vo, pool, &reserve_pool, &held[7]) == kCVReturnSuccess);
+        assert(avf_pool_get_buffer_with_limit(reserve_pool, 1, &extra) == kCVReturnSuccess);
+        CVPixelBufferRelease(extra);
+        extra = NULL;
+        CVPixelBufferRelease(held[7]);
+        CVPixelBufferPoolFlush(pool, kCVPixelBufferPoolFlushExcessBuffers);
+        p.next_queued_before_pause = false;
+        assert(avf_pool_get_buffer_for_frame(&vo, pool, &reserve_pool, &held[7]) == kCVReturnSuccess);
         p.playback_paused = false;
 
         // Releasing a saturated pool buffer on another thread must wake the
