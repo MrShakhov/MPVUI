@@ -816,6 +816,24 @@ class GeneratedMediaContractTests(unittest.TestCase):
         self.assertEqual(len(keyframes), 2)
         self.assertAlmostEqual(keyframes[1] - keyframes[0], 10, delta=0.01)
 
+    def test_open_gop_video_has_recovery_points_between_its_idrs(self):
+        path = str(self.output / "video-h264-open-gop.mkv")
+
+        probe = ["ffprobe", "-v", "error", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", path]
+        entries = [line.split(",") for line in subprocess.check_output(probe, text=True).splitlines()]
+        keyframes = [round(float(time), 2) for time, flags in entries if "K" in flags]
+
+        # Keep only the IDR slices. The output's time base is a millisecond.
+        output = subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-i", path, "-c:v", "copy", "-bsf:v", "filter_units=pass_types=5"]
+            + ["-f", "framecrc", "-"],
+            text=True,
+        )
+        idrs = [int(line.split(",")[2]) / 1000 for line in output.splitlines() if not line.startswith("#")]
+
+        self.assertEqual(keyframes, list(range(12)))
+        self.assertEqual(idrs, [0, 8])
+
     def test_color_transfer_tags_and_static_metadata_survive_muxing(self):
         for name, transfer in [("color-hdr10", "smpte2084"), ("color-hlg", "arib-std-b67")]:
             with self.subTest(name=name):

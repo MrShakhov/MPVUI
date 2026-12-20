@@ -42,6 +42,7 @@ GROUPS = {
             "video-h264-long-gop.mkv",
             "video-h264-long-gop.mp4",
             "video-h264-long-gop.ts",
+            "video-h264-open-gop.mkv",
         ),
     ),
     "color": (
