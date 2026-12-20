@@ -320,10 +320,10 @@ class GeneratedMediaContractTests(unittest.TestCase):
         for group, kind in (("audio", "audio"), *((name, "video") for name in video_groups)):
             for clip in catalog[group]:
                 with self.subTest(file=clip["file"], decoder=clip["decoder"]):
-                    info = self.probe(clip["file"], clip["forcedFormat"], clip["mpvOptions"].get("demuxer-lavf-o", ""))
-                    format_name = "matroska" if clip["format"] == "mkv" else clip["format"]
-                    if clip["forcedFormat"]:
-                        format_name = clip["forcedFormat"]
+                    # ffprobe 9.1 has no asf_o, FFmpeg's second ASF reader. The Android tests play the clip with it.
+                    forced_format = "asf" if clip["forcedFormat"] == "asf_o" else clip["forcedFormat"]
+                    info = self.probe(clip["file"], forced_format, clip["mpvOptions"].get("demuxer-lavf-o", ""))
+                    format_name = forced_format or ("matroska" if clip["format"] == "mkv" else clip["format"])
                     self.assertIn(format_name, info["format"]["format_name"].split(","))
                     tracks = [stream for stream in info["streams"] if stream["codec_type"] == kind]
                     if clip["codec"] == "truehd" and clip["format"] == "mpegts":
@@ -691,7 +691,16 @@ class GeneratedMediaContractTests(unittest.TestCase):
         info = self.probe(DATAGRAM_TS)
         self.assertEqual([stream["codec_name"] for stream in info["streams"]], ["h264", "aac"])
         self.assertAlmostEqual(float(info["format"]["duration"]), 12, delta=0.2)
-        self.assertAlmostEqual(int(info["format"]["bit_rate"]), 256_000, delta=3000)
+        # The rate between clock references. ffprobe divides the size by a duration that depends on the encoder's timestamps.
+        clocks = []
+        for offset in range(0, len(data), 188):
+            packet = data[offset : offset + 188]
+            if packet[3] & 0x20 and packet[4] and packet[5] & 0x10:
+                base = int.from_bytes(packet[6:11], "big") >> 7
+                clocks.append((offset, base * 300 + ((packet[10] & 1) << 8 | packet[11])))
+        self.assertGreater(len(clocks), 100)
+        for (offset, clock), (next_offset, next_clock) in zip(clocks, clocks[1:]):
+            self.assertAlmostEqual((next_offset - offset) * 8 * 27_000_000 / (next_clock - clock), 256_000, delta=1)
 
     def test_mpeg_audio_adu_payload_uses_independent_constant_size_frames(self):
         data = (self.output / MP3_ADU).read_bytes()
