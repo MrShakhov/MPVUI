@@ -96,6 +96,9 @@ struct GeneratedCodecTests {
                 "start": String(start),
                 "length": "1",
                 "pause": "no",
+                // With gapless audio, eof-reached means the window is queued, not written:
+                // closing then can drop what ao_pcm hasn't written yet.
+                "gapless-audio": "no",
             ])
             defer { session.close() }
             try session.command(["loadfile", url.path])
