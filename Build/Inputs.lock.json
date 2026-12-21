@@ -1393,6 +1393,14 @@
           "sha256": "1b071a8b8c006804312ee4b0ee85f696468e263ede14470cac06f7668cad2aed"
         },
         {
+          "id": "0044-avfoundation-resume-with-a-full-layer",
+          "path": "Build/Patches/mpv/0044-avfoundation-resume-with-a-full-layer.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "64def4d9c9077be28f33c6bd71423365b566ede21e4a476a1f0515a060480c34"
+          },
+          {
           "id": "0045-declared-transfer-function",
           "path": "Build/Patches/mpv/0045-declared-transfer-function.patch",
           "platforms": [

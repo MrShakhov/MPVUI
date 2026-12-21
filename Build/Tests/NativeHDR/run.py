@@ -90,10 +90,11 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
         "static CMTime source_time_for_mp_time(",
         "static int64_t current_media_time_ns(",
         "static void reset_media_timing(",
+        "static bool replaces_paused_picture(",
         "static void update_media_timebase_for_frame(",
         "static bool draw_frame(",
         "static bool host_pause_pending(",
-        "static bool host_layer_stopped(",
+        "static bool layer_stopped(",
         "static bool wait_until_ready_for_more_media_data(",
     ]:
         start = vo_source.index(signature)
@@ -141,7 +142,9 @@ with tempfile.TemporaryDirectory(prefix="mpv-native-hdr-tests-") as tmp:
     (work / "video/out/native_dovi_validation.h").write_text("\n\n".join(validation_functions))
     start = vo_source.index("// Presentation pool capacity")
     end = vo_source.index("// Create pixel-buffer pool.", start)
-    (work / "video/out/pool_functions.h").write_text(vo_source[start:end])
+    replaces = vo_source.index("static bool replaces_paused_picture(")
+    replaces = vo_source[replaces : vo_source.index("\n}", replaces) + 2]
+    (work / "video/out/pool_functions.h").write_text(replaces + "\n\n" + vo_source[start:end])
     # Compile the actual locked FFmpeg parser and patched serializer under the
     # sanitizers, not an uninstrumented cached serializer or a test reimplementation.
     ffsource = next(s for s in lock["sources"] if s["id"] == "ffmpeg")

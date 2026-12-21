@@ -1,0 +1,211 @@
+Subject: [PATCH] vo_avfoundation: restart the media timebase before waiting for room
+
+In media presentation a pause stops the layers' timebase, and the next frame
+restarts it, but only once the display layer has taken that frame. A full layer
+takes none, and it can't drain while its timebase stands still. Every frame was
+dropped at its deadline until the not-ready recovery flushed the layer 500 ms
+later, so a short pause held the picture that much longer. A queue lead of
+250 ms keeps the layer full at 24 fps. Update the timebase from the frame's
+schedule first, then wait for room.
+
+A redraw while playing has no schedule: it is drawn now, though its frame can
+be up to the queue lead ahead. As the first frame after a pause it anchored the
+timebase there, ahead by as much until the next frame (223 ms in one run). It
+now leaves the timebase to scheduled frames.
+
+A pause that doesn't wait (playback-hold, a cache pause) can come while the next
+frame is already queued, as it nearly always is with a full layer. That frame
+was then drawn as a paused redraw: the layer was flushed, the picture jumped
+ahead by the queue lead and stood still for as long after the pause. Such a
+frame now goes behind the others in the layer and plays after the pause.
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -175,6 +175,11 @@ static double avf_servo_rate(int64_t error_ns, double nominal_rate,
+     bool next_media_pts_valid;
+     double next_timebase_rate;
+     bool next_timebase_rate_valid;
++    // A redraw has no schedule: it is drawn now, whenever its frame is due.
++    bool next_is_redraw;
++    // Media mode, paused: the frame was queued before the pause and plays after
++    // it. It goes behind the frames in the layer and leaves the picture alone.
++    bool next_queued_before_pause;
+     __strong AVSampleBufferDisplayLayer *displayLayer;
+ 
+     // Timed AVSampleBufferDisplayLayer OSD/subtitles.
+@@ -595,11 +600,23 @@ static void reset_media_timing(struct priv *p)
+     p->last_servo_eval_ns = 0;
+ }
+ 
++// Media mode: the next frame takes the place of the paused picture at once.
++static bool replaces_paused_picture(struct priv *p)
++{
++    return p->playback_paused && !p->presentation_host && !p->next_queued_before_pause;
++}
++
+ static void update_media_timebase_for_frame(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+     if (!p->timebase || !p->next_media_pts_valid)
+         return;
++    if (p->next_queued_before_pause)
++        return;
++    // Its frame can be up to the queue lead ahead: anchored there, the timebase
++    // would jump ahead until the next scheduled frame.
++    if (p->next_is_redraw && !p->playback_paused)
++        return;
+ 
+     int64_t now = mp_time_ns();
+     int64_t present_host_ns = p->next_present_host_ns > 0
+@@ -1236,16 +1253,16 @@ static void record_deadline_drop(struct vo *vo)
+     // Paused redraw rejection has no next frame. Request retained-frame
+     // repaint; VO loop rate-limits retries and handles shutdown between
+     // attempts.
+-    if (p->playback_paused && !p->presentation_host)
++    if (replaces_paused_picture(p))
+         vo->want_redraw = true;
+ }
+ 
+-// Host mode: the timebase stands still, so the layer doesn't drain, and a frame
+-// queued for after the pause has no deadline. It goes in although the layer
+-// isn't ready: the core queues at most one more frame while paused.
+-static bool host_layer_stopped(struct priv *p)
++// The timebase stands still, so the layer doesn't drain, and a frame queued for
++// after the pause has no deadline. It goes in although the layer isn't ready:
++// the core queues at most one more frame while paused.
++static bool layer_stopped(struct priv *p)
+ {
+-    return host_pause_pending(p) ||
++    return p->next_queued_before_pause || host_pause_pending(p) ||
+            (p->presentation_host && p->host_clock.paused && !p->host_replace_paused);
+ }
+ 
+@@ -1268,14 +1285,13 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+     // Paused equal-PTS replacement displays immediately; ignore old deadline.
+     // Flush may briefly block readiness. Bound retries so shutdown never
+     // waits on async callbacks.
+-    int64_t give_up = (p->playback_paused && !p->presentation_host) ||
+-                      p->host_replace_paused
++    int64_t give_up = replaces_paused_picture(p) || p->host_replace_paused
+         ? start + MP_TIME_MS_TO_NS(20)
+         : present_host_ns > 0
+             ? present_host_ns - MP_TIME_MS_TO_NS(4)
+             : start + MP_TIME_MS_TO_NS(2);
+ 
+-    if (give_up <= start && !host_layer_stopped(p)) {
++    if (give_up <= start && !layer_stopped(p)) {
+         MP_VERBOSE(vo, "Display layer not ready %.2f ms before PTS; dropping frame\n",
+                    (present_host_ns - start) / 1000000.0);
+         record_deadline_drop(vo);
+@@ -1283,7 +1299,7 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+     }
+ 
+     while (!sample_buffer_renderer_is_ready(p->displayLayer)) {
+-        if (host_layer_stopped(p))
++        if (layer_stopped(p))
+             return true;
+         if (mp_time_ns() >= give_up) {
+             MP_VERBOSE(vo, "Display layer not ready at PTS deadline; dropping frame\n");
+@@ -1440,9 +1456,10 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
+                                              CVPixelBufferRef *out)
+ {
+     struct priv *p = vo->priv;
+-    bool allow_reserve = p->playback_paused && !p->presentation_host;
++    bool allow_reserve = replaces_paused_picture(p);
+     int limit = avf_presentation_pool_limit(p->opts->queue_lead_ms,
+-        p->pool_frame_duration_ns, p->presentation_host);
++        p->pool_frame_duration_ns,
++        p->presentation_host || p->next_queued_before_pause);
+     CVReturn status = avf_pool_get_buffer_with_limit(pool, limit, out);
+     if (status == kCVReturnWouldExceedAllocationThreshold && allow_reserve)
+         status = avf_pool_get_reserve_buffer(pool, reserve_pool, out);
+@@ -1450,8 +1467,7 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
+         return status;
+ 
+     int64_t start = mp_time_ns();
+-    int64_t deadline = (p->playback_paused && !p->presentation_host) ||
+-                       p->host_replace_paused
++    int64_t deadline = replaces_paused_picture(p) || p->host_replace_paused
+         ? start + MP_TIME_MS_TO_NS(20)
+         : p->next_present_host_ns > 0
+             ? p->next_present_host_ns - MP_TIME_MS_TO_NS(4)
+@@ -2825,13 +2841,13 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
+     if (!osdLayer)
+         return false;
+ 
+-    if (!sample_buffer_renderer_is_ready(osdLayer)) {
++    if (!sample_buffer_renderer_is_ready(osdLayer) && !p->next_queued_before_pause) {
+         MP_VERBOSE(vo, "OSD layer not ready; dropping subtitle sample for this frame\n");
+         [osdLayer release];
+         return false;
+     }
+ 
+-    if (p->playback_paused && !p->presentation_host) {
++    if (replaces_paused_picture(p)) {
+         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(buf, true);
+         if (attachments && CFArrayGetCount(attachments))
+             CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0),
+@@ -3891,7 +3907,7 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+         // Stopped timebase cannot pass equal-PTS replacement; paused
+         // subtitles/seek previews may retain old image. Display these paused
+         // media frames immediately; schedule playing frames normally.
+-        if (p->playback_paused && !p->presentation_host) {
++        if (replaces_paused_picture(p)) {
+             CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(buf, true);
+             if (attachments && CFArrayGetCount(attachments) > 0) {
+                 CFMutableDictionaryRef sample = (CFMutableDictionaryRef)
+@@ -3978,7 +3994,7 @@ static void flip_page(struct vo *vo)
+     report_presentation_diagnostics(vo);
+ 
+     if (p->next_image) {
+-        if ((p->playback_paused && !p->presentation_host) || p->host_replace_paused ||
++        if (replaces_paused_picture(p) || p->host_replace_paused ||
+             p->reset_flush_pending)
+         {
+             // Retire future samples before readiness check: rate-zero queue
+@@ -4009,15 +4025,17 @@ static void flip_page(struct vo *vo)
+ 
+         bool osd_enqueued = !osd_needed;
+ 
++        // Before the wait: after a pause this frame's schedule restarts the
++        // timebase, and a full layer makes room only while the timebase runs.
++        if (video_buf && !p->presentation_host)
++            update_media_timebase_for_frame(vo);
++
+         t = mp_time_ns();
+         bool video_ready = video_buf &&
+             wait_until_ready_for_more_media_data(vo, p->next_present_host_ns);
+         p->perf.wait_ns += mp_time_ns() - t;
+ 
+         if (video_ready) {
+-            if (!p->presentation_host)
+-                update_media_timebase_for_frame(vo);
+-
+             if (osd_buf) {
+                 t = mp_time_ns();
+                 osd_enqueued = enqueue_osd_sample(vo, osd_buf);
+@@ -4061,7 +4079,7 @@ static void flip_page(struct vo *vo)
+         if (osd_needed && !osd_enqueued) {
+             p->osd_change_id = 0;
+             p->osd_cache_valid = false;
+-            if (p->playback_paused)
++            if (replaces_paused_picture(p))
+                 vo->want_redraw = true;
+         }
+ 
+@@ -4103,7 +4121,13 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     // A redraw (pts 0) while a reset is pending would draw mpv's current frame,
+     // from before the seek and up to the queue lead later than the picture on
+     // screen. The picture stays until the seek's first frame.
+-    bool redraw_during_reset = p->reset_flush_pending && frame->still && frame->pts <= 0;
++    p->next_is_redraw = frame->still && frame->pts <= 0;
++    bool redraw_during_reset = p->reset_flush_pending && p->next_is_redraw;
++    // A stepped frame (still), and the first one after a seek or at the start
++    // (none before it), is what the pause is to show.
++    p->next_queued_before_pause = p->playback_paused && !p->presentation_host &&
++        p->last_media_pts_valid && !p->reset_flush_pending &&
++        !frame->still && !frame->pause_clock.paused;
+     if (!frame->current || (frame->repeat && !frame->redraw) || redraw_during_reset) {
+         p->next_pts = MP_NOPTS_VALUE;
+         p->next_present_host_ns = mp_time_ns();
