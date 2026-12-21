@@ -320,10 +320,10 @@ class GeneratedMediaContractTests(unittest.TestCase):
         for group, kind in (("audio", "audio"), *((name, "video") for name in video_groups)):
             for clip in catalog[group]:
                 with self.subTest(file=clip["file"], decoder=clip["decoder"]):
-                    info = self.probe(clip["file"], clip["forcedFormat"], clip["mpvOptions"].get("demuxer-lavf-o", ""))
-                    format_name = "matroska" if clip["format"] == "mkv" else clip["format"]
-                    if clip["forcedFormat"]:
-                        format_name = clip["forcedFormat"]
+                    # ffprobe 9.1 has no asf_o, FFmpeg's second ASF reader. The Android tests play the clip with it.
+                    forced_format = "asf" if clip["forcedFormat"] == "asf_o" else clip["forcedFormat"]
+                    info = self.probe(clip["file"], forced_format, clip["mpvOptions"].get("demuxer-lavf-o", ""))
+                    format_name = forced_format or ("matroska" if clip["format"] == "mkv" else clip["format"])
                     self.assertIn(format_name, info["format"]["format_name"].split(","))
                     tracks = [stream for stream in info["streams"] if stream["codec_type"] == kind]
                     if clip["codec"] == "truehd" and clip["format"] == "mpegts":
@@ -691,7 +691,16 @@ class GeneratedMediaContractTests(unittest.TestCase):
         info = self.probe(DATAGRAM_TS)
         self.assertEqual([stream["codec_name"] for stream in info["streams"]], ["h264", "aac"])
         self.assertAlmostEqual(float(info["format"]["duration"]), 12, delta=0.2)
-        self.assertAlmostEqual(int(info["format"]["bit_rate"]), 256_000, delta=3000)
+        # The rate between clock references. ffprobe divides the size by a duration that depends on the encoder's timestamps.
+        clocks = []
+        for offset in range(0, len(data), 188):
+            packet = data[offset : offset + 188]
+            if packet[3] & 0x20 and packet[4] and packet[5] & 0x10:
+                base = int.from_bytes(packet[6:11], "big") >> 7
+                clocks.append((offset, base * 300 + ((packet[10] & 1) << 8 | packet[11])))
+        self.assertGreater(len(clocks), 100)
+        for (offset, clock), (next_offset, next_clock) in zip(clocks, clocks[1:]):
+            self.assertAlmostEqual((next_offset - offset) * 8 * 27_000_000 / (next_clock - clock), 256_000, delta=1)
 
     def test_mpeg_audio_adu_payload_uses_independent_constant_size_frames(self):
         data = (self.output / MP3_ADU).read_bytes()
@@ -815,6 +824,28 @@ class GeneratedMediaContractTests(unittest.TestCase):
         keyframes = [float(packet["pts_time"]) for packet in packets if "K" in packet["flags"]]
         self.assertEqual(len(keyframes), 2)
         self.assertAlmostEqual(keyframes[1] - keyframes[0], 10, delta=0.01)
+
+    def test_open_gop_video_has_recovery_points_between_its_idrs(self):
+        for name, has_sei in [("video-h264-open-gop.mkv", True), ("video-h264-open-gop-no-sei.mkv", False)]:
+            with self.subTest(name=name):
+                path = str(self.output / name)
+
+                probe = ["ffprobe", "-v", "error", "-show_entries", "frame=pts_time,pict_type", "-of", "csv=p=0", path]
+                entries = [line.split(",") for line in subprocess.check_output(probe, text=True).splitlines()]
+                intra = [round(float(time), 2) for time, picture in entries if picture == "I"]
+
+                def frames(types):
+                    # The output's time base is a millisecond.
+                    output = subprocess.check_output(
+                        ["ffmpeg", "-v", "error", "-i", path, "-c:v", "copy", "-bsf:v", f"filter_units=pass_types={types}"]
+                        + ["-f", "framecrc", "-"],
+                        text=True,
+                    )
+                    return [int(line.split(",")[2]) / 1000 for line in output.splitlines() if not line.startswith("#")]
+
+                self.assertEqual(intra, list(range(12)))
+                self.assertEqual(frames(5), [0, 8])
+                self.assertEqual(bool(frames(6)), has_sei)
 
     def test_color_transfer_tags_and_static_metadata_survive_muxing(self):
         for name, transfer in [("color-hdr10", "smpte2084"), ("color-hlg", "arib-std-b67")]:

@@ -1,0 +1,130 @@
+Subject: [PATCH] Drop VideoToolbox's H.264 references at a flush
+
+The VideoToolbox H.264 hwaccel had no flush callback, so after a seek the
+decompression session still held the reference pictures of the old position.
+An IDR clears them. A non-IDR recovery point doesn't, and the pictures after
+it could be predicted from old ones: broken frames and no error, depending on
+where playback was before the seek. A flush now restarts the session at the
+next picture. HEVC pictures list the references they keep, so a CRA already
+drops the old ones.
+
+The new session has no references for the pictures that follow such a recovery
+point but are output before it. VideoToolbox can refuse those and then every
+picture up to the next IDR. They are never output, so they're no longer sent,
+like HEVC's RASL pictures. A session that starts at any non-IDR I picture
+counts it as such a recovery point.
+
+With frame threads a thread-unsafe hwaccel's state is stashed between frames,
+and no thread context holds it at a flush. ff_thread_flush() now calls the
+stashed hwaccel's callback.
+
+diff --git a/libavcodec/pthread_frame.c b/libavcodec/pthread_frame.c
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -988,6 +988,19 @@
+     decoded_frames_flush(&fctx->df);
+     fctx->result = 0;
+ 
++    /* The threads are parked, so the state of a thread-unsafe hwaccel is
++     * stashed, and flushing the thread contexts below can't reach it. */
++    if (fctx->stash_hwaccel && ffhwaccel(fctx->stash_hwaccel)->flush) {
++        av_assert0(!avctx->hwaccel);
++        FFSWAP(const AVHWAccel*, avctx->hwaccel,                     fctx->stash_hwaccel);
++        FFSWAP(void*,            avctx->hwaccel_context,             fctx->stash_hwaccel_context);
++        FFSWAP(void*,            avctx->internal->hwaccel_priv_data, fctx->stash_hwaccel_priv);
++        FF_HW_SIMPLE_CALL(avctx, flush);
++        FFSWAP(const AVHWAccel*, avctx->hwaccel,                     fctx->stash_hwaccel);
++        FFSWAP(void*,            avctx->hwaccel_context,             fctx->stash_hwaccel_context);
++        FFSWAP(void*,            avctx->internal->hwaccel_priv_data, fctx->stash_hwaccel_priv);
++    }
++
+     for (i = 0; i < avctx->thread_count; i++) {
+         PerThreadContext *p = &fctx->threads[i];
+ 
+diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
+--- a/libavcodec/videotoolbox.c
++++ b/libavcodec/videotoolbox.c
+@@ -1454,6 +1454,33 @@
+         return AVERROR_UNKNOWN;
+ 
+     return videotoolbox_buffer_create(avctx, frame);
++}
++
++/* Pictures that follow a non-IDR recovery point but are output before it use
++ * references from before it. A session that started there doesn't have them, and
++ * may refuse every picture from the first one to the next IDR. libavcodec
++ * doesn't output these pictures, and the ones after the recovery point in
++ * output order don't need them. */
++static bool videotoolbox_h264_skip_leading(AVCodecContext *avctx)
++{
++    const H264Context *h = avctx->priv_data;
++    const H264Picture *pic = h->cur_pic_ptr;
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++
++    if (vtctx->reconfig_needed || !vtctx->h264_started) {
++        /* With frame threads, pic->recovered of a recovery point that only
++         * the heuristic finds is set with the next frame, so it isn't asked. */
++        bool recovery_point = !h->picture_idr &&
++                              h->slice_ctx[0].slice_type_nos == AV_PICTURE_TYPE_I;
++        vtctx->h264_recovery_poc = recovery_point ? pic->poc : INT_MIN;
++        vtctx->h264_started = true;
++    } else if (h->picture_idr || pic->mmco_reset) {
++        vtctx->h264_recovery_poc = INT_MIN;
++    }
++
++    return pic->poc < vtctx->h264_recovery_poc && !pic->recovered &&
++           !(avctx->flags & AV_CODEC_FLAG_OUTPUT_CORRUPT) &&
++           !(avctx->flags2 & AV_CODEC_FLAG2_SHOW_ALL);
+ }
+ 
+ static int videotoolbox_h264_end_frame(AVCodecContext *avctx)
+@@ -1461,7 +1488,10 @@
+     H264Context *h = avctx->priv_data;
+     AVFrame *frame = h->cur_pic_ptr->f;
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+-    int ret = ff_videotoolbox_common_end_frame(avctx, frame);
++    int ret = 0;
++
++    if (!videotoolbox_h264_skip_leading(avctx))
++        ret = ff_videotoolbox_common_end_frame(avctx, frame);
+     vtctx->bitstream_size = 0;
+     return ret;
+ }
+@@ -1954,6 +1984,15 @@
+     .priv_data_size = sizeof(VTContext),
+ };
+ 
++static void videotoolbox_h264_flush(AVCodecContext *avctx)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++
++    /* The session keeps its reference pictures. An IDR drops them, but after
++     * a seek to another recovery point P and B pictures could use them. */
++    vtctx->reconfig_needed = true;
++}
++
+ const FFHWAccel ff_h264_videotoolbox_hwaccel = {
+     .p.name         = "h264_videotoolbox",
+     .p.type         = AVMEDIA_TYPE_VIDEO,
+@@ -1965,6 +2004,7 @@
+     .decode_params  = videotoolbox_h264_decode_params,
+     .end_frame      = videotoolbox_h264_end_frame,
+     .frame_params   = ff_videotoolbox_frame_params,
++    .flush          = videotoolbox_h264_flush,
+     .init           = ff_videotoolbox_common_init,
+     .uninit         = ff_videotoolbox_uninit,
+     .priv_data_size = sizeof(VTContext),
+diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
+--- a/libavcodec/vt_internal.h
++++ b/libavcodec/vt_internal.h
+@@ -46,6 +46,10 @@
+     // Current H264 parameters (used to trigger decoder restart on SPS changes).
+     uint8_t                     sps[3];
+     bool                        reconfig_needed;
++    // Whether the decoder session has been given an H264 picture, and the POC
++    // of the non-IDR recovery point it started at, or INT_MIN.
++    bool                        h264_started;
++    int                         h264_recovery_poc;
+     bool                        native_dovi_error_reported;
+     AVDOVIDecoderConfigurationRecord native_dovi_inband_conf;
+ 

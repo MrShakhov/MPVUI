@@ -27,8 +27,30 @@ def generate(output):
         ("video-av1-10bit.mkv", "libsvtav1", "yuv420p10le", 24, ["-preset", "12", "-svtav1-params", "lp=2"]),
         ("video-h264-120fps.mkv", "libx264", "yuv420p", 120, ["-preset", "ultrafast"]),
         ("video-h264-long-gop.mkv", "libx264", "yuv420p", 24, ["-preset", "fast", "-g", "240", "-keyint_min", "240", "-sc_threshold", "0"]),
+        # A keyframe every second, IDR only at 0 and 8 seconds. The others are
+        # recovery points: a decoder that keeps its references across a seek
+        # decodes the frames after them from pictures of another position.
+        (
+            "video-h264-open-gop.mkv",
+            "libx264",
+            "yuv420p",
+            24,
+            ["-preset", "fast", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-bf", "2", "-refs", "4"]
+            + ["-x264-params", "open-gop=1", "-force_key_frames", "8", "-forced-idr", "1"],
+        ),
+        # The same without recovery point SEI. libavcodec then counts an I picture as a recovery
+        # point only when the stream uses few references, hence two.
+        (
+            "video-h264-open-gop-no-sei.mkv",
+            "libx264",
+            "yuv420p",
+            24,
+            ["-preset", "fast", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-bf", "2", "-refs", "2"]
+            + ["-x264-params", "open-gop=1", "-force_key_frames", "8", "-forced-idr", "1"]
+            + ["-bsf:v", "filter_units=remove_types=6"],
+        ),
     ]:
-        duration = 12 if filename == "video-h264-long-gop.mkv" else 2
+        duration = 12 if filename in ("video-h264-long-gop.mkv", "video-h264-open-gop.mkv", "video-h264-open-gop-no-sei.mkv") else 2
         subprocess.run(
             [
                 "ffmpeg",
