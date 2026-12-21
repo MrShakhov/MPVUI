@@ -10,8 +10,8 @@ let android = (Context.environment["TARGET_OS_ANDROID"] ?? "0") != "0"
 private let binaryTargets: [Target] = android ? [] : [
     .binaryTarget(
         name: "Libmpv-GPL",
-        url: "https://github.com/MrShakhov/MPVUI/releases/download/0.11.0-swiftfin.1/Libmpv.xcframework.zip",
-        checksum: "19434bc660a60134a420d3ebcd362e236b6478ffd0323c12e808e9f2e2c8d408"
+        url: "https://github.com/MrShakhov/MPVUI/releases/download/0.11.0-swiftfin.2/Libmpv.xcframework.zip",
+        checksum: "f18c6623f0078074dd08e8f4c957e42adf255f6b52cda5c5907b77947b4a2cef"
     ),
 ]
 // MPVBUILD_BINARY_TARGETS_END
