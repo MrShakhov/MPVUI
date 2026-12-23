@@ -345,10 +345,10 @@ public final class MPVPlayer {
         engine?.play()
     }
 
-    /// Whether a paused load or seek prepares the audio output to start at any host time
-    /// before it counts as ready (mpv's `audio-prepare-paused`): ``isPlaybackReady`` and
-    /// the end of seeking then mean ``play(atHostTime:)`` can start passthrough audio on
-    /// time too. Off by default; applies from the next load or seek.
+    /// Whether a paused load or seek also readies audio that begins after the video's first
+    /// frame (mpv's `audio-prepare-paused`), so that ``play(atHostTime:)`` can start both on
+    /// time. Other audio is always ready once ``isPlaybackReady`` is true or a seek has ended.
+    /// Off by default. Applies from the next load or seek.
     public func setPreparesStartWhilePaused(_ prepares: Bool) {
         setProperty("audio-prepare-paused", to: prepares ? "yes" : "no")
     }
