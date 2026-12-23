@@ -8,6 +8,7 @@ struct ArtifactPublication {
     let create: () throws -> [String: Any]
     let upload: (URL, _ release: [String: Any]) throws -> [String: Any]
     let download: (_ asset: [String: Any], URL) throws -> Void
+    let discard: (_ asset: [String: Any]) throws -> Void
     let publish: (_ release: [String: Any]) throws -> [String: Any]
 
     func run(bundle: URL, expected: [String], marker: String, verification: URL) throws {
@@ -27,7 +28,13 @@ struct ArtifactPublication {
             guard let name = asset["name"] as? String else { throw BuildError("Missing asset name") }
 
             try require(existing[name] == nil && expected.contains(name), "Duplicate or unexpected published asset")
-            existing[name] = asset
+
+            // GitHub keeps an empty asset for an upload that failed on its side. It holds the name until it's deleted.
+            if isDraft, asset["state"] as? String == "starter" {
+                try discard(asset)
+            } else {
+                existing[name] = asset
+            }
         }
 
         for name in expected {
@@ -303,18 +310,41 @@ struct ReleaseManager {
         return value
     }
 
-    func identity(_ release: [String: Any]) throws -> Int {
-        guard let id = release["id"] as? Int else { throw BuildError("Missing GitHub release identity") }
+    func identity(_ value: [String: Any]) throws -> Int {
+        guard let id = value["id"] as? Int else { throw BuildError("Missing GitHub object identity") }
 
         return id
+    }
+
+    func draftRecord(_ tag: String) throws -> URL {
+        try graph.store.path("publications/\(repository)/\(tag).json")
+    }
+
+    /// Finds the draft this store created by its ID, since a listing can miss a fresh one. Falls back to the tag.
+    func releaseInProgress(_ tag: String) throws -> [String: Any]? {
+        let record = try draftRecord(tag)
+
+        if exists(record) {
+            do {
+                let value = try object(["repos/\(repository)/releases/\(read([String: Int].self, record)["id"] ?? 0)"])
+
+                if value["tag_name"] as? String == tag {
+                    return value
+                }
+            } catch {
+                guard String(describing: error).contains("HTTP 404") else { throw error }
+            }
+        }
+
+        return try release(tag)
     }
 
     /// Connects the upload state machine to GitHub. A draft is addressed by its ID, since lookups by tag can miss it.
     func publication(of tag: String, notes: String, target: @escaping () throws -> String) -> ArtifactPublication {
         ArtifactPublication(
-            find: { try release(tag) },
+            find: { try releaseInProgress(tag) },
             create: {
-                try object([
+                let created = try object([
                     "--method",
                     "POST",
                     "repos/\(repository)/releases",
@@ -329,6 +359,9 @@ struct ReleaseManager {
                     "--field",
                     "draft=true",
                 ])
+
+                try write(["id": identity(created)], draftRecord(tag))
+                return created
             },
             upload: { file, release in
                 // The upload address ends with a URI template for its query.
@@ -350,8 +383,24 @@ struct ReleaseManager {
                 ])
             },
             download: { asset, destination in try download(asset, destination: destination) },
+            discard: { asset in try gh(["api", "--method", "DELETE", "repos/\(repository)/releases/assets/\(identity(asset))"]) },
             publish: { release in
-                try object(["--method", "PATCH", "repos/\(repository)/releases/\(identity(release))", "--field", "draft=false"])
+                // Without its tag name in the request, GitHub detaches the release from the tag. A draft from an earlier
+                // commit gets this one's target.
+                let published = try object([
+                    "--method",
+                    "PATCH",
+                    "repos/\(repository)/releases/\(identity(release))",
+                    "--raw-field",
+                    "tag_name=" + tag,
+                    "--raw-field",
+                    "target_commitish=" + target(),
+                    "--field",
+                    "draft=false",
+                ])
+
+                try require(published["tag_name"] as? String == tag, "Published release lost its tag \(tag)")
+                return published
             }
         )
     }

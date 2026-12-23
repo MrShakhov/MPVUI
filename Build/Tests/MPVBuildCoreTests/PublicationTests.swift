@@ -18,11 +18,12 @@ struct PublicationTests {
             log.write(" ".join(args) + "\x1e")
 
         def asset(file):
-            return {"id": sum(file.name.encode()), "name": file.name}
+            unfinished = state / ("starter-" + file.name)
+            return {"id": sum(file.name.encode()), "name": file.name, "state": "starter" if unfinished.exists() else "uploaded"}
 
         def release():
             return {
-                "id": 42, "tag_name": "1.2.3", "draft": not (state / "published").exists(),
+                "id": 42, "tag_name": (state / "tag").read_text() if (state / "tag").exists() else "1.2.3", "draft": not (state / "published").exists(),
                 "body": (state / "created").read_text(), "assets": [asset(file) for file in sorted(assets.iterdir())],
                 "upload_url": "https://uploads.github.com/repos/owner/fork/releases/42/assets{?name,label}",
             }
@@ -40,17 +41,33 @@ struct PublicationTests {
         elif method == "GET" and "/releases/assets/" in path:
             file = next(file for file in assets.iterdir() if asset(file)["id"] == int(path.rsplit("/", 1)[1]))
             sys.stdout.write(file.read_text())
+        elif method == "DELETE":
+            file = next(file for file in assets.iterdir() if asset(file)["id"] == int(path.rsplit("/", 1)[1]))
+            (state / ("starter-" + file.name)).unlink()
+            file.unlink()
+        elif method == "GET" and not path.endswith("?per_page=100"):
+            if not path.endswith("/42"):
+                fail("Not Found (HTTP 404)")
+            print(json.dumps(release()))
         elif method == "GET":
             print(json.dumps([[release()] if (state / "listed").exists() else []]))
         elif path.startswith("https://uploads.github.com/repos/owner/fork/releases/42/assets?"):
             name = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["name"][0]
             if (state / "fail-upload").exists() and (state / "fail-upload").read_text() == name:
+                (assets / name).write_text("")
+                (state / ("starter-" + name)).write_text("1")
                 fail("Bad Gateway (HTTP 502)")
+            if (assets / name).exists():
+                fail("Validation Failed: already_exists (HTTP 422)")
             content = pathlib.Path(args[args.index("--input") + 1]).read_text()
             (assets / name).write_text("other bytes" if (state / "corrupt").exists() else content)
             print(json.dumps(asset(assets / name)))
         elif method == "PATCH" and path == "repos/owner/fork/releases/42":
-            (state / "published").write_text("1")
+            # GitHub removes the tag when the request doesn't name it.
+            tag = next((value[9:] for value in args if value.startswith("tag_name=")), "untagged-0f0")
+            (state / "tag").write_text(tag)
+            if not (state / "keeps-draft").exists():
+                (state / "published").write_text("1")
             print(json.dumps(release()))
         elif method == "POST" and path == "repos/owner/fork/releases":
             (state / "created").write_text(next(value[5:] for value in args if value.startswith("body=")))
@@ -82,6 +99,8 @@ struct PublicationTests {
 
             let native = try JSONDecoder().decode(NativeLock.self, from: JSONSerialization.data(withJSONObject: lock))
             let tools = root.appendingPathComponent("bin")
+            let source = root.appendingPathComponent("checkout")
+            try put("// Tool", source.appendingPathComponent("Build/Sources/MPVBuildCore/Tool.swift"))
 
             for name in ["Artifacts.lock.json", "Libmpv.xcframework.zip"] {
                 try put("bytes of \(name)", bundle.appendingPathComponent(name))
@@ -99,11 +118,11 @@ struct PublicationTests {
             let store = try ManagedStore(root: root.appendingPathComponent("store"))
 
             manager = ReleaseManager(graph: BuildGraph(
-                root: checkout,
+                root: source,
                 native: native,
                 store: store,
                 runner: runner,
-                inputs: InputStore(store: store, runner: runner, root: checkout, offline: false)
+                inputs: InputStore(store: store, runner: runner, root: source, offline: false)
             ))
         }
 
@@ -144,6 +163,10 @@ struct PublicationTests {
             try state("requests").components(separatedBy: "\u{1e}").filter { !$0.isEmpty }
         }
 
+        func writes() throws -> [String] {
+            try requests().filter { $0.contains("--method") }
+        }
+
         func uploads() throws -> [String] {
             let assets = root.appendingPathComponent("bin/state/assets")
             return exists(assets) ? try fm.contentsOfDirectory(atPath: assets.path).sorted() : []
@@ -158,28 +181,82 @@ struct PublicationTests {
         #expect(try service.state("published") == "1")
         #expect(try service.uploads() == ["Artifacts.lock.json", "Libmpv.xcframework.zip"])
 
-        let writes = try service.requests().filter { $0.contains("--method") }
+        let writes = try service.writes()
         #expect(writes.count == 4)
         #expect(writes[0].contains("repos/owner/fork/releases --raw-field tag_name=1.2.3 --raw-field target_commitish=abc"))
         #expect(writes[3].contains("--method PATCH repos/owner/fork/releases/42 "))
     }
 
     @Test
-    func `an interrupted publication continues its draft`() throws {
+    func `a published release keeps its tag and gets the current commit`() throws {
+        let service = try Service()
+        try service.publish()
+
+        #expect(try service.state("tag") == "1.2.3")
+        #expect(try #require(service.requests().last { $0.contains("PATCH") }).contains("target_commitish=abc"))
+    }
+
+    @Test(arguments: [false, true])
+    func `an interrupted publication continues its draft`(isListed: Bool) throws {
         let service = try Service()
         try service.set("fail-upload", "Libmpv.xcframework.zip")
 
+        // The failed upload leaves an empty asset behind, and the listing doesn't show the draft.
         #expect(throws: BuildError.self) { try service.publish() }
-        #expect(try service.uploads() == ["Artifacts.lock.json"])
+        #expect(throws: BuildError.self) { try service.publish() }
         #expect(throws: (any Error).self) { try service.state("published") }
 
+        if isListed {
+            try remove(service.manager.draftRecord("1.2.3"))
+            try service.set("listed", "1")
+        }
+
         try service.clear("fail-upload")
-        try service.set("listed", "1")
         try service.publish()
 
         #expect(try service.state("published") == "1")
-        #expect(try service.requests().filter { $0.contains("tag_name=") }.count == 1)
+        #expect(try service.requests().filter { $0.contains("draft=true") }.count == 1)
         #expect(try service.requests().filter { $0.contains("--input") && $0.contains("Artifacts.lock.json") }.count == 1)
+    }
+
+    @Test
+    func `a draft deleted by hand is created again`() throws {
+        let service = try Service()
+        try write(["id": 7], service.manager.draftRecord("1.2.3"))
+        try service.publish()
+
+        #expect(try service.state("published") == "1")
+    }
+
+    @Test(arguments: [false, true])
+    func `a published release is never changed`(isComplete: Bool) throws {
+        let service = try Service()
+        try service.publish()
+        let writes = try service.writes()
+
+        if isComplete {
+            try service.publish()
+        } else {
+            try service.clear("assets/Libmpv.xcframework.zip")
+            #expect(throws: BuildError.self) { try service.publish() }
+        }
+
+        #expect(try service.writes() == writes)
+    }
+
+    @Test
+    func `an unexpected asset or a release that stays a draft stops publication`() throws {
+        let service = try Service()
+        try service.set("listed", "1")
+        try service.set("created", "MPVBuild build inputs: f00")
+        try service.set("assets/other.zip", "bytes")
+
+        #expect(throws: BuildError.self) { try service.publish() }
+        #expect(try service.writes().isEmpty)
+
+        try service.clear("assets/other.zip")
+        try service.set("keeps-draft", "1")
+        #expect(throws: BuildError.self) { try service.publish() }
     }
 
     @Test
@@ -198,7 +275,7 @@ struct PublicationTests {
         try service.set("created", "someone else's notes")
 
         #expect(throws: BuildError.self) { try service.publish() }
-        #expect(try service.requests().allSatisfy { !$0.contains("--method") })
+        #expect(try service.writes().isEmpty)
     }
 
     @Test
@@ -224,9 +301,13 @@ struct PublicationTests {
         try validate(toolchain: "other")
         #expect(runs == 4)
 
-        try put("changed", service.bundle.appendingPathComponent("Libmpv.xcframework.zip"))
+        try put("// Changed", service.manager.graph.codeRoot.appendingPathComponent("Tool.swift"))
         try validate()
         #expect(runs == 5)
+
+        try put("changed", service.bundle.appendingPathComponent("Libmpv.xcframework.zip"))
+        try validate()
+        #expect(runs == 6)
     }
 
     @Test
