@@ -117,6 +117,8 @@ public final class MPVSession: @unchecked Sendable {
     package var lifecycleDiagnostics = MPVEngineLifecycleDiagnostics()
     package var diagnosticsTimer: DispatchSourceTimer?
     package var isDiagnosticsEnabled = false
+    /// Playback restart can arrive before the renderer draws the first frame. A paused player gets no later event for it.
+    package var isAwaitingRenderPasses = false
     package var renderingOptionsDirty = true
     package var playbackDiagnostics = MPVPlaybackDiagnostics()
     package var renderingResolution: MPVRenderingOptions.Resolution?

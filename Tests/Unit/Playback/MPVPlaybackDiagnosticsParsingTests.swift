@@ -101,4 +101,21 @@ struct MPVPlaybackDiagnosticsParsingTests {
         #expect(passes?.first?.peakNanoseconds == nil)
         #expect(MPVPlaybackDiagnosticsParser.finite(.nan) == nil)
     }
+
+    @Test
+    func `only started video without a drawn frame awaits render passes`() {
+        func isAwaiting(_ passes: MPVNodeValue?, started: Bool = true, video: Bool = true) -> Bool {
+            MPVPlaybackDiagnosticsParser.isAwaitingRenderPasses(
+                MPVPlaybackDiagnosticsParser.renderPasses(passes),
+                hasPlaybackStarted: started,
+                hasVideoOutput: video
+            )
+        }
+
+        #expect(isAwaiting(.array([])))
+        #expect(!isAwaiting(.array([.map(["desc": .string("scale")])])))
+        #expect(!isAwaiting(nil))
+        #expect(!isAwaiting(.array([]), started: false))
+        #expect(!isAwaiting(.array([]), video: false))
+    }
 }
