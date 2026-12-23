@@ -1,0 +1,181 @@
+Subject: [PATCH] ao_avfoundation: recover from a failed audio renderer
+
+AVSampleBufferAudioRenderer's failed status is terminal. It asks for no more
+data, so playback went on in silence for good. Observe the status, log the
+error and reload the output. If the new one fails within 10 s of opening too,
+skip the driver for this track and open the next one in --ao. If none is left,
+opening the output fails as usual. An output that lasted longer clears the
+count, so failures far apart don't add up.
+
+diff --git a/audio/out/ao.c b/audio/out/ao.c
+--- a/audio/out/ao.c
++++ b/audio/out/ao.c
+@@ -292,7 +292,8 @@ struct ao *ao_init_best(struct mpv_global *global,
+                         int init_flags,
+                         void (*wakeup_cb)(void *ctx), void *wakeup_ctx,
+                         struct encode_lavc_context *encode_lavc_ctx,
+-                        int samplerate, int format, struct mp_chmap channels)
++                        int samplerate, int format, struct mp_chmap channels,
++                        const char *skip_driver)
+ {
+     void *tmp = talloc_new(NULL);
+     struct ao_opts *opts = mp_get_config_group(tmp, global, &ao_conf);
+@@ -340,6 +341,10 @@ struct ao *ao_init_best(struct mpv_global *global,
+     for (int n = 0; n < ao_num; n++) {
+         struct m_obj_settings *entry = &ao_list[n];
+         bool probing = n + 1 != ao_num;
++        if (skip_driver && strcmp(entry->name, skip_driver) == 0) {
++            mp_verbose(log, "Skipping audio driver '%s', which failed\n", entry->name);
++            continue;
++        }
+         mp_verbose(log, "Trying audio driver '%s'\n", entry->name);
+         char *dev = NULL;
+         if (pref_ao && pref_dev && strcmp(entry->name, pref_ao) == 0) {
+@@ -384,6 +389,13 @@ void ao_request_reload(struct ao *ao)
+     ao_add_events(ao, AO_EVENT_RELOAD);
+ }
+ 
++// The device failed and can't play anymore. If its replacement fails soon too,
++// the core moves on to the next driver.
++void ao_request_reload_failed(struct ao *ao)
++{
++    ao_add_events(ao, AO_EVENT_RELOAD | AO_EVENT_FAILED);
++}
++
+ // Request PCM for this player's failing compressed stream. Core owns decoder;
+ // AO sends thread-safe per-instance event.
+ void ao_request_pcm_fallback(struct ao *ao)
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -54,6 +54,7 @@ enum {
+     AO_EVENT_RELOAD = 1,
+     AO_EVENT_HOTPLUG = 2,
+     AO_EVENT_PCM_FALLBACK = 4, // Compressed sink failed asynchronously.
++    AO_EVENT_FAILED = 8, // Sent with AO_EVENT_RELOAD.
+ };
+ 
+ enum {
+@@ -97,7 +98,8 @@ struct ao *ao_init_best(struct mpv_global *global,
+                         int init_flags,
+                         void (*wakeup_cb)(void *ctx), void *wakeup_ctx,
+                         struct encode_lavc_context *encode_lavc_ctx,
+-                        int samplerate, int format, struct mp_chmap channels);
++                        int samplerate, int format, struct mp_chmap channels,
++                        const char *skip_driver);
+ void ao_uninit(struct ao *ao);
+ void ao_get_format(struct ao *ao,
+                    int *samplerate, int *format, struct mp_chmap *channels);
+@@ -121,6 +123,7 @@ struct mp_async_queue;
+ struct mp_async_queue *ao_get_queue(struct ao *ao);
+ int ao_query_and_reset_events(struct ao *ao, int events);
+ void ao_request_reload(struct ao *ao);
++void ao_request_reload_failed(struct ao *ao);
+ void ao_request_pcm_fallback(struct ao *ao);
+ // Opt-in, thread-safe pull AO clock; cannot revive reset playback.
+ void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -46,6 +46,7 @@ @interface AVObserver : NSObject {
+     struct ao *ao;
+ }
+ - (void)handleRestartNotification:(NSNotification*)notification;
++- (void)observe:(AVSampleBufferAudioRenderer*)renderer;
+ - (void)invalidate;
+ @end
+ 
+@@ -1900,6 +1901,24 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+         ao_request_reload(ao);
+     }
+ }
++// A failed renderer is final: it asks for no more data and the clock runs on,
++// so playback would go on in silence.
++- (void)observe:(AVSampleBufferAudioRenderer*)renderer {
++    [renderer addObserver:self forKeyPath:@"status" options:0 context:NULL];
++}
++- (void)observeValueForKeyPath:(NSString*)path ofObject:(id)object
++                        change:(NSDictionary*)change context:(void*)context {
++    AVSampleBufferAudioRenderer *renderer = object;
++    if (renderer.status != AVQueuedSampleBufferRenderingStatusFailed)
++        return;
++    @synchronized(self) {
++        if (!ao)
++            return;
++        MP_ERR(ao, "audio renderer failed: %s\n",
++               renderer.error ? renderer.error.description.UTF8String : "unknown error");
++        ao_request_reload_failed(ao);
++    }
++}
+ - (void)invalidate {
+     @synchronized(self) {
+         ao = NULL;
+@@ -2168,6 +2187,7 @@ static int init(struct ao *ao)
+         [center addObserver:p->observer selector:@selector(handleRestartNotification:) name:AVSampleBufferAudioRendererOutputConfigurationDidChangeNotification object:p->renderer];
+     }
+     [center addObserver:p->observer selector:@selector(handleRestartNotification:) name:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification object:p->renderer];
++    [p->observer observe:p->renderer];
+ 
+     return CONTROL_OK;
+ 
+@@ -2201,6 +2221,7 @@ static void uninit(struct ao *ao)
+     if (p->observer) {
+         [p->observer invalidate];
+         [[NSNotificationCenter defaultCenter] removeObserver:p->observer];
++        [p->renderer removeObserver:p->observer forKeyPath:@"status"];
+     }
+     stop(ao);
+ 
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -533,7 +533,8 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+ 
+     mpctx->ao = ao_init_best(mpctx->global, ao_flags, mp_wakeup_core_cb,
+                              mpctx, mpctx->encode_lavc_ctx, out_rate,
+-                             out_format, out_channels);
++                             out_format, out_channels, ao_c->failed_ao);
++    ao_c->ao_opened = mp_time_sec();
+ 
+     if (native_compressed_needs_pcm(mpctx)) {
+         MP_VERBOSE(mpctx, "native Dolby processing requires decoded PCM\n");
+@@ -867,12 +868,26 @@ static void ao_process(struct mp_filter *f)
+     }
+ }
+ 
++// Seconds. A driver whose outputs fail sooner, twice in a row, isn't tried again
++// for this track.
++#define AO_WORKS_AFTER 10
++
+ void reload_audio_output(struct MPContext *mpctx)
+ {
+     if (!mpctx->ao)
+         return;
+ 
+     bool pcm_fallback = ao_query_and_reset_events(mpctx->ao, AO_EVENT_PCM_FALLBACK);
++    bool failed = ao_query_and_reset_events(mpctx->ao, AO_EVENT_FAILED);
++    if (mpctx->ao_chain) {
++        // An output that lasted shows that the driver works.
++        if (mp_time_sec() - mpctx->ao_chain->ao_opened >= AO_WORKS_AFTER)
++            mpctx->ao_chain->ao_failures = 0;
++        if (failed && ++mpctx->ao_chain->ao_failures > 1) {
++            talloc_replace(mpctx->ao_chain, mpctx->ao_chain->failed_ao,
++                           ao_get_name(mpctx->ao));
++        }
++    }
+     // Native compressed output may have already read several seconds ahead,
+     // including demux EOF. Refill the new PCM decoder from the audible position,
+     // not the demuxer's read head. Queue before retiring the old audio clock and
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -185,6 +185,9 @@ struct ao_chain {
+     struct MPContext *mpctx;
+ 
+     bool spdif_passthrough, spdif_failed;
++    double ao_opened;   // mp_time_sec(), 0 for one kept from the last file
++    int ao_failures;    // in a row, see reload_audio_output()
++    char *failed_ao;    // driver not to try again
+ 
+     struct mp_output_chain *filter;
+ 

@@ -1,0 +1,24 @@
+Subject: [PATCH] ad_lavc: apply dialnorm to AC-3 and E-AC-3
+
+libavcodec leaves dialogue normalization off, so a decoded track plays louder
+than the same track through a Dolby decoder, by 4 dB for the common dialnorm of
+-27 and up to 30 dB. Set target_level to -31, Dolby's reference. It only ever
+attenuates. --ad-lavc-o still overrides it. It isn't set through that option,
+because FFmpeg's AAC decoder has one of the same name with another meaning.
+
+diff --git a/audio/decode/ad_lavc.c b/audio/decode/ad_lavc.c
+--- a/audio/decode/ad_lavc.c
++++ b/audio/decode/ad_lavc.c
+@@ -128,6 +128,12 @@ static bool init(struct mp_filter *da, struct mp_codec_params *codec,
+     av_opt_set_double(ctx->avctx, "drc_scale", opts->ac3drc,
+                       AV_OPT_SEARCH_CHILDREN);
+ 
++    // Dolby's decoders bring dialogue to -31 dBFS by the stream's dialnorm;
++    // libavcodec doesn't unless told to. Only attenuates. FFmpeg's AAC decoder
++    // has an option of the same name that means something else.
++    if (lavc_codec->id == AV_CODEC_ID_AC3 || lavc_codec->id == AV_CODEC_ID_EAC3)
++        av_opt_set_int(ctx->avctx, "target_level", -31, AV_OPT_SEARCH_CHILDREN);
++
+     // Let decoder add AV_FRAME_DATA_SKIP_SAMPLES.
+     av_opt_set(ctx->avctx, "flags2", "+skip_manual", AV_OPT_SEARCH_CHILDREN);
+ 

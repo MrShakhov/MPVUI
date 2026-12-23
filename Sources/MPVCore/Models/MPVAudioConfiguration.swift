@@ -20,7 +20,8 @@ public struct MPVAudioConfiguration: Equatable, Sendable {
     /// The decoding method for AC-3 and E-AC-3 audio.
     public enum DolbyDecoding: String, CaseIterable, Sendable {
 
-        /// Sends AC-3 and E-AC-3 to Apple, preserving any embedded Atmos data.
+        /// Sends E-AC-3 with Atmos to Apple, preserving the objects. AC-3 and other E-AC-3
+        /// decode to PCM in mpv, which starts sooner after a seek.
         /// Detected route or playback failures and incompatible audio processing fall back to PCM.
         /// Silent output with an advancing system clock cannot be detected automatically.
         /// Apple determines whether the active route renders Atmos.

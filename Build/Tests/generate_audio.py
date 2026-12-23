@@ -70,6 +70,33 @@ def generate_gapless_album(output):
     (output / "audio-flac-gapless.m3u").write_text("#EXTM3U\n" + "\n".join(tracks) + "\n", encoding="utf-8")
 
 
+def crc16(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = (crc << 1 ^ 0x8005 if crc & 0x8000 else crc << 1) & 0xFFFF
+    return crc
+
+
+def mark_as_atmos(stream):
+    """Set the Atmos flag in FFmpeg's plain six-block E-AC-3 frames. They carry no objects."""
+    marked, offset = bytearray(), 0
+    while offset < len(stream):
+        size = ((int.from_bytes(stream[offset + 2 : offset + 4], "big") & 0x7FF) + 1) * 2
+        frame = stream[offset : offset + size]
+        offset += size
+        # Everything but the CRC. The header ends with "no additional information", and padding fills the frame.
+        bits = f"{int.from_bytes(frame[:-2], 'big'):0{(size - 2) * 8}b}"
+        if frame[:2] != b"\x0b\x77" or bits[50:54] != "0000" or "1" in bits[-22:]:
+            raise ValueError("Unexpected E-AC-3 frame layout")
+        # Two bytes of additional information: extension type A, and its complexity of 16 objects.
+        information = f"1{1:06b}{1:08b}{16:08b}"
+        body = int(bits[:53] + information + bits[54:-22], 2).to_bytes(size - 2, "big")
+        marked += body + crc16(body[2:]).to_bytes(2, "big")
+    return bytes(marked)
+
+
 def generate(output):
     output.mkdir(parents=True, exist_ok=True)
     generate_gapless_album(output)
@@ -92,6 +119,18 @@ def generate(output):
     # FFmpeg E-AC-3 encode as JOC/Atmos material.
     for bitrate in (256, 768):
         encode(output, f"audio-eac3-{bitrate}k-5.1.mka", "eac3", "5.1", 6, "-b:a", f"{bitrate}k")
+
+    encode(output, "atmos.eac3", "eac3", "5.1", 24, "-b:a", "768k")
+    plain = output / "atmos.eac3"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "eac3", "-i", "pipe:0", "-c", "copy", str(output / "audio-eac3-atmos-flag.mka")],
+        input=mark_as_atmos(plain.read_bytes()),
+        check=True,
+    )
+    plain.unlink()
+    for codec in ("ac3", "eac3"):
+        for level in (15, 31):
+            encode(output, f"audio-{codec}-dialnorm-{level}.mka", codec, "stereo", 2, "-b:a", "192k", "-dialnorm", f"-{level}")
 
     # Keep each DTS track playing past 30 seconds on either side of a live switch.
     subprocess.run(

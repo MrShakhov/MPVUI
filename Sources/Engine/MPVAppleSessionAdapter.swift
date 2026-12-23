@@ -91,7 +91,7 @@ extension MPVAudioConfiguration {
         [
             "ao-avfoundation-spatial-audio": spatialization.mpvValue,
             "ao-avfoundation-manage-audio-session": audioSession == .automatic ? "yes" : "no",
-            "audio-spdif": dolbyDecoding == .automatic ? "ac3,eac3" : "",
+            "audio-spdif": dolbyDecoding == .automatic ? "eac3-joc" : "",
         ]
     }
 }

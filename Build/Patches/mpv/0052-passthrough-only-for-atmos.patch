@@ -1,0 +1,240 @@
+Subject: [PATCH] ad_spdif: add eac3-joc to pass through only Atmos
+
+An output can need the compressed stream for Atmos (JOC) while decoding is
+better for every other E-AC-3 track. Containers such as Matroska don't say
+which one a track is. With the eac3-joc token in --audio-spdif the first packet
+decides, before anything is decoded or an output opens, by the profile FFmpeg
+reads from it. The choice holds until the decoder is opened again.
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -2082,11 +2082,14 @@ Audio
+     List of codecs for which compressed audio passthrough should be used. This
+     works for both classic S/PDIF and HDMI.
+ 
+-    Possible codecs are ``ac3``, ``dts``, ``dts-hd``, ``eac3``, ``truehd``.
++    Possible codecs are ``ac3``, ``dts``, ``dts-hd``, ``eac3``, ``eac3-joc``,
++    ``truehd``.
+     Multiple codecs can be specified by separating them with ``,``. ``dts``
+     refers to low bitrate DTS core, while ``dts-hd`` refers to DTS MA (receiver
+     and OS support varies). If both ``dts`` and ``dts-hd`` are specified, it
+     behaves equivalent to specifying ``dts-hd`` only.
++    ``eac3-joc`` passes E-AC-3 through only if it carries Dolby Atmos, which the
++    first packet tells, and decodes it otherwise.
+ 
+     In earlier mpv versions you could use ``--ad`` to force the spdif wrapper.
+     This does not work anymore.
+diff --git a/audio/decode/ad_spdif.c b/audio/decode/ad_spdif.c
+--- a/audio/decode/ad_spdif.c
++++ b/audio/decode/ad_spdif.c
+@@ -92,13 +92,41 @@ static void ad_spdif_destroy(struct mp_filter *da)
+     mp_free_av_packet(&spdif_ctx->avpkt);
+ }
+ 
++// Decodes one packet. NULL if that gives no frame, otherwise free the result
++// with avcodec_free_context().
++static AVCodecContext *decode_packet(enum AVCodecID codec_id, AVPacket *pkt)
++{
++    const AVCodec *codec = avcodec_find_decoder(codec_id);
++    AVCodecContext *ctx = codec ? avcodec_alloc_context3(codec) : NULL;
++    AVFrame *frame = av_frame_alloc();
++    if (!ctx || !frame || avcodec_open2(ctx, codec, NULL) < 0 ||
++        avcodec_send_packet(ctx, pkt) < 0 ||
++        avcodec_receive_frame(ctx, frame) < 0)
++        avcodec_free_context(&ctx);
++    av_frame_free(&frame);
++    return ctx;
++}
++
++// Whether an E-AC-3 packet carries Atmos (JOC), or -1 if it can't be decoded.
++// Containers don't reliably tell.
++int spdif_eac3_has_joc(struct demux_packet *mpkt)
++{
++    AVPacket *pkt = av_packet_alloc();
++    MP_HANDLE_OOM(pkt);
++    mp_set_av_packet(pkt, mpkt, NULL);
++    AVCodecContext *ctx = decode_packet(AV_CODEC_ID_EAC3, pkt);
++    int res = ctx ? ctx->profile == AV_PROFILE_EAC3_DDP_ATMOS : -1;
++    avcodec_free_context(&ctx);
++    mp_free_av_packet(&pkt);
++    return res;
++}
++
+ static void determine_codec_params(struct mp_filter *da, AVPacket *pkt,
+                                    int *out_profile, int *out_rate)
+ {
+     struct spdifContext *spdif_ctx = da->priv;
+     int profile = AV_PROFILE_UNKNOWN;
+     AVCodecContext *ctx = NULL;
+-    AVFrame *frame = NULL;
+ 
+     AVCodecParserContext *parser = av_parser_init(spdif_ctx->codec_id);
+     if (parser) {
+@@ -126,26 +154,10 @@ static void determine_codec_params(struct mp_filter *da, AVPacket *pkt,
+     if (profile != AV_PROFILE_UNKNOWN)
+         return;
+ 
+-    const AVCodec *codec = avcodec_find_decoder(spdif_ctx->codec_id);
+-    if (!codec)
+-        goto done;
+-
+-    frame = av_frame_alloc();
+-    if (!frame)
+-        goto done;
+-
+-    ctx = avcodec_alloc_context3(codec);
++    ctx = decode_packet(spdif_ctx->codec_id, pkt);
+     if (!ctx)
+         goto done;
+ 
+-    if (avcodec_open2(ctx, codec, NULL) < 0)
+-        goto done;
+-
+-    if (avcodec_send_packet(ctx, pkt) < 0)
+-        goto done;
+-    if (avcodec_receive_frame(ctx, frame) < 0)
+-        goto done;
+-
+     *out_profile = profile = ctx->profile;
+     *out_rate = ctx->sample_rate;
+ 
+@@ -158,7 +170,6 @@ static void determine_codec_params(struct mp_filter *da, AVPacket *pkt,
+     mp_chmap_from_av_layout(&c->channels, &ctx->ch_layout);
+ 
+ done:
+-    av_frame_free(&frame);
+     avcodec_free_context(&ctx);
+ 
+     if (profile == AV_PROFILE_UNKNOWN)
+@@ -385,9 +396,24 @@ static bool find_codec(const char *name)
+     return false;
+ }
+ 
++// Whether pref allows this codec only for packets that spdif_eac3_has_joc().
++bool spdif_requires_joc(const char *codec, const char *pref)
++{
++    bool joc = false;
++    bstr sel = bstr0(pref);
++    while (sel.len) {
++        bstr name;
++        bstr_split_tok(sel, ",", &name, &sel);
++        if (bstr_equals0(name, "eac3"))
++            return false;
++        joc |= bstr_equals0(name, "eac3-joc");
++    }
++    return joc && codec && strcmp(codec, "eac3") == 0;
++}
++
+ // codec is the libavcodec name of the source audio codec.
+ // pref is a ","-separated list of names, some of them which do not match with
+-// libavcodec names (like dts-hd).
++// libavcodec names (like dts-hd and eac3-joc).
+ struct mp_decoder_list *select_spdif_codec(const char *codec, const char *pref)
+ {
+     struct mp_decoder_list *list = talloc_zero(NULL, struct mp_decoder_list);
+@@ -405,6 +431,8 @@ struct mp_decoder_list *select_spdif_codec(const char *codec, const char *pref)
+                 spdif_allowed = true;
+             if (bstr_equals0(decoder, "dts-hd") && strcmp(codec, "dts") == 0)
+                 spdif_allowed = dts_hd_allowed = true;
++            if (bstr_equals0(decoder, "eac3-joc") && strcmp(codec, "eac3") == 0)
++                spdif_allowed = true;
+         }
+     }
+ 
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -202,6 +202,7 @@ struct priv {
+     struct demux_packet *new_segment;
+     struct mp_frame packet;
+     bool packet_fed, preroll_discard;
++    bool check_joc; // the next packet decides on passthrough
+ 
+     size_t reverse_queue_byte_size;
+     struct mp_frame *reverse_queue;
+@@ -250,7 +251,7 @@ static int decoder_list_help(struct mp_log *log, const m_option_t *opt,
+         return M_OPT_EXIT;
+     }
+     if (strcmp(opt->name, "audio-spdif") == 0) {
+-        mp_info(log, "Choices: ac3,dts-hd,dts (and possibly more)\n");
++        mp_info(log, "Choices: ac3,eac3,eac3-joc,dts-hd,dts (and possibly more)\n");
+         return M_OPT_EXIT;
+     }
+     return 1;
+@@ -395,14 +396,12 @@ struct mp_decoder_list *audio_decoder_list(void)
+     return list;
+ }
+ 
+-static bool reinit_decoder(struct priv *p)
++static bool open_decoder(struct priv *p, bool has_joc)
+ {
+     if (p->decoder)
+         talloc_free(p->decoder->f);
+     p->decoder = NULL;
+-
+-    reset_decoder(p);
+-    p->has_broken_packet_pts = -10; // needs 10 packets to reach decision
++    p->check_joc = false;
+ 
+     const struct mp_decoder_fns *driver = NULL;
+     struct mp_decoder_list *list = NULL;
+@@ -425,7 +424,10 @@ static bool reinit_decoder(struct priv *p)
+         if (try_spdif && p->codec->codec) {
+             struct mp_decoder_list *spdif =
+                 select_spdif_codec(p->codec->codec, p->opts->audio_spdif);
+-            if (spdif->num_entries) {
++            // Decode until a packet shows that this is what may pass through.
++            p->check_joc = spdif->num_entries && !has_joc &&
++                spdif_requires_joc(p->codec->codec, p->opts->audio_spdif);
++            if (spdif->num_entries && !p->check_joc) {
+                 driver = &ad_spdif;
+                 list = spdif;
+             } else {
+@@ -478,6 +480,13 @@ static bool reinit_decoder(struct priv *p)
+     return !!p->decoder;
+ }
+ 
++static bool reinit_decoder(struct priv *p)
++{
++    reset_decoder(p);
++    p->has_broken_packet_pts = -10; // needs 10 packets to reach decision
++    return open_decoder(p, false);
++}
++
+ static bool decoder_wrapper_reinit(struct mp_decoder_wrapper *d)
+ {
+     struct priv *p = d->f->priv;
+@@ -912,6 +921,22 @@ static void feed_packet(struct priv *p)
+     struct demux_packet *packet =
+         p->packet.type == MP_FRAME_PACKET ? p->packet.data : NULL;
+ 
++    // This comes before anything is decoded, so nothing is lost. A packet that
++    // can't be decoded leaves the choice to the next one.
++    int joc = p->check_joc && packet ? spdif_eac3_has_joc(packet) : -1;
++    if (joc >= 0) {
++        MP_VERBOSE(p, "E-AC-3 %s Atmos: %s\n", joc ? "with" : "without",
++                   joc ? "passing it through" : "decoding it");
++        p->check_joc = false;
++        if (joc) {
++            if (!open_decoder(p, true))
++                mp_filter_internal_mark_failed(p->decf);
++            // The packet waits for the new decoder to ask for it.
++            mp_filter_internal_mark_progress(p->decf);
++            return;
++        }
++    }
++
+     // For video framedropping, including parts of the hr-seek logic.
+     if (p->decoder->control) {
+         double start_pts = p->start_pts;
+diff --git a/filters/f_decoder_wrapper.h b/filters/f_decoder_wrapper.h
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -119,3 +119,6 @@ void lavc_process(struct mp_filter *f, struct lavc_state *state,
+ 
+ // ad_spdif.c
+ struct mp_decoder_list *select_spdif_codec(const char *codec, const char *pref);
++bool spdif_requires_joc(const char *codec, const char *pref);
++struct demux_packet;
++int spdif_eac3_has_joc(struct demux_packet *mpkt);

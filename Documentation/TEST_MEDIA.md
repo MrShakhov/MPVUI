@@ -16,7 +16,7 @@ Tests prepare media automatically, and `just setup` prepares it ahead of time. [
 | `color`        | HDR10 and HLG signals, declared in the header or container                                                   |
 | `dolby-vision` | Profiles 5, 8.1, and 8.4, compressed metadata, transport-stream signaling, and raw metadata for parser tests |
 | `interlaced`   | Standard-definition and high-definition MPEG-2 with both field orders                                        |
-| `audio`        | AC-3, E-AC-3, and PCM speaker layouts from mono to 7.1                                                       |
+| `audio`        | AC-3, E-AC-3, and PCM speaker layouts from mono to 7.1, dialnorm levels, and an E-AC-3 Atmos flag           |
 | `subtitles`    | Styled ASS and bitmap PGS, DVD, and DVB subtitles                                                            |
 | `image`        | Still and animated WebP with partial frames and variable timing                                              |
 

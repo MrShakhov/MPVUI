@@ -7,6 +7,33 @@ import Testing
 @MainActor
 struct MPVAudioTrackSwitchingTests {
 
+    /// The output queues seconds of audio, which a route change or a failure takes with it.
+    @Test
+    func `a reloaded output goes on from what was heard`() async throws {
+        // Gapless audio reports the end of the file once it is queued.
+        let session = try NativePlaybackSession(options: [
+            "ao-null-buffer": "0.2",
+            "audio": "auto",
+            "audio-buffer": "2",
+            "gapless-audio": "no",
+        ])
+        defer { session.close() }
+        try session.command(["loadfile", TestPaths.testMedia("audio-pcm-stereo.mka").path])
+        try session.command(["set", "pause", "no"])
+        // The second time, all of the 6 s file is queued.
+        for position in [1.5, 4.5] {
+            try await eventually("audio plays to \(position) s") { (session.property("audio-pts")?.doubleValue ?? 0) > position }
+            let heard = try #require(session.property("audio-pts")?.doubleValue)
+            try session.command(["ao-reload"])
+            try await eventually("audio plays again") {
+                guard let current = session.property("audio-pts")?.doubleValue else { return false }
+
+                return current > heard + 0.1
+            }
+            #expect(try #require(session.property("audio-pts")?.doubleValue) < heard + 0.8)
+        }
+    }
+
     @Test(arguments: [1, 2])
     func `audio refresh retains buffered video while replacing the audio stream`(initialTrack: Int) async throws {
         let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)

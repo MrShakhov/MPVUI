@@ -54,102 +54,17 @@ struct MPVNativeAudioIntegrationTests {
         decoding: MPVAudioConfiguration.DolbyDecoding,
         spatialization: MPVAudioConfiguration.Spatialization
     ) async throws {
-        let player = MPVPlayer(configuration: .init(
-            audio: .init(dolbyDecoding: decoding, spatialization: spatialization),
-            automaticallyPlays: false,
-            logLevel: .verbose,
-            volume: 0
-        ))
-        defer { player.stop() }
-        player.setDiagnosticsEnabled(true)
+        try await checkPublicConfiguration(
+            "audio-eac3-atmos-flag.mka",
+            decoding: decoding,
+            spatialization: spatialization,
+            isCompressed: decoding == .automatic
+        )
+    }
 
-        #expect(!player.hasActiveRenderSurface)
-
-        var sinkMuted = false
-        var logs: [String] = []
-        var completed = false
-
-        player.logHandler = { message in
-            logs.append("[\(message.prefix)] \(message.message)")
-
-            if message.message.contains("AUDIO_AUDIT_MUTED=yes") {
-                sinkMuted = true
-            }
-        }
-
-        defer {
-            if !completed {
-                print(
-                    """
-                    Public audio audit: state=\(player.state) position=\(player.position) \
-                    error=\(String(describing: player.lastError)) audio=\(player.playbackDiagnostics.audio)
-                    """
-                )
-
-                print(logs.suffix(100).joined(separator: "\n"))
-            }
-        }
-
-        player.setMuted(true)
-        try player.load(TestPaths.testMedia("audio-eac3-5.1.mka"))
-
-        try await eventually("public player native audio initialized") {
-            player.playbackDiagnostics.audio.output == "avfoundation"
-                && player.playbackDiagnostics.audio.nativePath != nil
-        }
-
-        // Mute the actual sink before starting compressed audio, then verify
-        // the public command reached it without changing video backends.
-        player.setProperty("ao-mute", to: "yes")
-        player.executeCommand("expand-properties", arguments: ["print-text", "AUDIO_AUDIT_MUTED=${ao-mute}"])
-        try await eventually("native sink muted") { sinkMuted }
-        player.play()
-
-        try await eventually("public audio playback and spatialization observations") {
-            player.position.seconds > 0.2
-                && player.playbackDiagnostics.audio.allowsStereoSpatialization != nil
-                && player.playbackDiagnostics.audio.allowsMultichannelSpatialization != nil
-        }
-
-        let audio = player.playbackDiagnostics.audio
-
-        #expect(audio.nativePath == (decoding == .automatic ? "avplayer" : "sample-buffer"))
-        #expect(audio.outputFormat?.contains("spdif") == (decoding == .automatic))
-        #expect(audio.sourceChannels?.contains("5.1") == true)
-        #expect(audio.allowsStereoSpatialization == (spatialization == .automatic))
-        #expect(audio.allowsMultichannelSpatialization == (spatialization != .disabled))
-
-        let firstPosition = player.position
-
-        try await eventually("public audio clock continues after input drains") {
-            player.position > firstPosition + .milliseconds(400)
-        }
-
-        player.pause()
-        try await eventually("public audio paused") { player.state == .paused && player.isPaused }
-
-        let seekPosition = player.position + .seconds(1)
-
-        player.seek(by: .seconds(1))
-
-        try await eventually("relative audio seek uses the current native clock") {
-            player.state == .paused && abs(player.position.seconds - seekPosition.seconds) < 0.2
-        }
-
-        player.setPlaybackRate(1.25)
-        player.play()
-
-        try await eventually("public rate request uses PCM") {
-            player.playbackDiagnostics.audio.nativePath == "sample-buffer"
-                && player.playbackDiagnostics.audio.outputFormat?.contains("spdif") == false
-        }
-
-        #expect(player.videoOutput == .sampleBuffer)
-        #expect(player.lastError == nil)
-        #expect(player.playbackDiagnostics.audio.allowsStereoSpatialization == (spatialization == .automatic))
-        #expect(player.playbackDiagnostics.audio.allowsMultichannelSpatialization == (spatialization != .disabled))
-        #expect(player.lastError == nil)
-        completed = true
+    @Test(arguments: ["audio-eac3-5.1.mka", "audio-ac3-5.1.mka"])
+    func `automatic Dolby decoding plays tracks without Atmos through PCM`(fixture: String) async throws {
+        try await checkPublicConfiguration(fixture, decoding: .automatic, spatialization: .automatic, isCompressed: false)
     }
 
     @Test(arguments: MPVAudioConfiguration.DolbyDecoding.allCases, ["ac3", "eac3"])
@@ -167,14 +82,9 @@ struct MPVNativeAudioIntegrationTests {
         let native = try #require(audio.node("avfoundation-audio-spatialization")?.mapValue)
         #expect(native["allows-multichannel"] == .bool(true))
 
-        if policy == .automatic {
-            #expect(native["path"] == .string("avplayer"))
-            #expect(audio.string("audio-out-params/format") == "spdif-\(codec)")
-        } else {
-            #expect(native["path"] == .string("sample-buffer"))
-            #expect(audio.number("audio-out-params/channel-count") == 6)
-            #expect(!audio.string("audio-out-params/format").contains("spdif"))
-        }
+        #expect(native["path"] == .string("sample-buffer"))
+        #expect(audio.number("audio-out-params/channel-count") == 6)
+        #expect(!audio.string("audio-out-params/format").contains("spdif"))
     }
 
     @Test(arguments: ["all", "multichannel", "no"], ["mono", "stereo", "5.1", "7.1"])
@@ -613,6 +523,69 @@ struct MPVNativeAudioIntegrationTests {
         #expect(tap.flushes.dropFirst(flushes).allSatisfy { start.duration(to: $0.time) > .seconds($0.seconds - 0.05) })
     }
 
+    /// A failed renderer takes no more data and never recovers, and its clock runs on.
+    @Test
+    func `a renderer that fails while playing is replaced`() async throws {
+        let failures = FailingAudioRenderers()
+        defer { failures.remove() }
+        let audio = try Session(options: ["ao": "avfoundation,", "gapless-audio": "no"])
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"))
+        try await audio.wait("PCM plays") { audio.number("audio-pts") > 1.5 }
+
+        failures.failNext(1)
+        try await audio.wait("a new renderer takes over") { audio.logs.contains("audio renderer failed") }
+        let position = audio.number("time-pos")
+        #expect(position < 3, "The failure waits for the renderer's next request")
+        try await audio.wait("PCM goes on") { audio.number("audio-pts") > position + 1 }
+        #expect(audio.number("audio-pts") < position + 1.5)
+        #expect(audio.string("current-ao") == "avfoundation")
+        #expect(failures.count == 1)
+    }
+
+    /// Another format waits until the old output has played what it holds, which a failed one never does.
+    @Test(arguments: [false, true])
+    func `a renderer that fails before another format is replaced`(isNextFile: Bool) async throws {
+        let failures = FailingAudioRenderers()
+        defer { failures.remove() }
+        let audio = try Session(options: isNextFile ? ["gapless-audio": "weak"] : stereoThenSurround())
+        defer { audio.close() }
+        if isNextFile {
+            try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"), resume: false)
+            _ = try await pausedSeek(audio, beforeEnd: 2.3)
+            try audio.command(["loadfile", TestPaths.testMedia("audio-pcm-5.1.mka").path, "append"])
+        } else {
+            try await audio.load(TestPaths.testMedia("video-h264-long-gop.mp4"), resume: false)
+            try audio.command(["seek", "1.7", "absolute+exact"])
+        }
+        try await Task.sleep(for: .seconds(1))
+        failures.failNext(1)
+        try audio.set("pause", "no")
+
+        try await audio.wait("the other format plays") {
+            audio.string("audio-out-params/channel-count") == "6" && audio.number("audio-pts") > (isNextFile ? 1 : 5)
+        }
+        #expect(failures.count == 1)
+        #expect(audio.logs.contains("audio renderer failed"))
+        #expect(!audio.logs.contains("The old audio output doesn't finish."), "Replaced at once, not when the time is up")
+    }
+
+    @Test
+    func `the next audio output opens when a second renderer fails to start`() async throws {
+        let failures = FailingAudioRenderers()
+        defer { failures.remove() }
+        failures.failNext(.max)
+        let audio = try Session(options: ["ao": "avfoundation,"])
+        defer { audio.close() }
+        try audio.set("pause", "no")
+        try audio.command(["loadfile", TestPaths.testMedia("audio-pcm-stereo.mka").path])
+
+        try await audio.wait("another output plays") {
+            !["", "avfoundation"].contains(audio.string("current-ao")) && audio.number("audio-pts") > 1
+        }
+        #expect(failures.count == 2)
+    }
+
     /// The output's check about 100 ms after the host time also tells a start it had to wait for or
     /// make again, which the clock's position alone doesn't show.
     @Test(arguments: ["audio-ac3-5.1.mka", "audio-dts-multitrack.mkv"])
@@ -825,6 +798,78 @@ struct MPVNativeAudioIntegrationTests {
         #expect(longest < .milliseconds(300))
     }
 
+    /// The clock moves whether or not anything is heard, so a renderer that got past its start proves little.
+    @Test
+    func `the next audio output opens when a second renderer fails soon after the first`() async throws {
+        let failures = FailingAudioRenderers()
+        defer { failures.remove() }
+        let audio = try Session(options: ["ao": "avfoundation,", "gapless-audio": "no"])
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"))
+
+        for position in [1.5, 3] {
+            try await audio.wait("PCM plays to \(position) s") { audio.number("audio-pts") > position }
+            #expect(audio.string("current-ao") == "avfoundation")
+            let failed = failures.count
+            failures.failNext(1)
+            try await audio.wait("a renderer fails") { failures.count > failed }
+        }
+        try await audio.wait("another output plays") {
+            !["", "avfoundation"].contains(audio.string("current-ao")) && audio.number("audio-pts") > 4.5
+        }
+    }
+
+    @Test
+    func `failures far apart don't give up the audio output`() async throws {
+        let failures = FailingAudioRenderers()
+        defer { failures.remove() }
+        failures.failNext(1)
+        let stream = SyntheticCacheStream(length: 192_000 * 60)
+        let audio = try streamed(stream, options: ["ao": "avfoundation,"], isRaw: true)
+        defer {
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try await audio.load(#require(URL(string: "testaudio://stream")))
+        try await audio.wait("the second renderer lasts") { audio.number("audio-pts") > 10.5 }
+        #expect(failures.count == 1)
+
+        // The one after it fails at its start, like the first.
+        failures.failNext(1)
+        let position = audio.number("audio-pts")
+        try audio.command(["ao-reload"])
+        try await audio.wait("a renderer fails") { failures.count == 2 }
+        try await audio.wait("audio goes on") { audio.number("audio-pts") > position + 1 }
+        #expect(audio.string("current-ao") == "avfoundation")
+    }
+
+    /// The reload repeats the seek to go on from the same place, but only the seek's target is the same.
+    @Test
+    func `a reload during a relative seek keeps its target`() async throws {
+        // Some audio after the target, too little to start: the seek stays unfinished.
+        let stream = SyntheticCacheStream(length: 192_000 * 60)
+        stream.hold(at: 192_000 * 104 / 10)
+        let audio = try streamed(stream, options: ["cache-pause": "no"], isRaw: true)
+        defer {
+            stream.release()
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try await audio.load(#require(URL(string: "testaudio://stream")), resume: false)
+        try await audio.wait("the stream is read") { stream.isWaiting && audio.string("seeking") == "no" }
+        try audio.command(["seek", "10", "relative+exact"])
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(audio.string("seeking") == "yes")
+
+        audio.drainEvents()
+        audio.logs = ""
+        try audio.command(["ao-reload"])
+        try await audio.wait("the seek is repeated") { audio.logs.contains("hr-seek, skipping to") }
+        stream.release()
+        try await audio.wait("the seek completes") { audio.string("seeking") == "no" }
+        #expect(abs(audio.number("time-pos") - 10) < 0.05)
+    }
+
     /// Audio that changes its format at 4 s, for beside a video.
     private func stereoThenSurround() throws -> [String: String] {
         let parts = try [("audio-pcm-stereo.mka", 4), ("audio-pcm-5.1.mka", 6)].map { name, length in
@@ -850,6 +895,110 @@ struct MPVNativeAudioIntegrationTests {
             }
         }
         return halt
+    }
+
+    private func checkPublicConfiguration(
+        _ fixture: String,
+        decoding: MPVAudioConfiguration.DolbyDecoding,
+        spatialization: MPVAudioConfiguration.Spatialization,
+        isCompressed: Bool
+    ) async throws {
+        let player = MPVPlayer(configuration: .init(
+            audio: .init(dolbyDecoding: decoding, spatialization: spatialization),
+            automaticallyPlays: false,
+            logLevel: .verbose,
+            volume: 0
+        ))
+        defer { player.stop() }
+        player.setDiagnosticsEnabled(true)
+
+        #expect(!player.hasActiveRenderSurface)
+
+        var sinkMuted = false
+        var logs: [String] = []
+        var completed = false
+
+        player.logHandler = { message in
+            logs.append("[\(message.prefix)] \(message.message)")
+
+            if message.message.contains("AUDIO_AUDIT_MUTED=yes") {
+                sinkMuted = true
+            }
+        }
+
+        defer {
+            if !completed {
+                print(
+                    """
+                    Public audio audit: state=\(player.state) position=\(player.position) \
+                    error=\(String(describing: player.lastError)) audio=\(player.playbackDiagnostics.audio)
+                    """
+                )
+
+                print(logs.suffix(100).joined(separator: "\n"))
+            }
+        }
+
+        player.setMuted(true)
+        try player.load(TestPaths.testMedia(fixture))
+
+        try await eventually("public player native audio initialized") {
+            player.playbackDiagnostics.audio.output == "avfoundation"
+                && player.playbackDiagnostics.audio.nativePath != nil
+        }
+
+        // Mute the actual sink before starting compressed audio, then verify
+        // the public command reached it without changing video backends.
+        player.setProperty("ao-mute", to: "yes")
+        player.executeCommand("expand-properties", arguments: ["print-text", "AUDIO_AUDIT_MUTED=${ao-mute}"])
+        try await eventually("native sink muted") { sinkMuted }
+        player.play()
+
+        try await eventually("public audio playback and spatialization observations") {
+            player.position.seconds > 0.2
+                && player.playbackDiagnostics.audio.allowsStereoSpatialization != nil
+                && player.playbackDiagnostics.audio.allowsMultichannelSpatialization != nil
+        }
+
+        let audio = player.playbackDiagnostics.audio
+
+        #expect(audio.nativePath == (isCompressed ? "avplayer" : "sample-buffer"))
+        #expect(audio.outputFormat?.contains("spdif") == isCompressed)
+        #expect(audio.sourceChannels?.contains("5.1") == true)
+        #expect(audio.allowsStereoSpatialization == (spatialization == .automatic))
+        #expect(audio.allowsMultichannelSpatialization == (spatialization != .disabled))
+
+        let firstPosition = player.position
+
+        try await eventually("public audio clock continues after input drains") {
+            player.position > firstPosition + .milliseconds(400)
+        }
+
+        player.pause()
+        try await eventually("public audio paused") { player.state == .paused && player.isPaused }
+
+        let seekPosition = player.position + .seconds(1)
+
+        player.seek(by: .seconds(1))
+
+        try await eventually("relative audio seek uses the current native clock") {
+            player.state == .paused && abs(player.position.seconds - seekPosition.seconds) < 0.2
+        }
+
+        player.setPlaybackRate(1.25)
+        player.play()
+
+        try await eventually("public rate request uses PCM") {
+            player.playbackDiagnostics.audio.nativePath == "sample-buffer"
+                && player.playbackDiagnostics.audio.outputFormat?.contains("spdif") == false
+        }
+
+        #expect(player.videoOutput == .sampleBuffer)
+        #expect(player.lastError == nil)
+        #expect(player.playbackDiagnostics.audio.allowsStereoSpatialization == (spatialization == .automatic))
+        #expect(player.playbackDiagnostics.audio.allowsMultichannelSpatialization == (spatialization != .disabled))
+        #expect(player.lastError == nil)
+        completed = true
     }
 
     /// Raw audio at 192,000 bytes per second whose data stops at a position until the stream is released.
