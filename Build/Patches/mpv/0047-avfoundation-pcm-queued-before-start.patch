@@ -1,0 +1,803 @@
+Subject: [PATCH] ao_avfoundation: queue PCM before its clock starts
+
+A start waited for the full 2 s audio queue, then started the synchronizer
+empty and fed it. An output can now read ahead with its clock stopped
+(ao_prime(), AOCONTROL_PRIME). Audio is ready once the renderer has enough for
+a reliable start, at the stream's end, at the read-ahead limit or when the
+renderer takes no more. A full queue stays the limit. pcm_start() then runs the
+clock from the first queued sample, at a host time too.
+
+With samples queued after a flush a plain setRate:1 starts the clock only
+80-130 ms later on a Mac, so it gets the host time now.
+
+A short read isn't an underrun while the renderer still holds audio. It stopped
+the feed until the queue was full again, though data kept coming. The end time
+of a short read is that of its last sample, not of a full read. After a real
+underrun the output starts again by the same measure as at first.
+
+The gain is multiplied into samples as they are read. When it changes before
+the start, what the renderer holds is dropped and read again (ao_prime_again()),
+or up to a second would play at the old volume.
+
+The same holds at the end of the stream. The output counted as stopped as soon as
+the end was read, so up to 2 s still in the renderer were dropped, or the next
+gapless item was laid over them. It now stops once they have played, and until
+then the next item's samples follow on. A pause during that time keeps the rest
+instead of blocking until it has played.
+
+Another audio format needs another output. The old one now plays out what it
+holds first, also when playback is paused in between, and the core goes on
+meanwhile. ao_drain() blocked it for up to 2 s, which this change would have made
+3.6 s, and what was queued while paused was dropped. The last file's audio plays
+out in the idle loop in the same way. Both have a time limit, as ao_drain() has:
+a failed output never runs dry. Passthrough still drains as before, since
+it can't tell when it runs dry. The new output starts with nothing to play, runs
+dry at once and starts again like after any other underrun.
+
+diff --git a/audio/out/ao.c b/audio/out/ao.c
+--- a/audio/out/ao.c
++++ b/audio/out/ao.c
+@@ -624,7 +624,8 @@ void ao_print_devices(struct mpv_global *global, struct mp_log *log,
+ 
+ void ao_set_gain(struct ao *ao, float gain)
+ {
+-    atomic_store(&ao->gain, gain);
++    if (atomic_exchange(&ao->gain, gain) != gain)
++        ao_prime_again(ao);
+ }
+ 
+ #define MUL_GAIN_i(d, num_samples, gain, low, center, high)                     \
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -41,6 +41,9 @@ enum aocontrol {
+     // Prepare a paused start (see ao_start_prepared()); CONTROL_TRUE if the
+     // driver will call ao_prepare_done().
+     AOCONTROL_PREPARE_PAUSED,
++    // Read ahead with the clock stopped (ao->primes drivers, see ao_prime());
++    // CONTROL_TRUE if the driver will call ao_prime_done().
++    AOCONTROL_PRIME,
+ };
+ 
+ // If set, then the queued audio data is the last. Note that after a while, new
+@@ -125,6 +128,10 @@ void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
+ // A preparation that AOCONTROL_PREPARE_PAUSED accepted has finished: the
+ // paused output can start at any host time. Thread-safe.
+ void ao_prepare_done(struct ao *ao);
++bool ao_prime(struct ao *ao);
++void ao_prime_again(struct ao *ao);
++// The driver has read enough for AOCONTROL_PRIME: ao_prime() returns true.
++void ao_prime_done(struct ao *ao);
+ void ao_hotplug_event(struct ao *ao);
+ 
+ struct ao_hotplug;
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -171,6 +171,11 @@ @implementation AVPPositionProbe
+     // PCM feeding flag; mutate only on p->queue. Frozen clock cannot drain,
+     // so stop timer from repeatedly checking exceeded bound.
+     bool feed_enabled;
++    // AOCONTROL_PRIME, on p->queue: samples wait for the stopped clock to
++    // start, and more are still read ahead.
++    bool pcm_holds;
++    bool pcm_priming;
++    bool pcm_eof;               // the last read reached the stream's end
+     double opt_max_lookahead;
+ 
+     // Start at a host time (unpause-host-time), on p->queue: the synchronizer
+@@ -401,6 +406,10 @@ static void check_scheduled_start(struct ao *ao, uint64_t generation)
+         MP_VERBOSE(ao, "host start check (%s, %s): %+.1f ms off the start "
+                    "position %.3f s\n", output, p->start_kind, offset / 1e6,
+                    p->start.media_ns / 1e9);
++        // The PCM clock runs without samples too.
++        if (!p->spdif)
++            MP_VERBOSE(ao, "host start check (PCM): %.1f ms queued\n",
++                       (p->end_time_av - clock) / 1e6);
+     }
+     // A missed passthrough start isn't started again here: on an Apple TV the
+     // player may be making it (a first rate change activates its audio
+@@ -1323,6 +1332,26 @@ static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
+     return MPMIN(samples, available * ao->samplerate / 1000000000);
+ }
+ 
++// AOCONTROL_PRIME: enough is queued for the start; pcm_start() feeds on.
++static void pcm_prime_done(struct ao *ao, const char *why)
++{
++    struct priv *p = ao->priv;
++    p->pcm_priming = false;
++    pcm_set_feeding(ao, false);
++    MP_VERBOSE(ao, "primed: %s\n", why);
++    ao_prime_done(ao);
++}
++
++// Whether the renderer has enough to start, or takes no more.
++static const char *pcm_primed_reason(struct priv *p)
++{
++    if (@available(tvOS 14.5, iOS 14.5, macOS 11.3, *)) {
++        if (p->renderer.hasSufficientMediaDataForReliablePlaybackStart)
++            return "the renderer has enough";
++    }
++    return p->renderer.readyForMoreMediaData ? NULL : "the renderer is full";
++}
++
+ static void feed(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -1341,6 +1370,10 @@ static void feed(struct ao *ao)
+                                              cur_time_mp);
+     int request_sample_count = pcm_request_samples(ao, cur_time_av);
+     if (!request_sample_count) {
++        if (p->pcm_priming) {
++            pcm_prime_done(ao, "the read-ahead limit is reached");
++            return;
++        }
+         pcm_pause_feeding(ao, PCM_FULL_RETRY_NS);
+         return;
+     }
+@@ -1358,7 +1391,9 @@ static void feed(struct ao *ao)
+     int64_t out_time = avf_start_deadline(&p->start, end_time_av + time_delta,
+                                           cur_time_av, cur_time_mp);
+     int real_sample_count = ao_read_data(ao, data, request_sample_count, out_time, &eof, false, true);
+-    if (eof) {
++    p->pcm_eof = eof || (p->pcm_eof && !real_sample_count);
++    if (p->pcm_eof && !p->pcm_priming && !ao_is_playing(ao)) {
++        // The end has been heard.
+         pcm_set_feeding(ao, false);
+         ao_stop_streaming(ao);
+     } else if (real_sample_count < request_sample_count) {
+@@ -1367,6 +1402,8 @@ static void feed(struct ao *ao)
+         pcm_pause_feeding(ao, PCM_RETRY_NS);
+     }
+     if (real_sample_count == 0) {
++        if (eof && p->pcm_priming)
++            pcm_prime_done(ao, "the stream has ended");
+         goto finish;
+     }
+ 
+@@ -1415,6 +1452,11 @@ static void feed(struct ao *ao)
+     p->end_time_av = end_time_av + time_delta;
+     if (p->pcm_lookahead_ns)
+         p->pcm_credit_ns = MPMAX(0, p->pcm_credit_ns - time_delta);
++    if (p->pcm_priming) {
++        const char *reason = eof ? "the stream has ended" : pcm_primed_reason(p);
++        if (reason)
++            pcm_prime_done(ao, reason);
++    }
+ 
+     goto finish;
+ 
+@@ -1429,17 +1471,26 @@ static void feed(struct ao *ao)
+ 
+ // Starts the synchronizer now, or from its current time at a scheduled start.
+ // Before then it runs from earlier, so it reaches that time at the start.
+-static void pcm_run(struct ao *ao, int64_t start_at, bool cold)
++// cold: nothing is queued. primed: samples were queued since a flush.
++static void pcm_run(struct ao *ao, int64_t start_at, bool cold, bool primed)
+ {
+     struct priv *p = ao->priv;
+     end_scheduled_start(ao);
+-    if (start_at <= mp_time_ns()) {
+-        [p->synchronizer setRate:1];
+-        return;
+-    }
+     CMTime from = [p->synchronizer currentTime];
+     if (!CMTIME_IS_NUMERIC(from) || CMTimeCompare(from, kCMTimeZero) < 0)
+         from = kCMTimeZero;
++    int64_t now = mp_time_ns();
++    if (start_at <= now) {
++        if (primed) {
++            // Without a time the clock starts 80-130 ms later (seen on a Mac):
++            // the picture, which starts now, would run ahead and halt for it.
++            [p->synchronizer setRate:1 time:from
++                          atHostTime:host_time_for_mp_time(now)];
++        } else {
++            [p->synchronizer setRate:1];
++        }
++        return;
++    }
+     int64_t media = CMTimeGetNanoseconds(from);
+     if (cold)
+         p->end_time_av = media;
+@@ -1447,25 +1498,55 @@ static void pcm_run(struct ao *ao, int64_t start_at, bool cold)
+     begin_scheduled_start(ao, start_at, media, cold ? "cold" : "warm");
+ }
+ 
++// The clock is about to start: returns whether samples were read ahead for it.
++static bool pcm_end_prime(struct priv *p)
++{
++    bool primed = p->pcm_holds;
++    p->pcm_holds = p->pcm_priming = false;
++    return primed;
++}
++
+ static void pcm_start(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     int64_t start_at = ao->scheduled_start_ns;
+     void (^block)(void) = ^{
++        bool primed = pcm_end_prime(p);
++        if (!primed) {
++            p->end_time_av = -1;
++            p->pcm_credit_ns = p->pcm_lookahead_ns;
++        }
++        pcm_run(ao, start_at, !primed, primed);
++        pcm_set_feeding(ao, true);
++    };
++    if (dispatch_get_specific(&avfoundation_queue_key) == p)
++        block();
++    else
++        dispatch_sync(p->queue, block);
++}
++
++// Queues samples from where the stopped clock stands, for pcm_start().
++static int pcm_prime(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    void (^block)(void) = ^{
++        p->pcm_holds = p->pcm_priming = true;
+         p->end_time_av = -1;
+         p->pcm_credit_ns = p->pcm_lookahead_ns;
+-        pcm_run(ao, start_at, true);
+         pcm_set_feeding(ao, true);
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+         block();
+     else
+         dispatch_sync(p->queue, block);
++    return CONTROL_TRUE;
+ }
+ 
+ static void pcm_stop(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
++    pcm_end_prime(p);
++    p->pcm_eof = false;
+     pcm_set_feeding(ao, false);
+     [p->renderer flush];
+     [p->synchronizer setRate:0];
+@@ -1479,7 +1560,8 @@ static void pcm_set_pause(struct ao *ao, bool paused)
+     void (^block)(void) = ^{
+         pcm_set_feeding(ao, !paused);
+         if (!paused) {
+-            pcm_run(ao, start_at, false);
++            // Paused by the driver and then primed: after an underrun, say.
++            pcm_run(ao, start_at, false, pcm_end_prime(p));
+         } else if (p->start.at_ns > mp_time_ns()) {
+             // Paused before the start: stop where the queued samples begin,
+             // not where the synchronizer ran from.
+@@ -1703,9 +1785,12 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+         return CONTROL_OK;
+     }
+ 
++    if (cmd == AOCONTROL_PRIME)
++        return p->spdif ? CONTROL_UNKNOWN : pcm_prime(ao);
++
+     if (cmd == AOCONTROL_PREPARE_PAUSED) {
+         if (!p->spdif)
+-            return CONTROL_UNKNOWN; // PCM starts at a host time cold
++            return CONTROL_UNKNOWN; // PCM is primed before every start
+         __block int result = CONTROL_FALSE;
+         void (^prepare)(void) = ^{
+             result = avp_prepare_paused(ao);
+@@ -2074,6 +2159,7 @@ static int init(struct ao *ao)
+ 
+     // AVSampleBufferAudioRenderer read ahead aggressively
+     ao->device_buffer = ao->samplerate * 2;
++    ao->primes = true;
+ 
+     p->observer = [[AVObserver alloc] initWithAO:ao];
+     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+diff --git a/audio/out/ao_read_ahead.h b/audio/out/ao_read_ahead.h
+new file mode 100644
+--- /dev/null
++++ b/audio/out/ao_read_ahead.h
+@@ -0,0 +1,41 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++// Rules for pull AOs that queue audio in the device well ahead of its clock
++// (ao->primes). No locks, clocks or AO state, so that they can be tested alone.
++
++// When the last sample of a read is played. full_end_ns is for a read that got
++// all the samples it asked for.
++static inline int64_t ao_read_end_ns(int64_t full_end_ns, int requested,
++                                     int read, int samplerate)
++{
++    return full_end_ns - (int64_t)(requested - read) * 1000000000 / samplerate;
++}
++
++// Whether a short read leaves the device with nothing to play. An AO that reads
++// ahead still has what it read before, until end_ns. That holds at the stream's
++// end too: the rest is still to be heard.
++static inline bool ao_short_read_underruns(bool reads_ahead,
++                                           int64_t now_ns, int64_t end_ns)
++{
++    return !reads_ahead || now_ns >= end_ns;
++}
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -22,6 +22,7 @@
+ #include <assert.h>
+ 
+ #include "ao.h"
++#include "ao_read_ahead.h"
+ #include "internal.h"
+ #include "audio/aframe.h"
+ #include "audio/format.h"
+@@ -61,6 +62,13 @@ struct buffer_state {
+     bool paused;                // logically paused
+     bool hw_paused;             // driver->set_pause() was used successfully
+     bool preparing;             // paused, driver preparing its start; reads allowed
++    bool priming;               // driver holds samples, clock not started yet
++    bool primed;                // ...and has enough of them to start
++    int64_t primed_ns;          // how much it holds
++    struct mp_aframe **ahead;   // what priming read, to read it again
++    int num_ahead;
++    int ahead_pos;              // next of them to read
++    bool ahead_eof;             // the stream ends after them
+ 
+     // Opt-in device clock under lock; may freeze during preroll/stalls unlike
+     // predicted callback-end timestamps.
+@@ -120,6 +128,22 @@ struct mp_async_queue *ao_get_queue(struct ao *ao)
+     return p->queue;
+ }
+ 
++static void drop_ahead(struct buffer_state *p)
++{
++    for (int n = 0; n < p->num_ahead; n++)
++        talloc_free(p->ahead[n]);
++    p->num_ahead = p->ahead_pos = 0;
++    p->ahead_eof = false;
++}
++
++// Called while priming: p->pending can be read again.
++static void keep_ahead(struct buffer_state *p)
++{
++    MP_TARRAY_APPEND(p, p->ahead, p->num_ahead, mp_aframe_new_ref(p->pending));
++    p->ahead_pos = p->num_ahead;
++    p->ahead_eof = false;
++}
++
+ // Special behavior with data==NULL: caller uses p->pending.
+ static int read_buffer(struct ao *ao, void **data, int samples, bool *eof,
+                        bool pad_silence)
+@@ -128,19 +152,33 @@ static int read_buffer(struct ao *ao, void **data, int samples, bool *eof,
+     int pos = 0;
+     *eof = false;
+ 
+-    while (p->playing && (!p->paused || p->preparing) && pos < samples) {
++    while (((p->playing && (!p->paused || p->preparing)) || p->priming) &&
++           pos < samples)
++    {
+         if (!p->pending || !mp_aframe_get_size(p->pending)) {
+             TA_FREEP(&p->pending);
++            if (p->ahead_pos < p->num_ahead) {
++                p->pending = mp_aframe_new_ref(p->ahead[p->ahead_pos++]);
++                continue;
++            }
++            if (!p->priming)
++                drop_ahead(p);
+             struct mp_frame frame = mp_pin_out_read(p->input->pins[0]);
+-            if (!frame.type)
++            if (!frame.type) {
++                *eof |= p->ahead_eof;
+                 break; // we can't/don't want to block
++            }
+             if (frame.type != MP_FRAME_AUDIO) {
+-                if (frame.type == MP_FRAME_EOF)
++                if (frame.type == MP_FRAME_EOF) {
+                     *eof = true;
++                    p->ahead_eof = p->priming;
++                }
+                 mp_frame_unref(&frame);
+                 continue;
+             }
+             p->pending = frame.data;
++            if (p->priming)
++                keep_ahead(p);
+         }
+ 
+         if (!data)
+@@ -246,12 +284,18 @@ static int ao_read_data_locked(struct ao *ao, void **data, int samples,
+             p->device_delay_ns = device_clock_delay(p, now) +
+                 (int64_t)pos * MP_TIME_S_TO_NS(1) / ao->samplerate;
+             p->device_clock_time_ns = now;
++        } else if (p->priming) {
++            p->primed_ns += (int64_t)pos * MP_TIME_S_TO_NS(1) / ao->samplerate;
+         } else {
+-            p->end_time_ns = out_time_ns;
++            p->end_time_ns = ao_read_end_ns(out_time_ns, samples, pos,
++                                            ao->samplerate);
+         }
+     }
+ 
+-    if (!ao->device_clock && pos < samples && p->playing && !p->paused) {
++    if (!ao->device_clock && pos < samples && p->playing && !p->paused &&
++        !p->priming && ao_short_read_underruns(ao->primes, mp_time_ns(),
++                                               p->end_time_ns))
++    {
+         p->playing = false;
+         ao->wakeup_cb(ao->wakeup_ctx);
+         // For ao_drain().
+@@ -357,6 +401,14 @@ int ao_control(struct ao *ao, enum aocontrol cmd, void *arg)
+     return r;
+ }
+ 
++// Of what a pull AO without a device clock has read.
++static int64_t unplayed_ns(struct buffer_state *p)
++{
++    int64_t delay = p->paused && p->hw_paused
++        ? p->paused_delay_ns : p->end_time_ns - mp_time_ns();
++    return MPMAX(0, delay);
++}
++
+ double ao_get_delay(struct ao *ao)
+ {
+     struct buffer_state *p = ao->buffer_state;
+@@ -370,15 +422,17 @@ double ao_get_delay(struct ao *ao)
+         driver_delay = state.delay;
+     } else if (ao->device_clock) {
+         driver_delay = MP_TIME_NS_TO_S(device_clock_delay(p, mp_time_ns()));
++    } else if (p->priming) {
++        driver_delay = MP_TIME_NS_TO_S(p->primed_ns);
+     } else {
+-        int64_t delay = p->paused && p->hw_paused
+-            ? p->paused_delay_ns : p->end_time_ns - mp_time_ns();
+-        driver_delay = MP_TIME_NS_TO_S(MPMAX(0, delay));
++        driver_delay = MP_TIME_NS_TO_S(unplayed_ns(p));
+     }
+ 
+     int64_t pending = mp_async_queue_get_samples(p->queue);
+     if (p->pending)
+         pending += mp_aframe_get_size(p->pending);
++    for (int n = p->ahead_pos; n < p->num_ahead; n++)
++        pending += mp_aframe_get_size(p->ahead[n]);
+ 
+     mp_mutex_unlock(&p->lock);
+     return driver_delay + pending / (double)ao->samplerate;
+@@ -394,6 +448,7 @@ void ao_reset(struct ao *ao)
+     mp_mutex_lock(&p->lock);
+ 
+     TA_FREEP(&p->pending);
++    drop_ahead(p);
+     mp_async_queue_reset(p->queue);
+     mp_filter_reset(p->filter_root);
+     mp_async_queue_resume_reading(p->queue);
+@@ -413,6 +468,8 @@ void ao_reset(struct ao *ao)
+     p->recover_pause = false;
+     p->hw_paused = false;
+     p->preparing = false;
++    p->priming = false;
++    p->primed_ns = 0;
+     p->end_time_ns = 0;
+     p->start_at_ns = 0;
+     p->device_delay_ns = 0;
+@@ -428,6 +485,106 @@ void ao_reset(struct ao *ao)
+         ao_wakeup(ao);
+ }
+ 
++// Called locked, when the driver is about to start: what it read ahead plays
++// from at_ns.
++static void start_primed(struct buffer_state *p, int64_t at_ns)
++{
++    if (p->priming)
++        p->end_time_ns = at_ns + p->primed_ns;
++    p->priming = false;
++    p->primed_ns = 0;
++}
++
++// p->priming is set, not called locked: the driver calls ao_read_data().
++static void prime_driver(struct ao *ao)
++{
++    struct buffer_state *p = ao->buffer_state;
++    if (ao->driver->control(ao, AOCONTROL_PRIME, NULL) != CONTROL_TRUE) {
++        mp_mutex_lock(&p->lock);
++        p->priming = false;
++        mp_mutex_unlock(&p->lock);
++    }
++}
++
++// Before ao_start(): lets the driver read ahead with its clock stopped, once
++// there is audio to read, and returns whether it has enough to start without
++// running dry. Paused or not makes no difference. Always false if the driver
++// can't; a full queue is the measure then.
++bool ao_prime(struct ao *ao)
++{
++    struct buffer_state *p = ao->buffer_state;
++
++    mp_mutex_lock(&p->lock);
++    bool begin = ao->primes && !p->playing && !p->priming &&
++                 mp_async_queue_get_frames(p->queue);
++    // It ran dry, played to an end or was started with nothing to play, and
++    // its clock runs on.
++    bool dry = begin && (p->streaming || p->end_time_ns);
++    if (dry) {
++        p->streaming = false;
++        p->end_time_ns = 0;
++    }
++    mp_mutex_unlock(&p->lock);
++
++    if (dry)
++        ao->driver->reset(ao);
++
++    mp_mutex_lock(&p->lock);
++    if (begin) {
++        p->priming = true;
++        p->primed = false;
++        p->primed_ns = 0;
++        drop_ahead(p);
++        if (p->pending)
++            keep_ahead(p);
++    }
++    bool ready = p->priming && p->primed;
++    mp_mutex_unlock(&p->lock);
++
++    if (begin)
++        prime_driver(ao);
++    return ready;
++}
++
++// Samples get the gain as they are read. What the driver holds for a start is
++// read again when it changes, or the start would play with the old gain.
++void ao_prime_again(struct ao *ao)
++{
++    struct buffer_state *p = ao->buffer_state;
++    if (!ao->primes)
++        return;
++
++    mp_mutex_lock(&p->lock);
++    bool again = p->priming;
++    p->priming = false; // no reads until the driver has dropped its samples
++    mp_mutex_unlock(&p->lock);
++    if (!again)
++        return;
++
++    ao->driver->reset(ao);
++
++    mp_mutex_lock(&p->lock);
++    TA_FREEP(&p->pending);
++    p->ahead_pos = 0;
++    p->priming = true;
++    p->primed = false;
++    p->primed_ns = 0;
++    mp_mutex_unlock(&p->lock);
++
++    prime_driver(ao);
++}
++
++void ao_prime_done(struct ao *ao)
++{
++    struct buffer_state *p = ao->buffer_state;
++    mp_mutex_lock(&p->lock);
++    bool was = p->priming && !p->primed;
++    p->primed = true;
++    mp_mutex_unlock(&p->lock);
++    if (was)
++        ao->wakeup_cb(ao->wakeup_ctx);
++}
++
+ // Initiate playback. This moves from the stop/underrun state to actually
+ // playing (orthogonally taking the paused state into account). Plays all
+ // data in the queue, and goes into underrun state if no more data available.
+@@ -453,6 +610,7 @@ void ao_start_prepared(struct ao *ao, bool prepare)
+     if (!ao->driver->write && !p->paused && !p->streaming) {
+         p->streaming = true;
+         do_start = true;
++        start_primed(p, mp_time_ns());
+     } else if (prepare && !ao->driver->write && ao->driver->control &&
+                p->paused && !p->streaming && !p->preparing)
+     {
+@@ -522,8 +680,9 @@ void ao_set_paused_at(struct ao *ao, bool paused, bool eof, int64_t start_at_ns)
+     bool is_hw_paused;
+ 
+     // If we are going to pause on eof and ao is still playing,
+-    // be sure to drain the ao first for gapless.
+-    if (eof && paused && ao_is_playing(ao))
++    // be sure to drain the ao first for gapless. One that reads ahead keeps
++    // the rest over a pause, which would otherwise come seconds late.
++    if (eof && paused && !ao->primes && ao_is_playing(ao))
+         ao_drain(ao);
+ 
+     mp_mutex_lock(&p->lock);
+@@ -583,6 +742,8 @@ void ao_set_paused_at(struct ao *ao, bool paused, bool eof, int64_t start_at_ns)
+         // Nothing queued in the device yet: the queue plays from the start.
+         p->end_time_ns = start_at_ns;
+     }
++    if (do_change_state && !paused)
++        start_primed(p, MPMAX(now, start_at_ns));
+     p->paused = paused;
+     // An unpause ends a preparation; the driver's start() sees how far it got.
+     if (!paused)
+@@ -694,6 +855,7 @@ void ao_uninit(struct ao *ao)
+         talloc_free(p->filter_root);
+         talloc_free(p->queue);
+         talloc_free(p->pending);
++        drop_ahead(p);
+         talloc_free(p->convert_buffer);
+         talloc_free(p->temp_buf);
+ 
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -35,6 +35,10 @@ struct ao {
+     bool probing;               // true: quiet init failure
+     // Pull AO publishes actual device clock and drain state; set during init.
+     bool device_clock;
++    // Pull AO can read ahead with its clock stopped (AOCONTROL_PRIME). What it
++    // has read plays on by itself, so a short read isn't an underrun before
++    // that has played. Set during init.
++    bool primes;
+     // mp_time_ns() at which the unpause being applied starts, or 0 for now.
+     // Set by buffer.c before driver->start()/set_pause(); only for drivers
+     // that answer AOCONTROL_CAN_START_AT_HOST_TIME.
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -260,9 +260,11 @@ static void ao_chain_reset_state(struct ao_chain *ao_c)
+ {
+     ao_c->last_out_pts = MP_NOPTS_VALUE;
+     ao_c->out_eof = false;
++    ao_c->old_ao_end = 0;
+     ao_c->start_pts_known = false;
+     ao_c->start_pts = MP_NOPTS_VALUE;
+     ao_c->untimed_throttle = false;
++    ao_c->ao_underrun = false;
+     ao_c->underrun = false;
+     ao_c->delaying_audio_start = false;
+     ao_c->start_lag = 0;
+@@ -402,6 +404,38 @@ static void ao_chain_set_ao(struct ao_chain *ao_c, struct ao *ao)
+     mp_filter_wakeup(ao_c->ao_filter);
+ }
+ 
++// Whether an output that has to be replaced still plays what it holds, also
++// when paused in between. It wakes the core when it runs dry, so nothing blocks
++// in ao_drain(). A failed one never does, which the time limit is for.
++// Passthrough may stop short of its end, which only ao_drain() bounds.
++static bool old_ao_plays_out(struct MPContext *mpctx, struct ao *ao)
++{
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    bool own = ao_c->ao; // or the previous file's
++    bool paused = get_internal_paused(mpctx);
++
++    double end = ao_c->old_ao_end, now = mp_time_sec();
++    ao_c->old_ao_end = 0;
++    if (ao_needs_drain_before_gapless(ao) ||
++        (own ? ao_get_delay(ao) <= 0 : !ao_is_playing(ao) || paused))
++        return false;
++    if (!ao_is_playing(ao))
++        ao_start(ao);
++    if (paused)
++        return true;
++
++    if (!end)
++        end = now + ao_get_delay(ao) + 0.25;
++    if (now >= end) {
++        MP_WARN(mpctx, "The old audio output doesn't finish.\n");
++        ao_reset(ao);
++        return false;
++    }
++    ao_c->old_ao_end = end;
++    mp_set_timeout(mpctx, end - now);
++    return true;
++}
++
+ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+ {
+     struct MPOpts *opts = mpctx->opts;
+@@ -443,8 +477,9 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+     }
+ 
+     // Format change during syncing. Force playback start early, then wait.
+-    if (ao_c->ao_queue && mp_async_queue_get_frames(ao_c->ao_queue) &&
+-        mpctx->audio_status == STATUS_SYNCING)
++    // What the output has read ahead counts as well.
++    if (ao_c->ao_queue && mpctx->audio_status == STATUS_SYNCING &&
++        (mp_async_queue_get_frames(ao_c->ao_queue) || ao_get_delay(ao_c->ao) > 0))
+     {
+         mpctx->audio_status = STATUS_READY;
+         mp_wakeup_core(mpctx);
+@@ -456,6 +491,11 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+         return 0;
+     }
+ 
++    if (mpctx->ao && old_ao_plays_out(mpctx, mpctx->ao)) {
++        talloc_free(out_fmt);
++        return 0;
++    }
++
+     uninit_audio_out(mpctx);
+ 
+     int out_rate = mp_aframe_get_rate(out_fmt);
+@@ -961,6 +1001,14 @@ start:
+     mp_wakeup_core(mpctx);
+ }
+ 
++// The output says when it has enough to start, if it can. That comes long
++// before the queue is full, which stays the limit.
++static bool audio_can_start(struct MPContext *mpctx)
++{
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    return ao_prime(ao_c->ao) || mp_async_queue_is_full(ao_c->ao_queue);
++}
++
+ void fill_audio_out_buffers(struct MPContext *mpctx)
+ {
+     struct MPOpts *opts = mpctx->opts;
+@@ -1013,7 +1061,9 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+             mp_filter_wakeup(ao_c->ao_filter);
+         }
+ 
+-        if (ao_c->ao && mp_async_queue_is_full(ao_c->ao_queue)) {
++        if (ao_c->ao && (ok ? audio_can_start(mpctx)
++                            : mp_async_queue_is_full(ao_c->ao_queue)))
++        {
+             mpctx->audio_status = STATUS_READY;
+             mp_wakeup_core(mpctx);
+             MP_VERBOSE(mpctx, "audio ready\n");
+@@ -1047,7 +1097,7 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+             }
+ 
+             // Wait until buffers are filled before recovering underrun.
+-            if (ao_c->out_eof || mp_async_queue_is_full(ao_c->ao_queue)) {
++            if (ao_c->out_eof || audio_can_start(mpctx)) {
+                 MP_VERBOSE(mpctx, "restarting audio after underrun\n");
+                 ao_start(mpctx->ao_chain->ao);
+                 ao_c->ao_underrun = false;
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -193,6 +193,7 @@ struct ao_chain {
+     struct mp_filter *queue_filter;
+     struct mp_filter *ao_filter;
+     double ao_resume_time;
++    double old_ao_end; // when an output to be replaced has played out, or 0
+ 
+     bool out_eof;
+     double last_out_pts;
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -1563,8 +1563,21 @@ void idle_loop(struct MPContext *mpctx)
+ {
+     // ================= idle loop (STOP state) =========================
+     bool need_reinit = true;
++    // The last file's audio plays out first. The output wakes the core when it
++    // runs dry. The time bounds one that got stuck.
++    double end = mpctx->ao && ao_is_playing(mpctx->ao)
++        ? mp_time_sec() + ao_get_delay(mpctx->ao) + 0.25 : 0;
+     while (mpctx->opts->player_idle_mode && mpctx->stop_play == PT_STOP) {
+-        if (need_reinit) {
++        double left = end - mp_time_sec();
++        if (need_reinit && left > 0 && mpctx->ao && ao_is_playing(mpctx->ao) &&
++            !get_internal_paused(mpctx))
++        {
++            mp_set_timeout(mpctx, left);
++        } else if (need_reinit) {
++            // Or ao_drain() waits as long again. Passthrough may need that.
++            if (mpctx->ao && left <= 0 &&
++                !ao_needs_drain_before_gapless(mpctx->ao))
++                ao_reset(mpctx->ao);
+             uninit_audio_out(mpctx);
+             handle_force_window(mpctx, true);
+             mp_wakeup_core(mpctx);

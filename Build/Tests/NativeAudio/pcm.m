@@ -7,9 +7,11 @@
 #define MPMAX(a, b) ((a) > (b) ? (a) : (b))
 #define MPMIN(a, b) ((a) < (b) ? (a) : (b))
 #define MPCLAMP(x, low, high) MPMIN(MPMAX(x, low), high)
-#define MP_VERBOSE(...) ((void)0)
+#define MP_VERBOSE(ao, ...) ((void)snprintf(NULL, 0, __VA_ARGS__))
 #define MP_FATAL(...) ((void)0)
 #define MP_WARN(...) ((void)0)
+#define CONTROL_TRUE 1
+#define CONTROL_FALSE 0
 #include "ao_avfoundation_start.h"
 
 // Exercise the production mobile and desktop branches on the host. Only the
@@ -72,6 +74,9 @@ static int64_t mp_time_ns(void) { return now; }
 @property int requests;
 @property int flushes;
 @property int64_t samples;
+// Samples with which it has enough to start, and at which it takes no more.
+@property int64_t sufficient, capacity;
+@property(readonly) BOOL hasSufficientMediaDataForReliablePlaybackStart, readyForMoreMediaData;
 @property CMTime lastEnd;
 - (void)requestMediaDataWhenReadyOnQueue:(dispatch_queue_t)queue usingBlock:(dispatch_block_t)callback;
 - (void)stopRequestingMediaData;
@@ -79,6 +84,12 @@ static int64_t mp_time_ns(void) { return now; }
 - (void)flush;
 @end
 @implementation TestPCMRenderer
+- (BOOL)hasSufficientMediaDataForReliablePlaybackStart {
+    return self.samples >= self.sufficient;
+}
+- (BOOL)readyForMoreMediaData {
+    return self.samples < self.capacity;
+}
 - (void)requestMediaDataWhenReadyOnQueue:(dispatch_queue_t)queue usingBlock:(dispatch_block_t)callback {
     (void)queue;
     assert(dispatch_get_specific(&avfoundation_queue_key));
@@ -159,7 +170,7 @@ struct priv {
     CMAudioFormatDescriptionRef format_description;
     int64_t end_time_av, pcm_lookahead_ns, pcm_credit_ns, pcm_credit_time_ns;
     dispatch_source_t feed_timer;
-    bool feed_enabled;
+    bool feed_enabled, pcm_holds, pcm_priming, pcm_eof;
     double opt_max_lookahead;
     struct avf_scheduled_start start;
     uint64_t start_generation;
@@ -169,9 +180,9 @@ struct ao {
     struct priv *priv;
     int samplerate, sstride;
     double def_buffer;
-    int reads, stops, reloads;
+    int reads, stops, reloads, primed;
     int available;
-    bool eof;
+    bool eof, heard;
     int64_t read_samples, deadline;
     int64_t scheduled_start_ns;
 };
@@ -187,7 +198,9 @@ static int ao_read_data(struct ao *ao, void **data, int count, int64_t deadline,
     return actual;
 }
 static void ao_stop_streaming(struct ao *ao) { ao->stops++; }
+static bool ao_is_playing(struct ao *ao) { return !ao->heard; }
 static void ao_request_reload(struct ao *ao) { ao->reloads++; }
+static void ao_prime_done(struct ao *ao) { ao->primed++; }
 
 // Records a start; the production one also arms a diagnostic timer.
 static void begin_scheduled_start(struct ao *ao, int64_t at, int64_t media, const char *kind) {
@@ -216,6 +229,7 @@ static void setup(struct ao *ao, struct priv *p, double lookahead, double latenc
     p->queue = dispatch_queue_create("pcm-regression", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_set_specific(p->queue, &avfoundation_queue_key, p, NULL);
     p->renderer = [TestPCMRenderer new];
+    p->renderer.sufficient = p->renderer.capacity = INT64_MAX;
     p->synchronizer = [TestPCMSynchronizer new];
     p->synchronizer.observedTime = kCMTimeZero;
     AudioStreamBasicDescription asbd = {
@@ -367,12 +381,16 @@ static void test_short_reads_and_eof(void) {
         a.eof = true;
         tick(&a, PCM_RETRY_NS, kCMTimeZero);
         assert(a.read_samples == 3600 && p.renderer.samples == 3600);
+        // Read to the end isn't heard to the end.
+        assert(!a.stops && p.feed_enabled && timer_state(p.feed_timer)->delay == PCM_RETRY_NS);
+        a.heard = true;
+        tick(&a, PCM_RETRY_NS, kCMTimeZero);
         assert(a.stops == 1 && !p.feed_enabled && timer_state(p.feed_timer)->delay == -1);
         // A callback queued before EOF cannot pull again.
         dispatch_sync(p.queue, ^{
           feed(&a);
         });
-        assert(a.reads == 3);
+        assert(a.reads == 4);
         teardown(&a);
     }
 }
@@ -435,6 +453,111 @@ static void test_scheduled_start(void) {
     teardown(&a);
 }
 
+// AOCONTROL_PRIME: samples are queued with the clock stopped until there are
+// enough, and the start plays from the first of them.
+static void test_prime(void) {
+    __block struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 2, 48000);
+    p.synchronizer.observedTime = CMTimeMake(30, 1);
+    p.renderer.sufficient = 24000;
+    assert(pcm_prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    assert(a.primed == 1 && a.read_samples == 24000 && !p.synchronizer.rate);
+    assert(!p.feed_enabled && !a.stops);
+    // The start keeps what is queued, gives the clock a host time (a plain
+    // rate change starts it late) and feeds on from the last sample.
+    pcm_start(&a);
+    assert(p.synchronizer.scheduledStarts == 1 && p.synchronizer.rate == 1);
+    assert(p.end_time_av == MP_TIME_MS_TO_NS(30500) && !p.renderer.flushes);
+    pump(&a);
+    assert(p.end_time_av == MP_TIME_MS_TO_NS(30000) + p.pcm_lookahead_ns && a.primed == 1);
+    teardown(&a);
+
+    // A host-time start runs from the first queued sample.
+    setup(&a, &p, 2, 2, 48000);
+    p.synchronizer.observedTime = CMTimeMake(30, 1);
+    p.renderer.sufficient = 24000;
+    assert(pcm_prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    a.scheduled_start_ns = now + MP_TIME_MS_TO_NS(400);
+    pcm_start(&a);
+    assert(p.start.at_ns == a.scheduled_start_ns && p.start.media_ns == MP_TIME_MS_TO_NS(30000));
+    assert(p.end_time_av == MP_TIME_MS_TO_NS(30500));
+    teardown(&a);
+
+    // Without "enough" from the renderer, priming ends when it is full, at the
+    // read-ahead limit, or at the stream's end. A source that has nothing yet
+    // doesn't end it.
+    setup(&a, &p, 2, 2, 48000);
+    p.renderer.capacity = 9600;
+    assert(pcm_prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    assert(a.primed == 1 && a.read_samples == 9600);
+    teardown(&a);
+
+    setup(&a, &p, 2, 2, 48000);
+    assert(pcm_prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    assert(a.primed == 1 && p.end_time_av == p.pcm_lookahead_ns);
+    teardown(&a);
+
+    setup(&a, &p, 2, 2, 48000);
+    a.available = 1200;
+    assert(pcm_prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    assert(!a.primed && a.read_samples == 1200);
+    a.eof = true;
+    tick(&a, PCM_RETRY_NS, kCMTimeZero);
+    assert(a.primed == 1 && !a.stops); // not streaming yet
+    teardown(&a);
+
+    // A seek drops what was queued: the next start is cold.
+    setup(&a, &p, 2, 2, 48000);
+    p.renderer.sufficient = 24000;
+    assert(pcm_prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    dispatch_sync(p.queue, ^{
+      pcm_stop(&a);
+    });
+    assert(!p.pcm_holds && !p.pcm_priming && p.renderer.flushes == 1);
+    p.synchronizer.observedTime = CMTimeMake(60, 1);
+    pcm_start(&a);
+    pump(&a);
+    assert(p.end_time_av == MP_TIME_MS_TO_NS(60000) + p.pcm_lookahead_ns);
+    teardown(&a);
+}
+
+// The driver also pauses and unpauses a device that ran out before priming
+// began. Unpausing starts from what is primed and keeps feeding, and a
+// priming that hadn't finished no longer ends the feed.
+static void test_unpause_while_priming(void) {
+    for (int finished = 0; finished <= 1; finished++) {
+        __block struct ao a;
+        struct priv p;
+        setup(&a, &p, 2, 2, 48000);
+        pcm_start(&a);
+        pump(&a);
+        int64_t end = p.end_time_av;
+        p.synchronizer.observedTime = CMTimeMake(end, 1000000000);
+        pcm_set_pause(&a, true);
+        p.renderer.sufficient = p.renderer.samples + 24000;
+        a.available = finished ? 48000 : 1200;
+        assert(pcm_prime(&a) == CONTROL_TRUE);
+        pump(&a);
+        assert(a.primed == finished);
+        pcm_set_pause(&a, false);
+        assert(!p.pcm_holds && !p.pcm_priming && p.feed_enabled);
+        assert(p.synchronizer.scheduledStarts == 1 && p.synchronizer.rate == 1);
+        p.synchronizer.observedTime = CMTimeMake(end, 1000000000);
+        a.available = INT_MAX;
+        pump(&a);
+        assert(p.feed_enabled && a.primed == finished);
+        assert(p.end_time_av == end + p.pcm_lookahead_ns);
+        teardown(&a);
+    }
+}
+
 static void test_invalid_clock_and_remaining_capacity(void) {
     __block struct ao a;
     struct priv p;
@@ -461,7 +584,9 @@ int main(void) {
         test_pause_seek_and_teardown();
         test_invalid_clock_and_remaining_capacity();
         test_scheduled_start();
+        test_prime();
+        test_unpause_while_priming();
     }
-    printf("PCM feeder: 8 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
+    printf("PCM feeder: 10 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
     return 0;
 }

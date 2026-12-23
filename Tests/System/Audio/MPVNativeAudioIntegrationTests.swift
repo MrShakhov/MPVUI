@@ -7,8 +7,8 @@ import Testing
 
 /// Opens the real system audio route with playback muted. Run explicitly on a
 /// Mac or physical Apple device. Advancing clocks do not establish audibility.
-@Suite(.tags(.system), .serialized, .enabled(if:
-    ProcessInfo.processInfo.environment["MPVUI_RUN_NATIVE_AUDIO_TESTS"] == "1"
+@Suite(.tags(.system), .serialized, .enabled(
+    if: ProcessInfo.processInfo.environment["MPVUI_RUN_NATIVE_AUDIO_TESTS"] == "1"
 ))
 
 @MainActor
@@ -396,6 +396,258 @@ struct MPVNativeAudioIntegrationTests {
         #expect(start.duration(to: .now) < .seconds(14))
     }
 
+    @Test
+    func `PCM starts once the renderer has enough`() async throws {
+        let (audio, stream) = try heldPCM(at: 21.2)
+        defer {
+            stream.release()
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try await audio.load(#require(URL(string: "testaudio://stream")))
+
+        // The output's queue holds 2 s, and only 1.2 s have arrived.
+        try await audio.wait("PCM plays what has arrived", timeout: 5) { audio.number("time-pos") > 20.5 }
+        #expect(stream.isWaiting)
+
+        stream.release()
+        try await audio.wait("PCM goes on with new data", timeout: 5) { audio.number("time-pos") > 22 }
+    }
+
+    @Test
+    func `PCM the renderer still holds plays on without an underrun`() async throws {
+        let (audio, stream) = try heldPCM(at: 24)
+        defer {
+            stream.release()
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try await audio.load(#require(URL(string: "testaudio://stream")))
+
+        // The renderer keeps 2 s ahead, so it has asked for what comes after 24 s from about 22 s on.
+        try await audio.wait("PCM plays from the renderer", timeout: 8) { audio.number("time-pos") > 22.8 }
+        #expect(stream.isWaiting)
+        stream.release()
+        try await audio.wait("PCM goes on with new data", timeout: 5) { audio.number("time-pos") > 25 }
+        audio.drainEvents()
+        #expect(!audio.logs.contains("underrun"), "\(audio.logs)")
+    }
+
+    /// A stall in which the audio runs dry: "playing" without sound lets the picture run ahead of it.
+    @Test
+    func `sound returns as soon as buffering after a stall ends`() async throws {
+        // Delivered at one and a half times the playback speed: a full output queue takes over a second.
+        let stream = SyntheticCacheStream(length: 192_000 * 60, deliveryBytesPerSecond: 192_000 * 1.5)
+        stream.hold(at: 192_000 * 4)
+        let audio = try streamed(stream, options: ["cache-pause-wait": "1"], isRaw: true)
+        defer {
+            stream.release()
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try await audio.load(#require(URL(string: "testaudio://stream")))
+        try await audio.wait("audio runs dry") { audio.string("paused-for-cache") == "yes" && audio.number("time-pos") > 3 }
+        #expect(stream.isWaiting)
+        try await Task.sleep(for: .milliseconds(500))
+        let stopped = audio.number("time-pos")
+
+        stream.release()
+        try await audio.wait("buffering ends") { audio.string("paused-for-cache") == "no" }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(audio.number("time-pos") > stopped + 0.1)
+        try await audio.wait("audio goes on") { audio.number("time-pos") > stopped + 1.5 }
+        #expect(audio.string("paused-for-cache") == "no")
+    }
+
+    /// The renderer holds audio before a start, with the volume already in the samples.
+    @Test(arguments: [false, true])
+    func `mute while paused applies to all that plays next`(mutes: Bool) async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        // Gapless audio ends the file once all of it is queued.
+        let audio = try Session(options: ["gapless-audio": "no", "mute": mutes ? "no" : "yes", "volume": "100"])
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"), resume: false)
+        try audio.command(["seek", "2", "absolute+exact"])
+        try await audio.wait("the paused seek completes") { abs(audio.number("time-pos") - 2) < 0.05 && audio.string("seeking") == "no" }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect((mutes ? tap.queued.silent : tap.queued.audible) == 0)
+        #expect((mutes ? tap.queued.audible : tap.queued.silent) > 0)
+
+        try audio.set("mute", mutes ? "yes" : "no")
+        try audio.set("pause", "no")
+        try await audio.wait("audio plays") { audio.number("audio-pts") > 2.5 }
+        #expect((mutes ? tap.queued.audible : tap.queued.silent) == 0)
+        #expect((mutes ? tap.queued.silent : tap.queued.audible) > 0.5)
+        // Nothing is left out or repeated.
+        let rest = audio.number("duration") - 2
+        let flushes = tap.flushes.count
+        try await audio.wait("the output closes") { tap.flushes.count > flushes }
+        #expect(abs(tap.flushes[flushes].seconds - rest) < 0.05)
+    }
+
+    /// The output has read the end long before it is heard, up to 2 s for the longer ones.
+    @Test(arguments: [0.5, 1.6, 5])
+    func `the end of a file plays out after a paused seek`(beforeEnd: Double) async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        let audio = try Session()
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"), resume: false)
+        let rest = try await pausedSeek(audio, beforeEnd: beforeEnd)
+        try await Task.sleep(for: .milliseconds(300))
+
+        let flushes = tap.flushes.count
+        let start = ContinuousClock.now
+        try audio.set("pause", "no")
+        try await audio.wait("the output closes", timeout: 10) { tap.flushes.count > flushes }
+        #expect(start.duration(to: tap.flushes[flushes].time) > .seconds(rest - 0.05))
+        #expect(abs(tap.flushes[flushes].seconds - rest) < 0.05)
+        #expect(!audio.logs.contains("drain timeout"))
+    }
+
+    /// Gapless items share the output, which holds the end of one when the next is ready.
+    @Test(arguments: [1.6, 3])
+    func `an item plays out before the next one`(beforeEnd: Double) async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        let audio = try Session()
+        defer { audio.close() }
+        let media = try TestPaths.testMedia("audio-pcm-stereo.mka")
+        try await audio.load(media, resume: false)
+        let duration = audio.number("duration")
+        let rest = try await pausedSeek(audio, beforeEnd: beforeEnd)
+        try audio.command(["loadfile", media.path, "append"])
+        try await Task.sleep(for: .milliseconds(300))
+
+        let flushes = tap.flushes.count
+        let start = ContinuousClock.now
+        try audio.set("pause", "no")
+        try await audio.wait("the output closes", timeout: 15) { tap.flushes.count > flushes }
+        #expect(start.duration(to: tap.flushes[flushes].time) > .seconds(rest + duration - 0.05))
+        #expect(abs(tap.flushes[flushes].seconds - rest - duration) < 0.05)
+    }
+
+    /// Everything is queued by then, and the file stays open as it does while its video goes on.
+    @Test
+    func `a pause while the end plays takes effect at once and keeps the rest`() async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        let audio = try Session(options: ["keep-open": "yes", "keep-open-pause": "no"])
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"), resume: false)
+        let rest = try await pausedSeek(audio, beforeEnd: 3)
+        try await Task.sleep(for: .milliseconds(300))
+
+        let flushes = tap.flushes.count
+        var start = ContinuousClock.now
+        try audio.set("pause", "no")
+        try await audio.wait("the file ends") { audio.string("eof-reached") == "yes" }
+        try await Task.sleep(until: start + .milliseconds(500), clock: .continuous)
+        let pause = ContinuousClock.now
+        try audio.set("pause", "yes")
+        #expect(pause.duration(to: .now) < .milliseconds(300))
+        let played = start.duration(to: .now)
+        try await Task.sleep(for: .seconds(1))
+
+        start = .now
+        try audio.set("pause", "no")
+        // Now the file may end, which closes the output once it has played out.
+        try audio.set("keep-open", "no")
+        try await audio.wait("the output closes", timeout: 10) { tap.flushes.count > flushes }
+        #expect(played + start.duration(to: tap.flushes[flushes].time) > .seconds(rest - 0.05))
+    }
+
+    /// The file stays open, so that nothing but the end of the audio can stop the output.
+    @Test
+    func `the output plays all it holds when the audio ends`() async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        let audio = try Session(options: ["gapless-audio": "no", "keep-open": "yes", "keep-open-pause": "no"])
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"), resume: false)
+        let rest = try await pausedSeek(audio, beforeEnd: 3)
+
+        let flushes = tap.flushes.count
+        let start = ContinuousClock.now
+        try audio.set("pause", "no")
+        try await audio.wait("the file ends") { audio.string("eof-reached") == "yes" }
+        try await Task.sleep(until: start + .seconds(rest + 0.2), clock: .continuous)
+        #expect(tap.flushes.dropFirst(flushes).allSatisfy { start.duration(to: $0.time) > .seconds($0.seconds - 0.05) })
+    }
+
+    /// The next item's data stops before the output's queue is full. It comes at once, after the last item
+    /// has played out, or while the output plays the end of it.
+    @Test(arguments: [(0.5, 0), (0.5, 1), (3, 1.5)])
+    func `the next item starts once the renderer has enough`(rest: Double, delay: Double) async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        let stream = SyntheticCacheStream(length: 192_000 * 60)
+        stream.hold(at: delay == 0 ? 192_000 * 6 / 5 : 0)
+        let audio = try streamed(stream, options: ["cache-pause": "no"])
+        defer {
+            stream.release()
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"), resume: false)
+        _ = try await pausedSeek(audio, beforeEnd: rest)
+        try audio.command([
+            "loadfile",
+            "testaudio://stream",
+            "append",
+            "-1",
+            "demuxer=rawaudio,demuxer-rawaudio-format=s16le,demuxer-rawaudio-rate=48000,demuxer-rawaudio-channels=stereo",
+        ])
+        try await Task.sleep(for: .milliseconds(300))
+
+        let flushes = tap.flushes.count
+        let start = ContinuousClock.now
+        try audio.set("pause", "no")
+        try await audio.wait("the next item opens") { audio.string("path") == "testaudio://stream" && stream.isWaiting }
+        try await Task.sleep(for: .seconds(delay))
+        stream.hold(at: 192_000 * 6 / 5)
+        try await audio.wait("the next item plays", timeout: 5) { (0.5 ... 1.5).contains(audio.number("time-pos")) }
+        #expect(stream.isWaiting)
+        // Only what has been heard is dropped.
+        #expect(tap.flushes.dropFirst(flushes).allSatisfy { start.duration(to: $0.time) > .seconds($0.seconds - 0.05) })
+    }
+
+    /// The output's check about 100 ms after the host time also tells a start it had to wait for or
+    /// make again, which the clock's position alone doesn't show.
+    @Test(arguments: ["audio-ac3-5.1.mka", "audio-dts-multitrack.mkv"])
+    func `repeated starts at a host time begin on time`(media: String) async throws {
+        let audio = try Session(options: ["audio-spdif": "ac3,eac3"])
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia(media))
+        try await audio.wait("audio plays") { audio.number("audio-pts") > 1 }
+        let isPCM = !audio.string("audio-out-params/format").contains("spdif")
+
+        for start in 1 ... 8 {
+            try audio.set("pause", "yes")
+            try await audio.wait("pause \(start) takes effect") { audio.string("core-idle") == "yes" }
+            try await Task.sleep(for: .milliseconds(300))
+            audio.drainEvents()
+            audio.logs = ""
+
+            try audio.set("unpause-host-time", String(DispatchTime.now().uptimeNanoseconds + 200_000_000))
+            try audio.set("pause", "no")
+            try await audio.wait("the check of start \(start)", timeout: 3) { audio.logs.contains("host start check") }
+            // A late start is waited for and restarted after its check.
+            try await Task.sleep(for: .seconds(1))
+            audio.drainEvents()
+
+            let checks = audio.logs.split(separator: "\n").filter { $0.contains("host start") }
+            #expect(!audio.logs.contains(/missed|held up|started by itself|started again|still not started/), "\(checks)")
+            let offset = try #require(audio.logs.firstMatch(of: /host start check \(.*\): ([+-][0-9.]+) ms off/), "\(checks)")
+            #expect(try abs(#require(Double(offset.1))) < 20, "\(checks)")
+            if isPCM {
+                let queued = try #require(audio.logs.firstMatch(of: /host start check \(PCM\): ([0-9.-]+) ms queued/), "\(checks)")
+                #expect(try #require(Double(queued.1)) > 200, "\(checks)")
+            }
+        }
+    }
+
     @Test(arguments: [256, 768], MPVAudioConfiguration.DolbyDecoding.allCases)
     func `EAC3 bitrate supports playback and PCM processing`(bitrate: Int, policy: MPVAudioConfiguration.DolbyDecoding) async throws {
         let audio = try Session(options: MPVAudioConfiguration(dolbyDecoding: policy).mpvOptions)
@@ -491,5 +743,148 @@ struct MPVNativeAudioIntegrationTests {
         #expect(!compressed.logs.lowercased().contains("falling back to pcm"), "\(compressed.logs)")
     }
     #endif
+
+    /// Another format needs another output, which opens once the old one has played what it holds. Until then mpv goes
+    /// on, or the picture halts and a pause comes late.
+    @Test(arguments: [nil, 1, 2, 2.6, 3.5])
+    func `the old audio format plays out while playback goes on`(beforeChange: Double?) async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        let audio = try Session(options: stereoThenSurround())
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia("video-h264-long-gop.mp4"), resume: false)
+        if let beforeChange {
+            try audio.command(["seek", "\(4 - beforeChange)", "absolute+exact"])
+        }
+        try await Task.sleep(for: .seconds(1))
+        try await audio.wait("the seek completes") { audio.string("seeking") == "no" }
+
+        let flushes = tap.flushes.count
+        let start = audio.number("time-pos")
+        let unpause = ContinuousClock.now
+        try audio.set("pause", "no")
+        let halt = try await longestHalt(audio, from: start, until: 6)
+        #expect(halt < .milliseconds(400))
+        #expect(audio.string("audio-out-params/channel-count") == "6")
+        #expect(audio.number("audio-pts") > 5)
+        let closed = try #require(tap.flushes.dropFirst(flushes).first)
+        #expect(abs(closed.seconds - (beforeChange ?? 4)) < 0.05)
+        #expect(unpause.duration(to: closed.time) > .seconds((beforeChange ?? 4) - 0.05))
+    }
+
+    /// A failed output never runs dry. All that is left of the old format fits into mpv's queue here, or mpv wouldn't get
+    /// to the other one.
+    @Test(arguments: [false, true])
+    func `an output that takes no more audio doesn't hold up another format`(isNextFile: Bool) async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        let audio = try Session(options: isNextFile ? ["gapless-audio": "weak"] : stereoThenSurround())
+        defer { audio.close() }
+        if isNextFile {
+            try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"), resume: false)
+            _ = try await pausedSeek(audio, beforeEnd: 2.3)
+            try audio.command(["loadfile", TestPaths.testMedia("audio-pcm-5.1.mka").path, "append"])
+        } else {
+            try await audio.load(TestPaths.testMedia("video-h264-long-gop.mp4"), resume: false)
+            try audio.command(["seek", "1.7", "absolute+exact"])
+        }
+        try await Task.sleep(for: .seconds(1))
+        tap.stall()
+        try audio.set("pause", "no")
+
+        try await audio.wait("the other format plays", timeout: 12) {
+            audio.string("audio-out-params/channel-count") == "6" && audio.number("audio-pts") > (isNextFile ? 1 : 5)
+        }
+        #expect(audio.logs.contains("The old audio output doesn't finish."))
+    }
+
+    /// Also when the output has failed and never gets to the end.
+    @Test(arguments: [false, true])
+    func `commands are taken while the end of an audio file plays out`(isStalled: Bool) async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        let audio = try Session()
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia("audio-pcm-stereo.mka"), resume: false)
+        _ = try await pausedSeek(audio, beforeEnd: 2.3)
+        try await Task.sleep(for: .seconds(1))
+        if isStalled {
+            tap.stall()
+        }
+        try audio.set("pause", "no")
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        var longest = Duration.zero
+        while clock.now < start + .seconds(3) {
+            let call = clock.now
+            _ = audio.string("mpv-version")
+            longest = max(longest, clock.now - call)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(longest < .milliseconds(300))
+    }
+
+    /// Audio that changes its format at 4 s, for beside a video.
+    private func stereoThenSurround() throws -> [String: String] {
+        let parts = try [("audio-pcm-stereo.mka", 4), ("audio-pcm-5.1.mka", 6)].map { name, length in
+            let path = try TestPaths.testMedia(name).path
+            return "%\(path.utf8.count)%\(path),0,\(length)"
+        }
+        return ["gapless-audio": "weak", "vid": "auto", "audio-files": "edl\\://" + parts.joined(separator: ";")]
+    }
+
+    /// How long the position stands still from its first movement until it gets to the end.
+    private func longestHalt(_ audio: Session, from start: Double, until end: Double) async throws -> Duration {
+        try await audio.wait("the position moves") { audio.number("time-pos") > start + 0.05 }
+        let clock = ContinuousClock()
+        var last = (position: audio.number("time-pos"), since: clock.now)
+        let limit = clock.now + .seconds(end - start + 8)
+        var halt = Duration.zero
+        while last.position < end, clock.now < limit {
+            try await Task.sleep(for: .milliseconds(5))
+            let position = audio.number("time-pos")
+            halt = max(halt, clock.now - last.since)
+            if position != last.position {
+                last = (position, clock.now)
+            }
+        }
+        return halt
+    }
+
+    /// Raw audio at 192,000 bytes per second whose data stops at a position until the stream is released.
+    private func heldPCM(at seconds: Double) throws -> (Session, SyntheticCacheStream) {
+        let stream = SyntheticCacheStream(length: 192_000 * 60)
+        stream.hold(at: Int64(seconds * 10) * 19200)
+        return try (streamed(stream, options: ["cache-pause": "no", "start": "20"], isRaw: true), stream)
+    }
+
+    /// Returns the exact time left.
+    private func pausedSeek(_ audio: Session, beforeEnd rest: Double) async throws -> Double {
+        let target = audio.number("duration") - rest
+        try audio.command(["seek", String(target), "absolute+exact"])
+        try await audio.wait("the paused seek completes") {
+            abs(audio.number("time-pos") - target) < 0.05 && audio.string("seeking") == "no"
+        }
+        return audio.number("duration") - audio.number("time-pos")
+    }
+
+    /// A session that plays the stream as `testaudio://`.
+    private func streamed(_ stream: SyntheticCacheStream, options: [String: String], isRaw: Bool = false) throws -> Session {
+        var all = ["ao-avfoundation-max-lookahead": "2", "cache": "yes"]
+        if isRaw {
+            all["demuxer"] = "rawaudio"
+            all["demuxer-rawaudio-channels"] = "stereo"
+            all["demuxer-rawaudio-format"] = "s16le"
+            all["demuxer-rawaudio-rate"] = "48000"
+        }
+        let audio = try Session(options: all.merging(options) { _, new in new })
+        try audio.registerStream(
+            protocol: "testaudio",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SyntheticCacheStream.open
+        )
+        return audio
+    }
 }
 #endif

@@ -1409,6 +1409,38 @@
           "sha256": "94bd3751456f6c111af1bc31c9cfbde546892d7b06d04761db38a5c2144f824b"
         },
         {
+          "id": "0046-paused-audio-has-not-ended",
+          "path": "Build/Patches/mpv/0046-paused-audio-has-not-ended.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "2b06fe398b880f4dd461a2944d71337103fdbcbb26d0dcd3cb0b8ce908fdb512"
+        },
+        {
+          "id": "0047-avfoundation-pcm-queued-before-start",
+          "path": "Build/Patches/mpv/0047-avfoundation-pcm-queued-before-start.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "42b134885cd99a504e144ad6dc239d6f518cda4aa108699bc77485ccf09c6cc1"
+        },
+        {
+          "id": "0048-range-join-wakes-the-reader",
+          "path": "Build/Patches/mpv/0048-range-join-wakes-the-reader.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "dd2d9dfdf77a9c5ac2f66bc885b422c4fe1749bd1552a95019278b864c5f30ca"
+        },
+        {
+          "id": "0049-cache-level-counts-queued-audio",
+          "path": "Build/Patches/mpv/0049-cache-level-counts-queued-audio.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "0d15d580551529ef6c0000cbecb78e3c954e755541961b3100faa10490672d7a"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
