@@ -58,6 +58,14 @@ final class NativeAudioSession {
         mpv_terminate_destroy(h)
     }
 
+    func registerStream(
+        protocol name: String,
+        userData: UnsafeMutableRawPointer,
+        open: mpv_stream_cb_open_ro_fn
+    ) throws {
+        try #require(mpv_stream_cb_add_ro(handle, name, userData, open) >= 0)
+    }
+
     func set(_ name: String, _ value: String) throws {
         try #require(mpv_set_property_string(handle, name, value) >= 0)
     }

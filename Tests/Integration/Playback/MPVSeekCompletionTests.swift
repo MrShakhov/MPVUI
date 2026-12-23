@@ -200,4 +200,27 @@ struct MPVSeekCompletionTests {
             try await player.seekAndWait(to: .seconds(1))
         }
     }
+
+    /// Once the rest of the file fits in the output's queue, nothing is left to decode. While paused it is
+    /// still to be heard, so the file hasn't ended.
+    @Test
+    func `a paused seek just before the end of an audio file waits for play`() async throws {
+        let session = try NativePlaybackSession(options: ["audio": "auto", "audio-buffer": "1", "keep-open": "no"])
+        defer { session.close() }
+        try session.command(["loadfile", TestPaths.testMedia("audio-pcm-stereo.mka").path])
+        try await eventually("audio is loaded") { session.property("time-pos")?.doubleValue == 0 }
+        let duration = try #require(session.property("duration")?.doubleValue)
+
+        try session.command(["seek", String(duration - 0.5), "absolute+exact"])
+        try await eventually("the seek completes") {
+            abs((session.property("time-pos")?.doubleValue ?? 0) - (duration - 0.5)) < 0.05
+                && session.property("seeking")?.boolValue == false
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(session.consumeEndFileStatus() == nil)
+        #expect(session.property("idle-active")?.boolValue == false)
+
+        try session.command(["set", "pause", "no"])
+        try await eventually("the file ends once it plays") { session.consumeEndFileStatus() == 0 }
+    }
 }

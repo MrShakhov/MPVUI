@@ -1,0 +1,28 @@
+Subject: [PATCH] player: audio queued while paused hasn't ended
+
+With gapless-audio, on by default, audio is reported at its end once the last
+of it is queued, and the output drains by itself. A paused output drains
+nothing. A paused seek close enough to the end of an audio file for the rest to
+fit in the buffer, 2 s with ao_avfoundation, thus ended the file at once. While
+paused, wait for what is queued. A seek past the end queues nothing and still
+ends the file.
+
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -1065,9 +1065,13 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+ 
+     if (mpctx->audio_status == STATUS_DRAINING) {
+         // Wait for queued audio. Gapless signals EOF immediately and drains
+-        // asynchronously; finite epochs must finish before next file.
++        // asynchronously; finite epochs must finish before next file. While
++        // paused nothing drains: what is queued is still to be played.
++        bool held = ao_c->ao && get_internal_paused(mpctx) &&
++                    ao_get_delay(ao_c->ao) > 0;
+         if (!ao_c->ao || !ao_is_playing(ao_c->ao) ||
+-            (opts->gapless_audio && !ao_needs_drain_before_gapless(ao_c->ao)))
++            (opts->gapless_audio && !held &&
++             !ao_needs_drain_before_gapless(ao_c->ao)))
+         {
+             MP_VERBOSE(mpctx, "audio EOF reached\n");
+             mpctx->audio_status = STATUS_EOF;

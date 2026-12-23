@@ -90,8 +90,12 @@ def main():
             "static bool pcm_init_feeding(",
             "static void pcm_uninit_feeding(",
             "static int pcm_request_samples(",
+            "static void pcm_prime_done(",
+            "static const char *pcm_primed_reason(",
             "static void feed(struct ao *ao)\n{",
+            "static bool pcm_end_prime(",
             "static void pcm_start(",
+            "static int pcm_prime(",
             "static void pcm_stop(",
             "static void pcm_set_pause(",
         ]
@@ -139,7 +143,7 @@ def main():
             subprocess.run([str(executable)], env=dict(env, ASAN_OPTIONS="detect_leaks=0", UBSAN_OPTIONS="halt_on_error=1"), check=True)
         publish_evidence(
             summary={
-                "tests": {"framework": "native", "count": 21, "outcome": "passed", "issues": 0},
+                "tests": {"framework": "native", "count": 25, "outcome": "passed", "issues": 0},
                 "nativeAudio": {
                     "sanitizers": ["address", "undefined"],
                     "implementationSHA256": hashlib.sha256(implementation.encode()).hexdigest(),
@@ -157,6 +161,8 @@ def main():
                         "PCM partial reads, source starvation and EOF",
                         "PCM pause, resume, seek and timer teardown",
                         "PCM invalid time and fractional queue capacity",
+                        "PCM queued before the clock starts",
+                        "PCM unpaused while queued before the clock starts",
                     ],
                     "scope": "Production functions with simulated Apple clock/status inputs, including mobile and desktop PCM branches. Does not measure audible output or Atmos.",
                 },
