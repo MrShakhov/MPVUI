@@ -1473,6 +1473,14 @@
           "sha256": "a5b1537412b69f7d3f62533b0e456f62174779f33ad1c02614753771d692d29f"
         },
         {
+          "id": "0054-passthrough-prepares-before-its-start",
+          "path": "Build/Patches/mpv/0054-passthrough-prepares-before-its-start.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "6e2429cf38c9286b456accb244fe0d4e71f833656b881a1c1f62d680370dc7a0"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

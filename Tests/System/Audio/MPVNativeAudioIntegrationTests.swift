@@ -343,6 +343,143 @@ struct MPVNativeAudioIntegrationTests {
         #expect(!audio.logs.contains("underrun"), "\(audio.logs)")
     }
 
+    /// A new player item starts its clock 0.3-0.5 s after it is asked to, so the picture has to wait for it. Moving
+    /// on and halting for it is what this guards against.
+    @Test(arguments: [false, true])
+    func `playback starts once passthrough can`(hasPicture: Bool) async throws {
+        let audio = try Session(options: atmos(hasPicture: hasPicture))
+        defer { audio.close() }
+
+        for position in [0.0, 5] {
+            audio.logs = ""
+            if position == 0 {
+                try await audio.load(atmosFile(hasPicture: hasPicture))
+            } else {
+                try audio.command(["seek", "\(position)", "absolute+exact"])
+            }
+            try await audio.wait("a restart at \(position) s") { audio.logs.contains("playback restart complete") }
+            let halt = try await longestHalt(audio, from: position, until: position + 1.5)
+            #expect(halt < .milliseconds(150))
+
+            let lines = audio.logs.split(separator: "\n").map(String.init)
+            let prepared = try #require(lines.firstIndex { $0.contains("passthrough preroll finished") }, "\(audio.logs)")
+            let started = try #require(lines.firstIndex { $0.contains("playback restart complete") }, "\(audio.logs)")
+            #expect(prepared < started)
+            #expect(!audio.logs.contains(/did not engage|falling back/), "\(audio.logs)")
+            try await expectSoundWithPicture(audio, from: position)
+        }
+    }
+
+    /// A group gives all its devices one time to start at, however soon it is.
+    @Test(arguments: [10, 500])
+    func `passthrough starts at the host time it is given`(milliseconds: UInt64) async throws {
+        let audio = try Session(options: atmos(hasPicture: false).merging(["audio-prepare-paused": "yes"]) { $1 })
+        defer { audio.close() }
+        try await audio.load(atmosFile(hasPicture: false), resume: false)
+        try audio.command(["seek", "5", "absolute+exact"])
+        try await audio.wait("the seek completes") {
+            audio.logs.contains("passthrough preroll finished") && audio.string("seeking") == "no"
+        }
+
+        audio.logs = ""
+        try audio.set("unpause-host-time", "\(DispatchTime.now().uptimeNanoseconds + milliseconds * 1_000_000)")
+        try audio.set("pause", "no")
+        try await audio.wait("the check of the start") { audio.logs.contains("host start check") }
+        #expect(!audio.logs.contains("not used"), "\(audio.logs)")
+        let scheduled = try #require(audio.logs.firstMatch(of: /host start \(passthrough.*\): ([0-9.]+) ms from now/))
+        #expect(try #require(Double(scheduled.1)) <= Double(milliseconds))
+        if milliseconds > 100 {
+            try expectStartOnTime(audio)
+        }
+        try await audio.wait("the sound moves") { audio.number("audio-pts") > 6 }
+    }
+
+    /// The start follows as soon as the seek completes, as in a group whose other devices were ready before.
+    @Test(arguments: [10, 300, 500], [false, true])
+    func `passthrough that is ready starts on time from a slow source`(
+        milliseconds: UInt64,
+        pausesDuringSeek: Bool
+    ) async throws {
+        // Two and a half times the 768 kbit/s of the audio.
+        let stream = try SyntheticCacheStream(
+            contents: Data(contentsOf: TestPaths.testMedia("audio-eac3-atmos-flag.mka")),
+            deliveryBytesPerSecond: 240_000
+        )
+        let audio = try streamed(stream, options: atmos(hasPicture: false).merging(["audio-prepare-paused": "yes"]) { $1 })
+        defer {
+            stream.release()
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try await audio.load(#require(URL(string: "testaudio://stream")), resume: pausesDuringSeek)
+        if pausesDuringSeek {
+            try await audio.wait("playback") { audio.number("time-pos") > 0.5 }
+        }
+        audio.logs = ""
+        try audio.command(["seek", "14", "absolute+exact"])
+        if pausesDuringSeek {
+            try await audio.wait("the player prepares") { audio.logs.contains("passthrough preroll: preparing") }
+            try audio.set("pause", "yes")
+        }
+        try await audio.wait("the seek completes") {
+            audio.logs.contains("passthrough preroll finished") && audio.string("seeking") == "no"
+        }
+
+        try audio.set("unpause-host-time", "\(DispatchTime.now().uptimeNanoseconds + milliseconds * 1_000_000)")
+        try audio.set("pause", "no")
+        try await audio.wait("the sound moves") { audio.number("audio-pts") > 15 }
+        try expectStartOnTime(audio)
+    }
+
+    /// The time limits on a preparation are for a player that is stuck, not for a slow source.
+    @Test(arguments: [
+        // 0.6 s of 768 kbit/s audio, less than the player needs to start.
+        60000,
+        // 1.4 s, enough to begin its preroll and too little to finish it.
+        130_000
+    ])
+    func `passthrough waits for a slow source`(bytes: Int64) async throws {
+        let stream = try SyntheticCacheStream(contents: Data(contentsOf: TestPaths.testMedia("audio-eac3-atmos-flag.mka")))
+        stream.hold(at: bytes)
+        let audio = try Session(options: ["audio-spdif": "eac3-joc", "cache": "yes", "cache-pause": "no"])
+        defer {
+            stream.release()
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try audio.registerStream(
+            protocol: "slowatmos",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SyntheticCacheStream.open
+        )
+        try await audio.load(#require(URL(string: "slowatmos://audio")))
+        try await audio.wait("the player prepares") { audio.logs.contains("passthrough preroll: preparing") }
+        try await Task.sleep(for: .seconds(6))
+        #expect(stream.isWaiting)
+
+        stream.release()
+        try await audio.wait("passthrough plays") { audio.number("audio-pts") > 2 }
+        #expect(audio.string("audio-out-params/format") == "spdif-eac3")
+    }
+
+    /// There is nothing to prepare then, so nothing to wait for.
+    @Test
+    func `a seek past the end of passthrough audio completes`() async throws {
+        let picture = try Session(options: atmos(hasPicture: true, audioLength: 5))
+        defer { picture.close() }
+        try await picture.load(atmosFile(hasPicture: true))
+        try await picture.wait("playback") { picture.number("time-pos") > 0.5 }
+        try picture.command(["seek", "8", "absolute+exact"])
+        try await picture.wait("the picture goes on") { picture.number("time-pos") > 8.5 }
+
+        let audio = try Session(options: atmos(hasPicture: false))
+        defer { audio.close() }
+        try await audio.load(atmosFile(hasPicture: false))
+        try await audio.wait("playback") { audio.number("time-pos") > 0.5 }
+        try audio.command(["seek", "100", "absolute-percent+exact"])
+        try await audio.wait("the file ends") { audio.eof }
+    }
+
     /// A stall in which the audio runs dry: "playing" without sound lets the picture run ahead of it.
     @Test
     func `sound returns as soon as buffering after a stall ends`() async throws {
@@ -1016,6 +1153,34 @@ struct MPVNativeAudioIntegrationTests {
             abs(audio.number("time-pos") - target) < 0.05 && audio.string("seeking") == "no"
         }
         return audio.number("duration") - audio.number("time-pos")
+    }
+
+    /// Audio that carries the Atmos flag, on its own or beside a video.
+    private func atmos(hasPicture: Bool, audioLength: Int? = nil) throws -> [String: String] {
+        guard hasPicture else { return ["audio-spdif": "eac3-joc"] }
+
+        let path = try TestPaths.testMedia("audio-eac3-atmos-flag.mka").path
+        return [
+            "audio-spdif": "eac3-joc",
+            "vid": "auto",
+            "audio-files": audioLength.map { "edl\\://%\(path.utf8.count)%\(path),0,\($0)" } ?? path
+        ]
+    }
+
+    private func atmosFile(hasPicture: Bool) throws -> URL {
+        try TestPaths.testMedia(hasPicture ? "video-h264-long-gop.mp4" : "audio-eac3-atmos-flag.mka")
+    }
+
+    private func expectStartOnTime(_ audio: Session) throws {
+        #expect(!audio.logs.contains(/missed|held up|started by itself|started again|falling back/), "\(audio.logs)")
+        let check = /host start check \(passthrough.*\): ([+-][0-9.]+) ms off/
+        let offset = try #require(audio.logs.firstMatch(of: check), "\(audio.logs)")
+        #expect(try abs(#require(Double(offset.1))) < 20)
+    }
+
+    private func expectSoundWithPicture(_ audio: Session, from position: Double) async throws {
+        try await audio.wait("the sound moves") { audio.number("audio-pts") > position + 1.5 }
+        #expect(abs(audio.number("time-pos") - audio.number("audio-pts")) < 0.1)
     }
 
     /// A session that plays the stream as `testaudio://`.

@@ -22,16 +22,17 @@ class AVFoundationPassthroughPrerollTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="mpvui-preroll-") as directory:
             work = Path(directory)
             env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(work.parent))
-            self.run_checked(
-                [
-                    "git",
-                    "apply",
-                    "--include=audio/out/ao_avfoundation_preroll.h",
-                    str(ROOT / "Build/Patches/mpv/0037-avfoundation-start-at-host-time.patch"),
-                ],
-                cwd=work,
-                env=env,
-            )
+            for patch in ("0037-avfoundation-start-at-host-time", "0054-passthrough-prepares-before-its-start"):
+                self.run_checked(
+                    [
+                        "git",
+                        "apply",
+                        "--include=audio/out/ao_avfoundation_preroll.h",
+                        str(ROOT / f"Build/Patches/mpv/{patch}.patch"),
+                    ],
+                    cwd=work,
+                    env=env,
+                )
             binary = work / "passthrough_preroll"
             self.run_checked(
                 [
@@ -49,7 +50,7 @@ class AVFoundationPassthroughPrerollTests(unittest.TestCase):
                 ],
             )
             result = self.run_checked([str(binary)])
-            self.assertIn("prepared, parked, unprimed, interrupted, failed and restarted passed", result.stdout)
+            self.assertIn("prepared, parked, slow, interrupted, failed and restarted passed", result.stdout)
 
 
 if __name__ == "__main__":

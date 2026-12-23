@@ -200,7 +200,7 @@ static int ao_read_data(struct ao *ao, void **data, int count, int64_t deadline,
 static void ao_stop_streaming(struct ao *ao) { ao->stops++; }
 static bool ao_is_playing(struct ao *ao) { return !ao->heard; }
 static void ao_request_reload(struct ao *ao) { ao->reloads++; }
-static void ao_prime_done(struct ao *ao) { ao->primed++; }
+static void ao_prime_done(struct ao *ao, bool at_host_time) { ao->primed += at_host_time; }
 
 // Records a start; the production one also arms a diagnostic timer.
 static void begin_scheduled_start(struct ao *ao, int64_t at, int64_t media, const char *kind) {
