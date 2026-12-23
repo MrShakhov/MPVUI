@@ -32,7 +32,7 @@ struct MPVEngineActivityTests {
         _ = await engine.lifecycleSnapshot()
 
         engine.queue.sync {
-            // Opt-in takes one snapshot, but idle and paused players never poll.
+            // Opt-in takes one snapshot, but an idle player, or a paused one that has drawn its frame, never polls.
             #expect(engine.diagnosticsTimer == nil)
             #expect(engine.lifecycleDiagnostics.engineActivity.diagnosticsSnapshots == 1)
             engine.isFileLoaded = true
@@ -55,6 +55,40 @@ struct MPVEngineActivityTests {
 
             engine.refreshPlaybackDiagnostics()
             #expect(engine.lifecycleDiagnostics.engineActivity == before)
+        }
+    }
+
+    @Test
+    func `a paused player polls only until its first frame has been drawn`() async throws {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        let handle = try #require(mpv_create())
+
+        defer {
+            engine.queue.sync {
+                engine.diagnosticsTimer?.cancel()
+                engine.diagnosticsTimer = nil
+                engine.handle = nil
+            }
+
+            mpv_destroy(handle)
+        }
+
+        engine.queue.sync {
+            engine.handle = handle
+            engine.isDiagnosticsEnabled = true
+            engine.isFileLoaded = true
+            engine.isIdle = false
+            engine.isPaused = true
+            engine.playbackRequestIsActive = true
+            engine.isAwaitingRenderPasses = true
+            engine.startDiagnosticsTimer()
+            #expect(engine.diagnosticsTimer != nil)
+        }
+
+        try await eventually("the timer takes one more snapshot and stops") {
+            engine.queue.sync {
+                engine.diagnosticsTimer == nil && engine.lifecycleDiagnostics.engineActivity.diagnosticsSnapshots == 1
+            }
         }
     }
 
