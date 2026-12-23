@@ -51,7 +51,9 @@ just release -- --tag X.Y.Z
 
 Replace `X.Y.Z` with the intended version. This builds every native target, runs consumer tests, and creates a local publication bundle. `artifacts.publicationBundle` identifies the bundle. Pass `--offline` or `--fresh` after `--` to use cached inputs or rebuild outputs. To validate an existing complete build without recompiling it, add `--candidate /path/to/candidate`.
 
-Publication uses explicit steps. `--step publish` uploads a bundle, `--step adopt` records a published release in the lock files, and `--step package` creates the package release for a tagged checkout. `--step check` confirms that the committed manifest matches the adopted release.
+Publication uses explicit steps. `--step publish` runs the consumer tests on a bundle and uploads it, `--step adopt` records a published release in the lock files, and `--step package` creates the package release for a tagged checkout. `--step check` confirms that the committed manifest matches the adopted release.
+
+After a failed upload, run `--step publish` again. It continues the same draft and reuses the passed tests unless the bundle, commit, or tools changed.
 
 ## Android libraries
 

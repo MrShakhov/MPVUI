@@ -32,6 +32,12 @@ struct ConsumerTests {
         "keystore.properties"
     ]
 
+    /// Bounds a download of about 200 MB, so a blocked resolution fails instead of waiting for hours.
+    static let resolveTimeout: TimeInterval = 30 * 60
+
+    /// Keeps Xcode's package resolution out of the keychain, like `Runner.swiftPackage`.
+    static let xcodeWithoutKeychain = ["-packageAuthorizationProvider", "netrc"]
+
     let graph: BuildGraph
 
     static func copyExample(_ source: URL, to destination: URL) throws {
@@ -176,7 +182,7 @@ struct ConsumerTests {
         try put(manifest, stage.appendingPathComponent("Package.swift"))
         try Generator.evaluate(Data(manifest.utf8), runner: graph.runner)
 
-        let evaluated = try graph.runner.run("/usr/bin/swift", ["package", "--package-path", stage.path, "dump-package"])
+        let evaluated = try graph.runner.swiftPackage("package", ["--package-path", stage.path, "dump-package"])
 
         try require(
             evaluated.contains(remote ? index.products.first { $0.target == "Libmpv-GPL" }!.url : relativePath(
@@ -196,9 +202,10 @@ struct ConsumerTests {
         let stage = try stagePackage([:], index: index, key: UUID().uuidString, remote: true)
 
         // Both workspace and SwiftPM download cache start empty; maintainer caches cannot hide a bad URL.
-        try graph.runner.run(
-            "/usr/bin/swift",
-            ["package", "--package-path", stage.path, "--cache-path", stage.appendingPathComponent(".swiftpm-cache").path, "resolve"]
+        try graph.runner.swiftPackage(
+            "package",
+            ["--package-path", stage.path, "--cache-path", stage.appendingPathComponent(".swiftpm-cache").path, "resolve"],
+            timeout: Self.resolveTimeout
         )
 
         _ = try wrapperChecks(stage)
@@ -287,9 +294,12 @@ struct ConsumerTests {
         try Self.validateConsoleSession(properties as? [String: Any] ?? [:], user: NSUserName())
 
         // The runner keeps the display awake for AVFoundation readback.
-        try graph.runner.run("python3", [stage.appendingPathComponent("Build/Tests/run_swift_tests.py").path])
+        try graph.runner.run(
+            "python3",
+            [stage.appendingPathComponent("Build/Tests/run_swift_tests.py").path, Runner.withoutKeychain]
+        )
         checks.append("macos-swift-tests")
-        try graph.runner.run("/usr/bin/swift", ["build", "--package-path", stage.path, "-c", "release"])
+        try graph.runner.swiftPackage("build", ["--package-path", stage.path, "-c", "release"])
         checks.append("macos-release-package")
 
         let devices = try simulators()
@@ -336,7 +346,7 @@ struct ConsumerTests {
 
             try graph.runner.run(
                 "/usr/bin/caffeinate",
-                ["-disu", "/usr/bin/xcodebuild"] + testTarget + [
+                ["-disu", "/usr/bin/xcodebuild"] + Self.xcodeWithoutKeychain + testTarget + [
                     "-parallel-testing-enabled",
                     "NO",
                     "-destination",
@@ -362,7 +372,7 @@ struct ConsumerTests {
             ] {
                 try graph.runner.run(
                     "/usr/bin/xcodebuild",
-                    [
+                    Self.xcodeWithoutKeychain + [
                         "-project",
                         project.path,
                         "-scheme",
@@ -395,7 +405,7 @@ struct ConsumerTests {
 
             try graph.runner.run(
                 "/usr/bin/xcodebuild",
-                [
+                Self.xcodeWithoutKeychain + [
                     "-project",
                     project.path,
                     "-scheme",

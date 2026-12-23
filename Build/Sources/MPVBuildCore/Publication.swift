@@ -1,64 +1,54 @@
 import Foundation
 
 /// The upload state machine is independent of candidate validation, so interruptions can be tested without a release service.
+/// Each write answers with the object it made. A lookup right after a write can miss it, so none follows one.
 struct ArtifactPublication {
 
-    let release: () throws -> [String: Any]?
-    let create: () throws -> Void
-    let upload: (URL) throws -> Void
-    let download: ([String: Any], URL) throws -> Void
-    let publish: () throws -> Void
+    let find: () throws -> [String: Any]?
+    let create: () throws -> [String: Any]
+    let upload: (URL, _ release: [String: Any]) throws -> [String: Any]
+    let download: (_ asset: [String: Any], URL) throws -> Void
+    let publish: (_ release: [String: Any]) throws -> [String: Any]
 
     func run(bundle: URL, expected: [String], marker: String, verification: URL) throws {
-        if try release() == nil {
-            try create()
+        let release = try find() ?? create()
+        let isDraft = release["draft"] as? Bool == true
+
+        try require(
+            (release["body"] as? String)?.components(separatedBy: .newlines).contains(marker) == true,
+            "Existing release is not an owned matching candidate"
+        )
+
+        guard let assets = release["assets"] as? [[String: Any]] else { throw BuildError("Missing asset inventory") }
+
+        var existing: [String: [String: Any]] = [:]
+
+        for asset in assets {
+            guard let name = asset["name"] as? String else { throw BuildError("Missing asset name") }
+
+            try require(existing[name] == nil && expected.contains(name), "Duplicate or unexpected published asset")
+            existing[name] = asset
         }
-
-        guard var current = try release() else { throw BuildError("Draft release was not created") }
-
-        func inventory(_ value: [String: Any]) throws -> [String: [String: Any]] {
-            try require(
-                (value["body"] as? String)?.components(separatedBy: "\n").contains(marker) == true,
-                "Existing release is not an owned matching candidate"
-            )
-
-            guard let assets = value["assets"] as? [[String: Any]] else { throw BuildError("Missing asset inventory") }
-
-            var result: [String: [String: Any]] = [:]
-
-            for asset in assets {
-                guard let name = asset["name"] as? String else { throw BuildError("Missing asset name") }
-
-                try require(result[name] == nil && expected.contains(name), "Duplicate or unexpected published asset")
-                result[name] = asset
-            }
-
-            return result
-        }
-
-        var existing = try inventory(current)
 
         for name in expected {
             let file = try contained(bundle, name)
+            let asset: [String: Any]
 
-            if existing[name] == nil {
-                try require(current["draft"] as? Bool == true, "Published release is incomplete; refusing to mutate it")
-                try upload(file)
-                guard let refreshed = try release() else { throw BuildError("Draft disappeared") }
-
-                current = refreshed
-                existing = try inventory(current)
+            if let present = existing[name] {
+                asset = present
+            } else {
+                try require(isDraft, "Published release is incomplete; refusing to mutate it")
+                asset = try upload(file, release)
+                try require(asset["name"] as? String == name, "Uploaded asset missing: \(name)")
             }
-
-            guard let asset = existing[name] else { throw BuildError("Uploaded asset missing: \(name)") }
 
             let downloaded = verification.appendingPathComponent("verify-" + name)
             try download(asset, downloaded)
             try require(digest(downloaded) == digest(file), "Existing/uploaded asset differs; refusing overwrite: \(name)")
         }
 
-        if current["draft"] as? Bool == true {
-            try publish()
+        if isDraft {
+            try require(publish(release)["draft"] as? Bool == false, "Release is still a draft")
         }
     }
 }
@@ -303,6 +293,105 @@ struct ReleaseManager {
         try gh(["api", "-H", "Accept: application/octet-stream", "repos/\(repository)/releases/assets/\(id)"], output: destination)
     }
 
+    /// Sends a GitHub API request whose answer is one object.
+    func object(_ args: [String]) throws -> [String: Any] {
+        let json = try gh(["api"] + args)
+
+        guard let value = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        else { throw BuildError("Invalid GitHub API response") }
+
+        return value
+    }
+
+    func identity(_ release: [String: Any]) throws -> Int {
+        guard let id = release["id"] as? Int else { throw BuildError("Missing GitHub release identity") }
+
+        return id
+    }
+
+    /// Connects the upload state machine to GitHub. A draft is addressed by its ID, since lookups by tag can miss it.
+    func publication(of tag: String, notes: String, target: @escaping () throws -> String) -> ArtifactPublication {
+        ArtifactPublication(
+            find: { try release(tag) },
+            create: {
+                try object([
+                    "--method",
+                    "POST",
+                    "repos/\(repository)/releases",
+                    "--raw-field",
+                    "tag_name=" + tag,
+                    "--raw-field",
+                    "target_commitish=" + target(),
+                    "--raw-field",
+                    "name=" + tag,
+                    "--raw-field",
+                    "body=" + notes,
+                    "--field",
+                    "draft=true",
+                ])
+            },
+            upload: { file, release in
+                // The upload address ends with a URI template for its query.
+                guard let template = release["upload_url"] as? String,
+                      let address = template.components(separatedBy: "{").first,
+                      var components = URLComponents(string: address)
+                else { throw BuildError("Missing GitHub upload address") }
+
+                components.queryItems = [URLQueryItem(name: "name", value: file.lastPathComponent)]
+
+                return try object([
+                    "--method",
+                    "POST",
+                    components.string!,
+                    "--header",
+                    "Content-Type: application/" + (file.pathExtension == "zip" ? "zip" : "json"),
+                    "--input",
+                    file.path,
+                ])
+            },
+            download: { asset, destination in try download(asset, destination: destination) },
+            publish: { release in
+                try object(["--method", "PATCH", "repos/\(repository)/releases/\(identity(release))", "--field", "draft=false"])
+            }
+        )
+    }
+
+    /// Identifies everything a consumer validation of a bundle depends on.
+    func validationKey(_ bundle: URL, sourceCommit: String, tests: String, toolchain: [String: String]) throws -> String {
+        struct Identity: Encodable {
+
+            let bundle: [String: String]
+            let sourceCommit: String
+            let implementation: [String: String]
+            let tests: String
+            let toolchain: [String: String]
+            let system: String
+        }
+
+        return try fingerprint(Identity(
+            bundle: tree(bundle),
+            sourceCommit: sourceCommit,
+            implementation: tree(graph.codeRoot),
+            tests: tests,
+            toolchain: toolchain,
+            system: ProcessInfo.processInfo.operatingSystemVersionString
+        ))
+    }
+
+    /// Validates a bundle once, so retrying a failed upload doesn't repeat the consumer tests.
+    /// Only a validation that passed with the same key before and after it is recorded.
+    func validateOnce(_ name: String, key: () throws -> String, validate: () throws -> URL) throws {
+        let expected = try key()
+
+        _ = try graph.store.node(stage: "test-results", name: "publication-" + name, key: expected) { output in
+            let receipt = try validate()
+            try require(key() == expected, "Bundle, source, or toolchain changed during validation")
+            try fm.copyItem(at: receipt, to: output.appendingPathComponent("receipt.json"))
+
+            return ["consumer-tests"]
+        }
+    }
+
     func publishArtifacts(_ bundle: URL) throws {
         let index = try read(ArtifactIndex.self, bundle.appendingPathComponent("Artifacts.lock.json"))
         try Generator.validate(index, native: graph.native, release: true)
@@ -356,59 +445,40 @@ struct ReleaseManager {
             "Publication requires a clean source checkout"
         )
 
-        // Revalidate the exact bytes and consumers before publication, including cached candidates.
-        _ = try ConsumerTests(graph: graph).run(bundle)
+        // Validate the exact bytes and consumers before publication, including cached candidates.
+        let consumers = ConsumerTests(graph: graph)
+
+        try validateOnce(index.releaseID, key: {
+            try validationKey(
+                bundle,
+                sourceCommit: graph.runner.run("git", ["rev-parse", "HEAD"], cwd: graph.root),
+                tests: consumers.testKey(index, nativeOnly: false),
+                toolchain: graph.runner.doctor(graph.native.apple.toolchain)
+            )
+        }, validate: { try consumers.run(bundle) })
 
         let lock = try FileLock(graph.store.path("locks/publish-\(index.releaseID).lock"))
         defer { withExtendedLifetime(lock) {} }
 
-        let publication = ArtifactPublication(
-            release: { try release(index.releaseID) },
-            create: {
-                let notes = graph.runner.logs.appendingPathComponent("artifact-release-notes.md")
+        let marker = "MPVBuild build inputs: " + index.nativeInputFingerprint
 
-                try put(
-                    "MPVBuild build inputs: " + index
-                        .nativeInputFingerprint +
-                        "\n\nImmutable build artifacts and verification records. Package adoption is a separate step.\n",
-                    notes
-                )
-
-                // A separate artifact repository does not contain the package repository's source commit.
-                // Its artifact tag identifies stored assets; the release record retains the actual build repository/commit.
-                let target = repository == sourceRepository ? releaseRecord.sourceCommit : try gh([
-                    "api",
-                    "repos/\(repository)",
-                    "--jq",
-                    ".default_branch"
-                ])
-
-                try gh([
-                    "release",
-                    "create",
-                    index.releaseID,
-                    "--repo",
-                    repository,
-                    "--draft",
-                    "--target",
-                    target,
-                    "--title",
-                    index.releaseID,
-                    "--notes-file",
-                    notes.path
-                ])
-            },
-            upload: { file in _ = try gh(["release", "upload", index.releaseID, file.path, "--repo", repository]) },
-            download: { asset, destination in try download(asset, destination: destination) },
-            publish: { _ = try gh(["release", "edit", index.releaseID, "--repo", repository, "--draft=false"]) }
-        )
+        let publication = publication(
+            of: index.releaseID,
+            notes: marker + "\n\nImmutable build artifacts and verification records. Package adoption is a separate step.\n"
+        ) {
+            // A separate artifact repository does not contain the package repository's source commit.
+            // Its artifact tag identifies stored assets; the release record retains the actual build repository/commit.
+            try repository == sourceRepository
+                ? releaseRecord.sourceCommit
+                : gh(["api", "repos/\(repository)", "--jq", ".default_branch"])
+        }
 
         let expected = Self.publishedFiles(index)
 
         try publication.run(
             bundle: bundle,
             expected: expected,
-            marker: "MPVBuild build inputs: " + index.nativeInputFingerprint,
+            marker: marker,
             verification: graph.runner.logs
         )
 
