@@ -206,8 +206,11 @@ package extension MPVSession {
 
         let passes = (videoOutput == .metal || videoOutput == .gpu) ? getNode("vo-passes")?.mapValue : nil
         result.freshRenderPasses = MPVPlaybackDiagnosticsParser.renderPasses(passes?["fresh"])
-        isAwaitingRenderPasses = hasPlaybackStarted && result.freshRenderPasses?.isEmpty == true
-            && getInt64("video-out-params/w") != nil
+        isAwaitingRenderPasses = MPVPlaybackDiagnosticsParser.isAwaitingRenderPasses(
+            result.freshRenderPasses,
+            hasPlaybackStarted: hasPlaybackStarted,
+            hasVideoOutput: getInt64("video-out-params/w") != nil
+        )
         result.redrawRenderPasses = MPVPlaybackDiagnosticsParser.renderPasses(passes?["redraw"])
 
         result.nativeOutputStatistics = videoOutput == .sampleBuffer
