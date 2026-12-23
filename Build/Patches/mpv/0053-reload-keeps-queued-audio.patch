@@ -1,0 +1,53 @@
+Subject: [PATCH] player: refill a reloaded audio output from what was heard
+
+Reloading an output (a route change, a flush by the system, a failure, the
+ao-reload command) dropped the audio it had queued and went on from the
+demuxer's read head. With 4 s queued that meant 4 s of silence, or the end of
+the file near its end. Only the fallback from passthrough to PCM went back.
+Every reload does now when it drops more than the A/V sync can hide.
+
+A reload during a seek repeats that seek. A relative one, or a step of several
+frames, moved from its own target then and went twice as far. It is repeated as
+an absolute seek to where it went.
+
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -888,11 +888,13 @@ void reload_audio_output(struct MPContext *mpctx)
+                            ao_get_name(mpctx->ao));
+         }
+     }
+-    // Native compressed output may have already read several seconds ahead,
+-    // including demux EOF. Refill the new PCM decoder from the audible position,
+-    // not the demuxer's read head. Queue before retiring the old audio clock and
+-    // preserve any user seek that is already pending.
+-    if (pcm_fallback && mpctx->demuxer && mpctx->demuxer->seekable)
++    // The output may have read several seconds ahead, including demux EOF. That
++    // is lost with it, so refill the new one from the audible position, not the
++    // demuxer's read head. Queue before retiring the old audio clock and
++    // preserve any user seek that is already pending. A short gap is left to
++    // the A/V sync, as in reinit_audio_filters().
++    if ((pcm_fallback || ao_get_delay(mpctx->ao) >= 0.2) &&
++        mpctx->demuxer && mpctx->demuxer->seekable)
+         issue_refresh_seek(mpctx, MPSEEK_EXACT);
+     ao_reset(mpctx->ao);
+     uninit_audio_out(mpctx);
+diff --git a/player/misc.c b/player/misc.c
+--- a/player/misc.c
++++ b/player/misc.c
+@@ -168,6 +168,15 @@ void issue_refresh_seek(struct MPContext *mpctx, enum seek_precision min_prec)
+     // repeat currently ongoing seeks
+     if (mpctx->current_seek.type) {
+         mpctx->seek = mpctx->current_seek;
++        // Go where it went. Its own offset would be added to that again.
++        // Stepping back one frame has none.
++        bool step = mpctx->seek.type == MPSEEK_FRAMESTEP;
++        if ((step && mpctx->seek.amount != -1) || mpctx->seek.type == MPSEEK_RELATIVE) {
++            mpctx->seek.type = MPSEEK_ABSOLUTE;
++            mpctx->seek.amount = mpctx->last_seek_pts;
++            mpctx->seek.exact = step ? MPSEEK_VERY_EXACT
++                                     : MPMAX(mpctx->seek.exact, min_prec);
++        }
+         mp_wakeup_core(mpctx);
+         return;
+     }

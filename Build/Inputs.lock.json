@@ -1441,6 +1441,38 @@
           "sha256": "0d15d580551529ef6c0000cbecb78e3c954e755541961b3100faa10490672d7a"
         },
         {
+          "id": "0050-avfoundation-renderer-failure",
+          "path": "Build/Patches/mpv/0050-avfoundation-renderer-failure.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "44e338e640ce9af3499b2ea8ed35abfd7a251c16cc2ad2c5ba6d92b06bc16648"
+        },
+        {
+          "id": "0051-decoded-dolby-dialnorm",
+          "path": "Build/Patches/mpv/0051-decoded-dolby-dialnorm.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "8dac607ea50b2e215f068ebd9fedba8e08563a5caaf30f21afd78fb9116a2dd6"
+        },
+        {
+          "id": "0052-passthrough-only-for-atmos",
+          "path": "Build/Patches/mpv/0052-passthrough-only-for-atmos.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "790be3a710a5dc587675b4b60f83eaff64909b2f915866f8a99e0e93bdc6d71f"
+        },
+        {
+          "id": "0053-reload-keeps-queued-audio",
+          "path": "Build/Patches/mpv/0053-reload-keeps-queued-audio.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "a5b1537412b69f7d3f62533b0e456f62174779f33ad1c02614753771d692d29f"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
