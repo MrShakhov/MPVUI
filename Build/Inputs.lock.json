@@ -1497,6 +1497,14 @@
           "sha256": "3327aff2640ff3be98a1c4b6c38a47850ece69020b3cf172c5016c9fbba49679"
         },
         {
+          "id": "0057-new-output-keeps-host-start",
+          "path": "Build/Patches/mpv/0057-new-output-keeps-host-start.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "bf43ff10ffdab3ad9a4942427f104503b3d29d0ab673a6844ac6da47335d1203"
+        },
+        {
           "id": "0059-pcm-credit-across-pauses",
           "path": "Build/Patches/mpv/0059-pcm-credit-across-pauses.patch",
           "platforms": [

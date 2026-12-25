@@ -394,6 +394,82 @@ struct MPVNativeAudioIntegrationTests {
         try await audio.wait("the sound moves") { audio.number("audio-pts") > 6 }
     }
 
+    #if os(macOS)
+    /// A route change replaces the output just before a group starts.
+    @Test(arguments: ["passthrough", "PCM"])
+    func `an output opened before a start at a host time keeps that time`(output: String) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        var options = try atmos(hasPicture: true).merging(screen.options) { $1 }
+        options["audio-prepare-paused"] = "yes"
+        if output == "PCM" {
+            options["audio-spdif"] = ""
+        }
+        let audio = try Session(options: options)
+        defer { audio.close() }
+        try await audio.load(atmosFile(hasPicture: true), resume: false)
+        try await audio.wait("the file is ready") { audio.logs.contains("playback restart complete") }
+        audio.logs = ""
+        try audio.command(["seek", "2", "absolute+exact"])
+        try await audio.wait("the seek completes") {
+            audio.logs.contains("playback restart complete") && audio.string("seeking") == "no"
+        }
+
+        audio.logs = ""
+        let clock = ContinuousClock()
+        let start = clock.now + .milliseconds(2500)
+        try audio.set("unpause-host-time", "\(DispatchTime.now().uptimeNanoseconds + 2_500_000_000)")
+        try audio.set("pause", "no")
+        try await Task.sleep(for: .milliseconds(100))
+        try audio.command(["ao-reload"])
+        try await Task.sleep(for: .milliseconds(200))
+
+        let position = 2.0
+        while clock.now < start - .milliseconds(50) {
+            audio.drainEvents()
+            try #require(abs(audio.number("time-pos") - position) < 0.05, "\(audio.logs)")
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await audio.wait("the start") { audio.number("audio-pts") > position + 1 }
+        let expected = position + (clock.now - start) / .seconds(1)
+        #expect(abs(audio.number("audio-pts") - expected) < 0.1, "\(audio.logs)")
+        #expect(abs(audio.number("time-pos") - expected) < 0.1, "\(audio.logs)")
+
+        let last = try #require(audio.logs.range(of: "playback restart complete", options: .backwards), "\(audio.logs)")
+        let after = audio.logs[last.upperBound...]
+        #expect(!after.contains(/not used|missed|held up|started by itself|started again|falling back/), "\(audio.logs)")
+        let offset = try #require(after.firstMatch(of: /host start check \(.*?\): ([+-][0-9.]+) ms off/), "\(audio.logs)")
+        #expect(try abs(#require(Double(offset.1))) < 20)
+    }
+
+    /// The wait that is left isn't sound that is still to play.
+    @Test(arguments: ["ao-reload", "seek 2 absolute+exact"])
+    func `a pause before a start at a host time keeps the position`(change: String) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        var options = try atmos(hasPicture: true).merging(screen.options) { $1 }
+        options["audio-spdif"] = ""
+        let audio = try Session(options: options)
+        defer { audio.close() }
+        try await audio.load(atmosFile(hasPicture: true), resume: false)
+        try audio.command(["seek", "2", "absolute+exact"])
+        try await audio.wait("the seek completes") {
+            audio.logs.contains("playback restart complete") && audio.string("seeking") == "no" && audio.number("time-pos") > 1.9
+        }
+
+        try audio.set("unpause-host-time", "\(DispatchTime.now().uptimeNanoseconds + 2_500_000_000)")
+        try audio.set("pause", "no")
+        try await Task.sleep(for: .milliseconds(100))
+        audio.logs = ""
+        try audio.command(change.split(separator: " ").map(String.init))
+        try await audio.wait("the output is ready again") { audio.logs.contains("playback restart complete") }
+        try await Task.sleep(for: .milliseconds(200))
+        try audio.set("pause", "yes")
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(abs(audio.number("audio-pts") - 2) < 0.1, "\(audio.logs)")
+    }
+    #endif
+
     /// The start follows as soon as the seek completes, as in a group whose other devices were ready before.
     @Test(arguments: [10, 300, 500], [false, true])
     func `passthrough that is ready starts on time from a slow source`(
