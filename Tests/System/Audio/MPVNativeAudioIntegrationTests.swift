@@ -538,6 +538,41 @@ struct MPVNativeAudioIntegrationTests {
         #expect(audio.string("audio-out-params/format") == "spdif-eac3")
     }
 
+    /// The output holds the rest of the track soon after a restart near its end. The video is 2 s longer.
+    @Test(arguments: [0.0, 5])
+    func `the picture follows passthrough that plays its last seconds`(position: Double) async throws {
+        let audio = try Session(options: atmos(hasPicture: true, audioLength: 10).merging(["start": "\(position)"]) { $1 })
+        defer { audio.close() }
+        try await audio.load(atmosFile(hasPicture: true))
+        try await audio.wait("the output holds the rest") { audio.logs.contains("audio draining") }
+        try await audio.wait("the sound moves") { audio.number("audio-pts") > position + 1.5 }
+        var ahead: [Double] = []
+        for _ in 0 ..< 40 {
+            try await Task.sleep(for: .milliseconds(25))
+            ahead.append(audio.number("time-pos") - audio.number("audio-pts"))
+        }
+        #expect(abs(ahead.sorted()[20]) < 0.05, "\(ahead)")
+
+        let halt = try await longestHalt(audio, from: position + 2, until: 11.8)
+        #expect(halt < .milliseconds(150))
+    }
+
+    /// An output that opens with much of a track still to read doesn't know its length, and AVPlayer's clock then stops short
+    /// of the end.
+    @Test
+    func `the picture goes on where passthrough of an unknown length ends`() async throws {
+        let part = try atmosFile(hasPicture: true).path
+        let video = FileManager.default.temporaryDirectory.appending(path: "\(UUID()).edl")
+        try "# mpv EDL v0\n\(part)\n\(part)\n".write(to: video, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: video) }
+        let audio = try Session(options: atmos(hasPicture: true, audioLength: 18))
+        defer { audio.close() }
+        try await audio.load(video)
+        let halt = try await longestHalt(audio, from: 12.5, until: 20)
+        #expect(audio.logs.contains("bounded compressed EOF tail"), "\(audio.logs)")
+        #expect(halt < .milliseconds(150))
+    }
+
     /// There is nothing to prepare then, so nothing to wait for.
     @Test
     func `a seek past the end of passthrough audio completes`() async throws {
@@ -1101,6 +1136,7 @@ struct MPVNativeAudioIntegrationTests {
         var halt = Duration.zero
         while last.position < end, clock.now < limit {
             try await Task.sleep(for: .milliseconds(5))
+            audio.drainEvents()
             let position = audio.number("time-pos")
             halt = max(halt, clock.now - last.since)
             if position != last.position {

@@ -1505,6 +1505,14 @@
           "sha256": "bf43ff10ffdab3ad9a4942427f104503b3d29d0ab673a6844ac6da47335d1203"
         },
         {
+          "id": "0058-time-video-to-draining-audio",
+          "path": "Build/Patches/mpv/0058-time-video-to-draining-audio.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "ae42a8aaf5368cd1bded618854dc218d419932a3fe101cfb7ac4a7d6b0c6b256"
+        },
+        {
           "id": "0059-pcm-credit-across-pauses",
           "path": "Build/Patches/mpv/0059-pcm-credit-across-pauses.patch",
           "platforms": [
