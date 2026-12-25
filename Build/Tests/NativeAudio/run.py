@@ -93,7 +93,6 @@ def main():
             "static int pcm_request_samples(",
             "static void pcm_prime_done(",
             "static const char *pcm_primed_reason(",
-            "static void pcm_check_clock(",
             "static void feed(struct ao *ao)\n{",
             "static bool pcm_end_prime(",
             "static void pcm_start(",
@@ -145,7 +144,7 @@ def main():
             subprocess.run([str(executable)], env=dict(env, ASAN_OPTIONS="detect_leaks=0", UBSAN_OPTIONS="halt_on_error=1"), check=True)
         publish_evidence(
             summary={
-                "tests": {"framework": "native", "count": 29, "outcome": "passed", "issues": 0},
+                "tests": {"framework": "native", "count": 33, "outcome": "passed", "issues": 0},
                 "nativeAudio": {
                     "sanitizers": ["address", "undefined"],
                     "implementationSHA256": hashlib.sha256(implementation.encode()).hexdigest(),
@@ -163,7 +162,9 @@ def main():
                         "PCM partial reads, source starvation and EOF",
                         "PCM pause, resume, seek and timer teardown",
                         "PCM read-ahead across repeated pauses",
-                        "PCM warning when the queue runs dry",
+                        "PCM whole reads whatever holds them back",
+                        "PCM reads from a source that is running empty",
+                        "PCM limit smaller than one read",
                         "PCM invalid time and fractional queue capacity",
                         "PCM queued before the clock starts",
                         "PCM unpaused while queued before the clock starts",

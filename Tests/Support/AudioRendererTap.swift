@@ -19,6 +19,7 @@ final class AudioRendererTap: @unchecked Sendable {
     private let lock = NSLock()
     private var audible = 0.0
     private var silent = 0.0
+    private var short = 0
     private var dropped: [(time: ContinuousClock.Instant, seconds: Double)] = []
     private var restore: [() -> Void] = []
     private var latest: AVSampleBufferAudioRenderer?
@@ -29,6 +30,11 @@ final class AudioRendererTap: @unchecked Sendable {
     /// Seconds of audio with sound and without any, queued since the last flush.
     var queued: (audible: Double, silent: Double) {
         lock.withLock { (audible, silent) }
+    }
+
+    /// Buffers of less than 0.1 s, since the start.
+    var shortBuffers: Int {
+        lock.withLock { short }
     }
 
     /// When queued audio was dropped, played or not, and how much of it there was.
@@ -105,6 +111,9 @@ final class AudioRendererTap: @unchecked Sendable {
         lock.withLock {
             latest = renderer
             latestEnd = samples.presentationTimeStamp + samples.duration
+            if samples.duration.seconds < 0.0999 {
+                short += 1
+            }
             if bytes.contains(where: { $0 != 0 }) {
                 audible += samples.duration.seconds
             } else {
