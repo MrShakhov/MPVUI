@@ -86,6 +86,7 @@ def main():
             "static void pcm_request_media_data(",
             "static void pcm_cancel_pending_feed(",
             "static void pcm_pause_feeding(",
+            "static void pcm_refill_credit(",
             "static void pcm_set_feeding(",
             "static bool pcm_init_feeding(",
             "static void pcm_uninit_feeding(",
@@ -143,7 +144,7 @@ def main():
             subprocess.run([str(executable)], env=dict(env, ASAN_OPTIONS="detect_leaks=0", UBSAN_OPTIONS="halt_on_error=1"), check=True)
         publish_evidence(
             summary={
-                "tests": {"framework": "native", "count": 25, "outcome": "passed", "issues": 0},
+                "tests": {"framework": "native", "count": 35, "outcome": "passed", "issues": 0},
                 "nativeAudio": {
                     "sanitizers": ["address", "undefined"],
                     "implementationSHA256": hashlib.sha256(implementation.encode()).hexdigest(),
@@ -160,6 +161,11 @@ def main():
                         "PCM sustained playback with device-clock drift",
                         "PCM partial reads, source starvation and EOF",
                         "PCM pause, resume, seek and timer teardown",
+                        "PCM read-ahead across repeated pauses",
+                        "PCM whole reads whatever holds them back",
+                        "PCM clock that reads early once",
+                        "PCM reads from a source that is running empty",
+                        "PCM limit smaller than one read",
                         "PCM invalid time and fractional queue capacity",
                         "PCM queued before the clock starts",
                         "PCM unpaused while queued before the clock starts",

@@ -118,6 +118,35 @@ struct MPVPCMFeedingIntegrationTests {
         #expect(abs(audio.number("audio-pts") - paused - resume.duration(to: .now).seconds) < 0.15)
     }
 
+    /// The renderer asks for audio in portions of up to a second, so before most pauses some has played since it last
+    /// asked. All of it has to be queued again after the pause, and in whole buffers: tvOS throws tiny ones away.
+    @Test(arguments: ["audio-dts-multitrack.mkv", "video-h264-long-gop.mkv"], [false, true])
+    func `repeated pauses leave the audio queue full`(media: String, atHostTime: Bool) async throws {
+        let tap = AudioRendererTap()
+        defer {
+            // The decoder may be late once or twice. Asked for what has just played, it was dozens after each pause.
+            #expect(tap.shortBuffers < 5)
+            tap.remove()
+        }
+        let audio = try NativeAudioSession(options: ["ao-avfoundation-max-lookahead": "2"])
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia(media))
+        try await audio.wait("the audio queue fills") { (tap.reserve ?? 0) > 1.5 }
+
+        for pause in 1 ... 4 {
+            tap.stall()
+            try await Task.sleep(for: .milliseconds(600))
+            try audio.set("pause", "yes")
+            try await audio.wait("the output pauses") { audio.string("core-idle") == "yes" }
+            tap.endStall()
+            if atHostTime {
+                try audio.set("unpause-host-time", "\(DispatchTime.now().uptimeNanoseconds + 200_000_000)")
+            }
+            try audio.set("pause", "no")
+            try await audio.wait("the audio queue fills again after pause \(pause)", timeout: 5) { (tap.reserve ?? 0) > 1.5 }
+        }
+    }
+
     @Test(arguments: [false, true])
     func transport(bounded: Bool) async throws {
         let audio = try NativeAudioSession(options: bounded ? ["ao-avfoundation-max-lookahead": "2"] : [:])
