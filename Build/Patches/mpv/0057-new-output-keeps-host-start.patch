@@ -1,0 +1,53 @@
+Subject: [PATCH] audio: give a new output the pending start at a host time
+
+An unpause at a later host time hands that time to the audio output, which keeps
+it over a reset, so a seek before it still starts then. An output opened before
+it (a route change, a failed renderer) knew nothing of the time and started as
+soon as it was ready, with the picture following it.
+
+The player has the time in its pause clock. Pass it on when it opens an output.
+Once it has passed, a driver starts at once.
+
+Let the output know the time when its driver starts, too. A pause before a
+scheduled start takes the rest of the wait off the output's delay, and one opened
+or reset in between left it in, so the position came out early by it.
+
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -615,7 +615,9 @@ void ao_start(struct ao *ao)
+     if (!ao->driver->write && !p->paused && !p->streaming) {
+         p->streaming = true;
+         do_start = true;
+-        start_primed(ao, mp_time_ns());
++        // A pause before a scheduled start takes the rest of the wait off.
++        p->start_at_ns = ao->scheduled_start_ns;
++        start_primed(ao, MPMAX(mp_time_ns(), p->start_at_ns));
+     }
+ 
+     mp_mutex_unlock(&p->lock);
+@@ -717,7 +719,8 @@ void ao_set_paused_at(struct ao *ao, bool paused, bool eof, int64_t start_at_ns)
+     if (do_change_state && !paused)
+         start_primed(ao, MPMAX(now, start_at_ns));
+     p->paused = paused;
+-    ao->scheduled_start_ns = !paused && do_change_state ? start_at_ns : 0;
++    // Without a running output, for the start of the driver that follows.
++    ao->scheduled_start_ns = paused ? 0 : start_at_ns;
+ 
+     mp_mutex_unlock(&p->lock);
+ 
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -593,7 +593,10 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+         opts->audio_wait_open > 0 ? mp_time_sec() + opts->audio_wait_open : 0;
+ 
+     bool eof = mpctx->audio_status == STATUS_EOF;
+-    ao_set_paused(mpctx->ao, get_internal_paused(mpctx), eof);
++    // A resume at a host time may still be ahead (set_pause_state()).
++    bool paused = get_internal_paused(mpctx);
++    ao_set_paused_at(mpctx->ao, paused, eof,
++                     paused || mpctx->paused ? 0 : mpctx->pause_clock.changed_ns);
+ 
+     ao_chain_set_ao(ao_c, mpctx->ao);
+ 
