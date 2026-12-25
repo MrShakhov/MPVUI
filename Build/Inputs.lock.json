@@ -1486,7 +1486,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "3abaeaefd78f8b38a6c6fff6d5c8e77965d248531d8e4c027f5b8bd7cefdcef6"
+          "sha256": "86f0820dc4bf117e43c2966917a7180fed4f81bd21b23a2434417c8183e2c5af"
         },
         {
           "id": "0056-paused-subtitles-that-arrive-late",
@@ -1494,7 +1494,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "3f6e756c603315e4c68b61798e20674a946a9b268ec1a1e44ab6e4da9f8d6511"
+          "sha256": "3327aff2640ff3be98a1c4b6c38a47850ece69020b3cf172c5016c9fbba49679"
         },
         {
           "id": "0059-pcm-credit-across-pauses",

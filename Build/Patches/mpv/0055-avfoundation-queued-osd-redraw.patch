@@ -7,7 +7,9 @@ pause plays its queued frames first and leaves none, but playback-hold and a
 pause for the cache stop at once, with up to the queue lead still queued.
 
 The OSD has a layer of its own. Leave the video layer alone and draw the OSD
-again for the frame on screen and for each queued one.
+again for the frame on screen and for each queued one. The first of them gets a
+sample even without an OSD. A flush leaves the layer's image, and a layer
+without one shows its next sample ahead of time.
 
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 --- a/video/out/vo_avfoundation.m
@@ -42,7 +44,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          mp_image_unrefp(&p->next_image);
          return;
      }
-@@ -3950,6 +3953,40 @@ static bool enqueue_video_sample(struct vo *vo, CMSampleBufferRef buf)
+@@ -3950,6 +3953,43 @@ static bool enqueue_video_sample(struct vo *vo, CMSampleBufferRef buf)
      return true;
  }
  
@@ -63,6 +65,9 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 +            first = i;
 +    }
 +    sample_buffer_renderer_flush(p->osdLayer, false);
++    // The frame on screen gets a sample even with nothing to show: the layer
++    // may keep an image, and an empty one shows a later frame's OSD at once.
++    p->osd_layer_has_content = true;
 +    for (int i = first; i < p->num_host_samples; i++) {
 +        struct host_sample *hs = &p->host_samples[i];
 +        // Without a change since the frame before, that frame's OSD stays.
@@ -83,7 +88,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  // OSD counters always accumulate; format logs only with -v.
  static void report_osd_perf(struct vo *vo)
  {
-@@ -4089,6 +4126,8 @@ static void flip_page(struct vo *vo)
+@@ -4089,6 +4129,8 @@ static void flip_page(struct vo *vo)
              CFRelease(video_buf);
  
          p->perf.frames++;
@@ -92,7 +97,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      }
  
      // Flush excess buffers every ~60 frames; bound memory without per-frame
-@@ -4122,6 +4161,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -4122,6 +4164,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      // from before the seek and up to the queue lead later than the picture on
      // screen. The picture stays until the seek's first frame.
      p->next_is_redraw = frame->still && frame->pts <= 0;
