@@ -88,6 +88,31 @@ struct MPVPlaybackEventTests {
     }
 
     @Test
+    func `a position keeps the time it was read however late its update arrives`() async throws {
+        let player = MPVPlayer()
+        var timing = player.makeTimingStream().makeAsyncIterator()
+        #expect(await timing.next()?.positionHostNanoseconds == nil)
+
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+
+        let before = MPVSession.hostNanoseconds()
+        engine.queue.sync { engine.lastPosition = .seconds(2) }
+        let read = try #require(engine.queue.sync { engine.lastPositionHostNanoseconds })
+        #expect((before ... MPVSession.hostNanoseconds()).contains(read))
+
+        // Published again, as with a new duration, it isn't a newer position.
+        engine.queue.sync { engine.lastPosition = .seconds(2) }
+        #expect(engine.queue.sync { engine.lastPositionHostNanoseconds } == read)
+
+        player.applyTestEmission(.init(
+            generation: nil,
+            update: .timing(position: .seconds(2), hostNanoseconds: read, duration: .seconds(20), isSeekable: true)
+        ))
+        #expect(await timing.next()?.positionHostNanoseconds == read)
+    }
+
+    @Test
     func `subscriptions finish without retaining the player`() async throws {
         var player: MPVPlayer? = MPVPlayer()
         weak var owner: MPVPlayer?

@@ -91,7 +91,16 @@ public final class MPVSession: @unchecked Sendable {
 
     // MARK: - Published state
 
-    package var lastPosition: Duration = .zero
+    package var lastPosition: Duration = .zero {
+        didSet {
+            guard lastPosition != oldValue else { return }
+
+            lastPositionHostNanoseconds = Self.hostNanoseconds()
+        }
+    }
+
+    /// When ``lastPosition`` was set. A later publication of the same position keeps it.
+    package private(set) var lastPositionHostNanoseconds: UInt64?
     package var lastDuration: Duration = .zero
     package var lastSeekable = false
     package var lastState: MPVPlaybackState = .idle

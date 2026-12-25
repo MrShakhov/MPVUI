@@ -236,6 +236,7 @@ package extension MPVSession {
         publish(
             .timing(
                 position: lastPosition,
+                hostNanoseconds: lastPositionHostNanoseconds,
                 duration: lastDuration,
                 isSeekable: lastSeekable
             )

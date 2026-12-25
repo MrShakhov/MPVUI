@@ -1311,7 +1311,7 @@ extension MPVPlayer {
                 lastError = error
             }
 
-        case let .timing(newPosition, newDuration, seekable):
+        case let .timing(newPosition, _, newDuration, seekable):
             refreshPictureInPicture = duration != newDuration || isSeekable != seekable
             position = newPosition
             duration = newDuration

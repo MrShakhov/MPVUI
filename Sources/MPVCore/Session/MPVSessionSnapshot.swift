@@ -9,6 +9,8 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
     public package(set) var state: MPVPlaybackState = .idle
     /// Current position in the source timeline.
     public package(set) var position: Duration = .zero
+    /// When ``position`` was read; see ``MPVPlaybackTiming/positionHostNanoseconds``.
+    public package(set) var positionHostNanoseconds: UInt64?
     /// Duration, or zero when unknown.
     public package(set) var duration: Duration = .zero
     /// Whether seeking is available.
@@ -133,8 +135,9 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
         case let .paused(value):
             isPaused = value
 
-        case let .timing(value, total, seekable):
+        case let .timing(value, hostNanoseconds, total, seekable):
             position = value
+            positionHostNanoseconds = hostNanoseconds
             duration = total
             isSeekable = seekable
             mediaInformation.duration = total > .zero ? total : nil
