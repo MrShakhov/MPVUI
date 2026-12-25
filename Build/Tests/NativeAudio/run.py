@@ -144,7 +144,7 @@ def main():
             subprocess.run([str(executable)], env=dict(env, ASAN_OPTIONS="detect_leaks=0", UBSAN_OPTIONS="halt_on_error=1"), check=True)
         publish_evidence(
             summary={
-                "tests": {"framework": "native", "count": 33, "outcome": "passed", "issues": 0},
+                "tests": {"framework": "native", "count": 35, "outcome": "passed", "issues": 0},
                 "nativeAudio": {
                     "sanitizers": ["address", "undefined"],
                     "implementationSHA256": hashlib.sha256(implementation.encode()).hexdigest(),
@@ -163,6 +163,7 @@ def main():
                         "PCM pause, resume, seek and timer teardown",
                         "PCM read-ahead across repeated pauses",
                         "PCM whole reads whatever holds them back",
+                        "PCM clock that reads early once",
                         "PCM reads from a source that is running empty",
                         "PCM limit smaller than one read",
                         "PCM invalid time and fractional queue capacity",

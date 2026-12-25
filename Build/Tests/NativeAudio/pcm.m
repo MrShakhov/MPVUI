@@ -529,6 +529,24 @@ static void test_whole_reads(void) {
     }
 }
 
+// The clock reads a minute early once. The next read isn't put off by that.
+static void test_early_clock(void) {
+    __block struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 0, 48000);
+    pcm_start(&a);
+    play(&a, MP_TIME_MS_TO_NS(3000), 0, 0);
+    CMTime right = p.synchronizer.observedTime;
+    p.synchronizer.observedTime = CMTimeSubtract(right, CMTimeMake(60, 1));
+    dispatch_sync(p.queue, ^{
+      feed(&a);
+    });
+    p.synchronizer.observedTime = right;
+    play(&a, MP_TIME_MS_TO_NS(200), 0, 0);
+    assert(queued(&p) > p.pcm_lookahead_ns - PCM_READ_NS && !p.renderer.partial);
+    teardown(&a);
+}
+
 // What an empty source has is taken as it is, but not in crumbs: while enough
 // is queued, a whole read's time goes by first. Little is queued: every 10 ms.
 static void test_empty_source(void) {
@@ -731,6 +749,7 @@ int main(void) {
         test_pause_seek_and_teardown();
         test_repeated_pauses();
         test_whole_reads();
+        test_early_clock();
         test_empty_source();
         test_small_limit();
         test_invalid_clock_and_remaining_capacity();
@@ -738,6 +757,6 @@ int main(void) {
         test_prime();
         test_unpause_while_priming();
     }
-    printf("PCM feeder: 14 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
+    printf("PCM feeder: 15 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
     return 0;
 }

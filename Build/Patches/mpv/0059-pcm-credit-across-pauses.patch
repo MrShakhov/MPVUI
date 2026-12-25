@@ -76,7 +76,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
  #if TARGET_OS_IPHONE
          // This is a queue capacity, not a timestamp offset. The synchronizer
          // already owns the device clock and its latency compensation.
-@@ -1326,26 +1349,22 @@ static void pcm_uninit_feeding(struct ao *ao)
+@@ -1326,26 +1349,23 @@ static void pcm_uninit_feeding(struct ao *ao)
  
  // All pacing state is confined to p->queue. Limit the next read as well as
  // the already queued lead, so even one buffer cannot exceed the bound.
@@ -107,13 +107,14 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
 -    return MPMIN(samples, available * ao->samplerate / 1000000000);
 +    int64_t missing = PCM_READ_NS -
 +                      MPMIN(p->pcm_credit_ns, p->pcm_lookahead_ns - lead);
-+    // A clock that stands still gives nothing back.
-+    *wait_ns = MPMAX(missing, PCM_RETRY_NS);
++    // A clock that stands still gives nothing back, and one that reads too
++    // early once must not hold the feed until it would get there.
++    *wait_ns = MPCLAMP(missing, PCM_RETRY_NS, PCM_READ_NS);
 +    return missing > 0 ? 0 : samples;
  }
  
  // AOCONTROL_PRIME: enough is queued for the start; pcm_start() feeds on.
-@@ -1384,13 +1403,14 @@ static void feed(struct ao *ao)
+@@ -1384,13 +1404,14 @@ static void feed(struct ao *ao)
      int64_t cur_time_mp = mp_time_ns();
      int64_t cur_time_av = avf_start_position(&p->start, CMTimeGetNanoseconds(current),
                                               cur_time_mp);
@@ -130,7 +131,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
          return;
      }
  
-@@ -1414,8 +1434,11 @@ static void feed(struct ao *ao)
+@@ -1414,8 +1435,11 @@ static void feed(struct ao *ao)
          ao_stop_streaming(ao);
      } else if (real_sample_count < request_sample_count) {
          // A short read puts mpv into underrun recovery. Yield the callback
@@ -144,7 +145,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
      }
      if (real_sample_count == 0) {
          if (eof && p->pcm_priming)
-@@ -1576,6 +1599,12 @@ static void pcm_set_pause(struct ao *ao, bool paused)
+@@ -1576,6 +1600,12 @@ static void pcm_set_pause(struct ao *ao, bool paused)
      void (^block)(void) = ^{
          pcm_set_feeding(ao, !paused);
          if (!paused) {
