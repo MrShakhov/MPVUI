@@ -22,7 +22,7 @@ struct MPVPlayerEmissionTests {
         player.applyTestEmission(.init(generation: nil, update: .videoFrame(true)))
         player.applyTestEmission(.init(generation: nil, update: .chapter(2)))
         player.applyTestEmission(.init(generation: nil, update: .frameRate(23.976)))
-        player.applyTestEmission(.init(generation: nil, update: .timing(position: .seconds(2), duration: .seconds(20), isSeekable: true)))
+        player.applyTestEmission(.init(generation: nil, update: .timing(position: .seconds(2), hostNanoseconds: nil, duration: .seconds(20), isSeekable: true)))
         #expect(player.hasVideoFrame)
         #expect(player.currentChapterIndex == 2)
         #expect(player.mediaInformation.framesPerSecond == 23.976)
@@ -59,7 +59,7 @@ struct MPVPlayerEmissionTests {
 
         player.applyTestEmission(.init(
             generation: previous,
-            update: .timing(position: .seconds(99), duration: .seconds(100), isSeekable: true)
+            update: .timing(position: .seconds(99), hostNanoseconds: nil, duration: .seconds(100), isSeekable: true)
         ))
 
         player.applyTestEmission(.init(generation: previous, update: .error(.eventQueueOverflow, fatal: true)))

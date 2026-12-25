@@ -514,8 +514,9 @@ package extension MPVSession {
             refreshState()
 
         case "time-pos":
-            lastPosition = (copiedNode?.doubleValue.flatMap(Duration.init(mpvSeconds:)) ?? lastPosition)
-                .clampPositiveOrZero
+            if let position = copiedNode?.doubleValue.flatMap(Duration.init(mpvSeconds:)) {
+                didReadPosition(position)
+            }
 
             publishTiming()
 

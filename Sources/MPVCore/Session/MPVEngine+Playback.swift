@@ -39,6 +39,13 @@ package extension MPVSession {
         return formats.isDisjoint(with: ["mpegts", "mpegtsraw", "hls"]) ? 0 : 0.5
     }
 
+    /// Now on the host clock, `CMClockGetHostTimeClock()`.
+    static func hostNanoseconds() -> UInt64 {
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        return mach_absolute_time() * UInt64(timebase.numer) / UInt64(timebase.denom)
+    }
+
     func load(
         _ url: URL,
         playAutomatically: Bool?,
@@ -196,10 +203,7 @@ package extension MPVSession {
                     return
                 }
 
-                var timebase = mach_timebase_info_data_t()
-                mach_timebase_info(&timebase)
-                let host = mach_absolute_time() * UInt64(timebase.numer) / UInt64(timebase.denom)
-                continuation.resume(returning: (position, host))
+                continuation.resume(returning: (position, Self.hostNanoseconds()))
             }
         }
     }
