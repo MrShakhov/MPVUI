@@ -2,7 +2,7 @@ package enum MPVEngineUpdate: Sendable {
 
     case state(MPVPlaybackState)
     case paused(Bool)
-    case timing(position: Duration, hostNanoseconds: UInt64? = nil, duration: Duration, isSeekable: Bool)
+    case timing(position: Duration, hostNanoseconds: UInt64?, duration: Duration, isSeekable: Bool)
     case frameRate(Double?)
     case chapter(Int?)
     case videoFrame(Bool)

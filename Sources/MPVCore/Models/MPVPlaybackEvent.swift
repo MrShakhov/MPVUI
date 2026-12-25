@@ -50,7 +50,10 @@ public struct MPVPlaybackTiming: Equatable, Sendable {
     /// Current playback position.
     public let position: Duration
     /// When MPVUI's engine queue read ``position`` from mpv, in nanoseconds of
-    /// `CMClockGetHostTimeClock()`. `nil` before the first position.
+    /// `CMClockGetHostTimeClock()`. A position that stays the same keeps the time it was first read.
+    ///
+    /// `nil` when the position wasn't read from mpv: the start of a new item or the target of a
+    /// seek, until mpv has reported one, the end of an item, and external playback.
     ///
     /// Updates wait for the main actor, so while it is busy they arrive late. Compare a position
     /// with another clock at this time, not at the update's arrival. The engine queue itself can

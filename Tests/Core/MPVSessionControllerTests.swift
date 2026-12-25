@@ -34,7 +34,7 @@ struct MPVSessionControllerTests {
                 hdr: .init(presentation: .init(backend: .gpu))
             )))
 
-            session.publish(.timing(position: .seconds(2), duration: .seconds(12), isSeekable: true))
+            session.publish(.timing(position: .seconds(2), hostNanoseconds: nil, duration: .seconds(12), isSeekable: true))
             session.publish(.paused(false))
             session.publish(.state(.playing))
             session.publish(.videoFrame(true))

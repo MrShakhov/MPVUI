@@ -226,7 +226,10 @@ package extension MPVSession {
     }
 
     func refreshTiming() {
-        lastPosition = (getDouble("time-pos").flatMap(Duration.init(mpvSeconds:)) ?? lastPosition).clampPositiveOrZero
+        if let position = getDouble("time-pos").flatMap(Duration.init(mpvSeconds:)) {
+            didReadPosition(position)
+        }
+
         lastDuration = (getDouble("duration").flatMap(Duration.init(mpvSeconds:)) ?? lastDuration).clampPositiveOrZero
         lastSeekable = getFlag("seekable") ?? lastSeekable
         publishTiming()

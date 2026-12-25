@@ -1,3 +1,4 @@
+import CoreMedia
 import Foundation
 @testable import MPVCore
 @testable import MPVUI
@@ -88,28 +89,72 @@ struct MPVPlaybackEventTests {
     }
 
     @Test
-    func `a position keeps the time it was read however late its update arrives`() async throws {
+    func `a position has the time it was read from mpv, and one that is set has none`() async throws {
+        func now() -> UInt64 { UInt64(CMClockGetTime(CMClockGetHostTimeClock()).seconds * 1_000_000_000) }
+
+        var timings: [(position: Duration, read: UInt64?)] = []
+        let engine = MPVSession(configuration: .init(additionalOptions: ["ao": "null", "vid": "no"])) { emission in
+            if case let .timing(position, read, _, _) = emission.update {
+                timings.append((position, read))
+            }
+        }
+        defer { engine.close() }
+
+        let firstLoad = now()
+        engine.load(TestPaths.baselineMedia, playAutomatically: true, startTime: nil, generation: 1)
+        try await eventually("the first item plays") { timings.contains { $0.position > .milliseconds(200) } }
+
+        let played = try timings.filter { $0.position > .zero }.map { try #require($0.read) }
+        #expect(played.count > 1 && played == played.sorted())
+        #expect(played.allSatisfy { (firstLoad ... now()).contains($0) })
+
+        // Nothing is loaded after a stop, so mpv has no position to read.
+        engine.stop(generation: 2)
+        engine.seek(to: .seconds(2))
+        engine.queue.sync { engine.publishTiming() }
+        try await eventually("the target of the seek is published twice") {
+            timings.count { $0.position == .seconds(2) } == 2
+        }
+        #expect(timings.filter { $0.position == .seconds(2) }.allSatisfy { $0.read == nil })
+
+        // Back to zero, where the first item started: none of its times may go out with the new one.
+        engine.seek(to: .zero)
+        engine.queue.sync {}
+        timings = []
+
+        let secondLoad = now()
+        engine.load(TestPaths.baselineMedia, playAutomatically: false, startTime: nil, generation: 3)
+        try await eventually("the second item's start is read") { timings.contains { $0.read != nil } }
+        #expect(timings.compactMap(\.read).allSatisfy { $0 >= secondLoad })
+    }
+
+    @Test
+    func `a position that stays the same keeps the time it was first read`() throws {
+        let engine = MPVSession(configuration: .init()) { _ in }
+        defer { engine.close() }
+
+        try engine.queue.sync {
+            engine.didReadPosition(.seconds(2))
+            let read = try #require(engine.lastPositionHostNanoseconds)
+
+            engine.didReadPosition(.seconds(2))
+            #expect(engine.lastPositionHostNanoseconds == read)
+            engine.didReadPosition(.seconds(3))
+            #expect(try #require(engine.lastPositionHostNanoseconds) > read)
+        }
+    }
+
+    @Test
+    func `the time of a position reaches the timing stream`() async {
         let player = MPVPlayer()
         var timing = player.makeTimingStream().makeAsyncIterator()
         #expect(await timing.next()?.positionHostNanoseconds == nil)
 
-        let engine = MPVSession(configuration: .init()) { _ in }
-        defer { engine.close() }
-
-        let before = MPVSession.hostNanoseconds()
-        engine.queue.sync { engine.lastPosition = .seconds(2) }
-        let read = try #require(engine.queue.sync { engine.lastPositionHostNanoseconds })
-        #expect((before ... MPVSession.hostNanoseconds()).contains(read))
-
-        // Published again, as with a new duration, it isn't a newer position.
-        engine.queue.sync { engine.lastPosition = .seconds(2) }
-        #expect(engine.queue.sync { engine.lastPositionHostNanoseconds } == read)
-
         player.applyTestEmission(.init(
             generation: nil,
-            update: .timing(position: .seconds(2), hostNanoseconds: read, duration: .seconds(20), isSeekable: true)
+            update: .timing(position: .seconds(2), hostNanoseconds: 5, duration: .seconds(20), isSeekable: true)
         ))
-        #expect(await timing.next()?.positionHostNanoseconds == read)
+        #expect(await timing.next()?.positionHostNanoseconds == 5)
     }
 
     @Test
