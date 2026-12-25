@@ -93,6 +93,7 @@ def main():
             "static int pcm_request_samples(",
             "static void pcm_prime_done(",
             "static const char *pcm_primed_reason(",
+            "static void pcm_check_clock(",
             "static void feed(struct ao *ao)\n{",
             "static bool pcm_end_prime(",
             "static void pcm_start(",

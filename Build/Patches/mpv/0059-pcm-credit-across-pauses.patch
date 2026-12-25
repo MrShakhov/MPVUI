@@ -10,21 +10,34 @@ out until the next seek.
 Count what played before the feed is turned off. The time spent paused still
 adds nothing.
 
-A queue that runs dry left no trace, since mpv only notices short reads. Warn
-about it once per start, and log what is queued at a resume.
+Lost audio left no trace, since mpv only notices short reads. Warn once per
+start about a queue that ran dry, and about a clock that jumps ahead, which
+skips what is queued: an Apple TV did that after a resume with 0.6 s queued.
+Log what is queued at each resume.
 
 diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
 --- a/audio/out/ao_avfoundation.m
 +++ b/audio/out/ao_avfoundation.m
-@@ -177,6 +177,7 @@ @implementation AVPPositionProbe
+@@ -177,6 +177,9 @@ @implementation AVPPositionProbe
      bool pcm_holds;
      bool pcm_priming;
      bool pcm_eof;               // the last read reached the stream's end
-+    bool pcm_gap_logged;        // since the clock last started
++    int64_t pcm_clock_ns;       // where the clock was last seen
++    int64_t pcm_clock_at_ns;    // and when
++    bool pcm_lost_logged;       // since the clock last started
      double opt_max_lookahead;
  
      // Start at a host time (unpause-host-time), on p->queue: the synchronizer
-@@ -1252,6 +1253,20 @@ static void pcm_pause_feeding(struct ao *ao, int64_t delay_ns)
+@@ -221,6 +224,8 @@ static AVAudioSpatializationFormats spatial_formats(struct priv *p)
+ #define PCM_ROUTE_RESERVE_S 2.0
+ #define PCM_RETRY_NS MP_TIME_MS_TO_NS(10)
+ #define PCM_FULL_RETRY_NS MP_TIME_MS_TO_NS(50)
++// A clock this far ahead of the time that has passed has jumped.
++#define PCM_CLOCK_JUMP_NS MP_TIME_MS_TO_NS(100)
+ // Startup lead allows seconds of preroll before playhead moves. Steady-state
+ // cap would deadlock against frozen clock.
+ #define AVP_START_LEAD_NS(p) (2 * (p)->avp_lead_ns)
+@@ -1252,6 +1257,22 @@ static void pcm_pause_feeding(struct ao *ao, int64_t delay_ns)
          DISPATCH_TIME_FOREVER, delay_ns / 10);
  }
  
@@ -37,6 +50,8 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
 +    p->pcm_credit_time_ns = now;
 +    // Allow 1% device-clock drift. The renderer-lead limit remains exact,
 +    // while this independent guard prevents consumption at decode speed.
++    // The time until a started clock moves is counted too, 40 ms or so. Like
++    // the 1%, it adds up to one more lookahead at most.
 +    int64_t refill = elapsed + elapsed / 100;
 +    p->pcm_credit_ns = MPMIN(p->pcm_lookahead_ns,
 +                            p->pcm_credit_ns + refill);
@@ -45,7 +60,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
  // Toggle bounded PCM feed on p->queue. start()/stop() already hold queue;
  // reentrancy check avoids deadlock with timer.
  static void pcm_set_feeding(struct ao *ao, bool enabled)
-@@ -1259,7 +1274,10 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+@@ -1259,7 +1280,10 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
      struct priv *p = ao->priv;
  
      void (^block)(void) = ^{
@@ -57,7 +72,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
          p->pcm_credit_time_ns = mp_time_ns();
          p->feed_enabled = enabled;
          pcm_cancel_pending_feed(p);
-@@ -1333,15 +1351,7 @@ static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
+@@ -1333,15 +1357,7 @@ static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
      if (!p->pcm_lookahead_ns)
          return samples;
  
@@ -74,13 +89,44 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
      int64_t lead = MPMAX(0, p->end_time_av - media_time_ns);
      int64_t available = MPMIN(p->pcm_credit_ns,
                                MPMAX(0, p->pcm_lookahead_ns - lead));
-@@ -1423,6 +1433,13 @@ static void feed(struct ao *ao)
+@@ -1368,6 +1384,22 @@ static void pcm_prime_done(struct ao *ao, const char *why)
+     return p->renderer.readyForMoreMediaData ? NULL : "the renderer is full";
+ }
+ 
++// On p->queue, for each read. Seen on an Apple TV after a resume with little
++// queued: the clock was suddenly 0.57 s further. mpv follows it, so the audio
++// up to there isn't heard and the picture skips.
++static void pcm_check_clock(struct ao *ao, int64_t clock, int64_t now)
++{
++    struct priv *p = ao->priv;
++    int64_t jump = (clock - p->pcm_clock_ns) - (now - p->pcm_clock_at_ns);
++    p->pcm_clock_ns = clock;
++    p->pcm_clock_at_ns = now;
++    if (jump > PCM_CLOCK_JUMP_NS && !p->pcm_priming && !p->pcm_lost_logged) {
++        p->pcm_lost_logged = true;
++        MP_WARN(ao, "the output's clock jumped %.1f ms ahead, with %.1f ms queued\n",
++                jump / 1e6, (p->end_time_av - clock) / 1e6);
++    }
++}
++
+ static void feed(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -1384,6 +1416,7 @@ static void feed(struct ao *ao)
+     int64_t cur_time_mp = mp_time_ns();
+     int64_t cur_time_av = avf_start_position(&p->start, CMTimeGetNanoseconds(current),
+                                              cur_time_mp);
++    pcm_check_clock(ao, cur_time_av, cur_time_mp);
+     int request_sample_count = pcm_request_samples(ao, cur_time_av);
+     if (!request_sample_count) {
+         if (p->pcm_priming) {
+@@ -1423,6 +1456,13 @@ static void feed(struct ao *ao)
          goto finish;
      }
  
 +    // Nothing else tells: the clock runs on, and mpv only sees short reads.
-+    if (p->end_time_av >= 0 && cur_time_av > p->end_time_av && !p->pcm_gap_logged) {
-+        p->pcm_gap_logged = true;
++    if (p->end_time_av >= 0 && cur_time_av > p->end_time_av && !p->pcm_lost_logged) {
++        p->pcm_lost_logged = true;
 +        MP_WARN(ao, "silence for %.1f ms: the renderer's queue ran dry\n",
 +                (cur_time_av - p->end_time_av) / 1e6);
 +    }
@@ -88,15 +134,17 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
      if ((err = CMBlockBufferCreateWithMemoryBlock(
          NULL,
          data[0],
-@@ -1492,6 +1509,7 @@ static void pcm_run(struct ao *ao, int64_t start_at, bool cold, bool primed)
- {
-     struct priv *p = ao->priv;
-     end_scheduled_start(ao);
-+    p->pcm_gap_logged = false;
-     CMTime from = [p->synchronizer currentTime];
+@@ -1496,6 +1536,9 @@ static void pcm_run(struct ao *ao, int64_t start_at, bool cold, bool primed)
      if (!CMTIME_IS_NUMERIC(from) || CMTimeCompare(from, kCMTimeZero) < 0)
          from = kCMTimeZero;
-@@ -1576,6 +1594,12 @@ static void pcm_set_pause(struct ao *ao, bool paused)
+     int64_t now = mp_time_ns();
++    p->pcm_lost_logged = false;
++    p->pcm_clock_ns = CMTimeGetNanoseconds(from);
++    p->pcm_clock_at_ns = now;
+     if (start_at <= now) {
+         if (primed) {
+             // Without a time the clock starts 80-130 ms later (seen on a Mac):
+@@ -1576,6 +1619,12 @@ static void pcm_set_pause(struct ao *ao, bool paused)
      void (^block)(void) = ^{
          pcm_set_feeding(ao, !paused);
          if (!paused) {

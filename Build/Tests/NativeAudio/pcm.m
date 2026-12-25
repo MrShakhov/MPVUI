@@ -171,7 +171,8 @@ struct priv {
     CMAudioFormatDescriptionRef format_description;
     int64_t end_time_av, pcm_lookahead_ns, pcm_credit_ns, pcm_credit_time_ns;
     dispatch_source_t feed_timer;
-    bool feed_enabled, pcm_holds, pcm_priming, pcm_eof, pcm_gap_logged;
+    bool feed_enabled, pcm_holds, pcm_priming, pcm_eof, pcm_lost_logged;
+    int64_t pcm_clock_ns, pcm_clock_at_ns;
     double opt_max_lookahead;
     struct avf_scheduled_start start;
     uint64_t start_generation;
@@ -453,6 +454,9 @@ static void test_repeated_pauses(void) {
             pcm_set_pause(&a, true); // pressed twice
         now += MP_TIME_MS_TO_NS(1000);
         pcm_set_pause(&a, false);
+        // The 1% allowance is all that may be read on top of what played.
+        int64_t lead = p.end_time_av - played;
+        assert(lead + p.pcm_credit_ns <= p.pcm_lookahead_ns + played / 100);
         pump(&a);
         assert(p.end_time_av == played + p.pcm_lookahead_ns);
         assert(a.read_samples == initial + played * a.samplerate / 1000000000);
@@ -482,6 +486,44 @@ static void test_dry_queue(void) {
         pcm_set_pause(&a, true);
         pcm_set_pause(&a, false);
         pump(&a);
+    }
+    teardown(&a);
+}
+
+// A clock that jumps ahead skips what is queued: one warning for each start.
+// Seen on an Apple TV after a resume, with 0.6 s still queued.
+static void test_clock_jump(void) {
+    __block struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 0, 48000);
+    warnings = 0;
+    for (int start = 1; start <= 3; start++) {
+        // At a host time, then after a pause, the second time before the first read.
+        a.scheduled_start_ns = start == 1 ? now + MP_TIME_MS_TO_NS(400) : 0;
+        if (start == 1) {
+            pcm_start(&a);
+        } else {
+            play_unfed(&p, MP_TIME_MS_TO_NS(300));
+            pcm_set_pause(&a, true);
+            now += MP_TIME_MS_TO_NS(1000);
+            pcm_set_pause(&a, false);
+        }
+        if (start < 3) {
+            pump(&a);
+            // A clock that starts late doesn't count, nor does a little jitter.
+            now += MP_TIME_MS_TO_NS(500);
+            tick(&a, 0, p.synchronizer.observedTime);
+            play_unfed(&p, MP_TIME_MS_TO_NS(300));
+            tick(&a, 0, CMTimeAdd(p.synchronizer.observedTime, CMTimeMake(20, 1000)));
+        }
+        assert(warnings == start - 1);
+        for (int i = 0; i < 2; i++) {
+            p.synchronizer.observedTime = CMTimeAdd(p.synchronizer.observedTime, CMTimeMake(570, 1000));
+            dispatch_sync(p.queue, ^{
+              feed(&a);
+            });
+            assert(warnings == start && p.end_time_av > CMTimeGetNanoseconds(p.synchronizer.observedTime));
+        }
     }
     teardown(&a);
 }
@@ -643,11 +685,12 @@ int main(void) {
         test_pause_seek_and_teardown();
         test_repeated_pauses();
         test_dry_queue();
+        test_clock_jump();
         test_invalid_clock_and_remaining_capacity();
         test_scheduled_start();
         test_prime();
         test_unpause_while_priming();
     }
-    printf("PCM feeder: 12 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
+    printf("PCM feeder: 13 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
     return 0;
 }

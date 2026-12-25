@@ -139,6 +139,7 @@ struct MPVPCMFeedingIntegrationTests {
             try await audio.wait("the audio queue fills again after pause \(pause)", timeout: 5) { (tap.reserve ?? 0) > 1.5 }
         }
         #expect(!audio.logs.contains("queue ran dry"))
+        #expect(!audio.logs.contains("clock jumped"))
     }
 
     @Test(arguments: [false, true])
