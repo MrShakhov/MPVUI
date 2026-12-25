@@ -1,0 +1,107 @@
+Subject: [PATCH] vo_avfoundation: redraw the OSD while queued frames wait
+
+In host presentation, a redraw while paused replaces the picture, which drops
+the frames queued for after the resume. So it was skipped as long as such
+frames were queued, and a subtitle or OSD change showed only on resume. A user's
+pause plays its queued frames first and leaves none, but playback-hold and a
+pause for the cache stop at once, with up to the queue lead still queued.
+
+The OSD has a layer of its own. Leave the video layer alone and draw the OSD
+again for the frame on screen and for each queued one. The first of them gets a
+sample even without an OSD. A flush leaves the layer's image, and a layer
+without one shows its next sample ahead of time.
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -281,6 +281,8 @@ static double avf_servo_rate(int64_t error_ns, double nominal_rate,
+     int64_t next_sample_pts_ns;
+     // Paused redraw or first frame after a flush, shown at the paused time.
+     bool host_replace_paused;
++    // Paused redraw while queued frames wait for the resume: the OSD only.
++    bool host_redraw_osd;
+     // Sample times of recent enqueues, to count what is queued ahead.
+     int64_t host_enq_pts[64];
+     int host_enq_count, host_enq_next;
+@@ -828,7 +830,8 @@ static void apply_host_pause_clock(struct vo *vo, const struct mp_pause_clock *c
+ // Host mode: the sample time of the frame being drawn, from the pause clock
+ // it was queued with. A frame queued while paused (the first frame after a
+ // seek while paused, a redraw) replaces the paused picture; while frames
+-// queued for after the resume cover the picture, it is skipped instead.
++// queued for after the resume follow the picture, a redraw changes the OSD
++// layer only (host_redraw_queued_osd()).
+ static void prepare_host_sample_time(struct vo *vo, struct vo_frame *frame)
+ {
+     struct priv *p = vo->priv;
+@@ -840,8 +843,8 @@ static void prepare_host_sample_time(struct vo *vo, struct vo_frame *frame)
+ 
+     int64_t last = 0;
+     if (host_queued_after(p, p->next_sample_pts_ns, &last) > 0) {
+-        // Replacing the picture would mean dropping the queued frames. A
+-        // changed OSD shows on resume.
++        // Replacing the picture would mean dropping the queued frames.
++        p->host_redraw_osd = p->next_is_redraw;
+         mp_image_unrefp(&p->next_image);
+         return;
+     }
+@@ -3950,6 +3953,43 @@ static bool enqueue_video_sample(struct vo *vo, CMSampleBufferRef buf)
+     return true;
+ }
+ 
++// Host mode, paused with frames queued for after the resume: draws the OSD
++// again for the frame on screen and for each of those, so a change shows at
++// once and stays right through the resume. The video layer keeps its samples.
++// With the OSD composited into the video there is no layer to change, and it
++// shows on resume.
++static void host_redraw_queued_osd(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!should_use_inline_osd_layer(p))
++        return;
++
++    int first = 0;
++    for (int i = 1; i < p->num_host_samples; i++) {
++        if (p->host_samples[i].sample_pts_ns <= p->next_sample_pts_ns)
++            first = i;
++    }
++    sample_buffer_renderer_flush(p->osdLayer, false);
++    // The frame on screen gets a sample even with nothing to show: the layer
++    // may keep an image, and an empty one shows a later frame's OSD at once.
++    p->osd_layer_has_content = true;
++    for (int i = first; i < p->num_host_samples; i++) {
++        struct host_sample *hs = &p->host_samples[i];
++        // Without a change since the frame before, that frame's OSD stays.
++        p->osd_needs_enqueue = i == first;
++        render_osd(vo, hs->pts);
++        int64_t pts_ns = i == first ? p->next_sample_pts_ns : hs->sample_pts_ns;
++        CMSampleBufferRef buf = create_osd_sample_buffer(vo, pts_ns, NULL);
++        if (!buf)
++            continue;
++        // Ready or not: the layer makes no room while the timebase stands still.
++        sample_buffer_renderer_enqueue(p->osdLayer, buf);
++        CFRelease(buf);
++        p->osd_needs_enqueue = p->osd_clear_pending = false;
++        p->osd_layer_has_content = p->osd_sample_has_content;
++    }
++}
++
+ // OSD counters always accumulate; format logs only with -v.
+ static void report_osd_perf(struct vo *vo)
+ {
+@@ -4089,6 +4129,8 @@ static void flip_page(struct vo *vo)
+             CFRelease(video_buf);
+ 
+         p->perf.frames++;
++    } else if (p->host_redraw_osd) {
++        host_redraw_queued_osd(vo);
+     }
+ 
+     // Flush excess buffers every ~60 frames; bound memory without per-frame
+@@ -4122,6 +4164,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     // from before the seek and up to the queue lead later than the picture on
+     // screen. The picture stays until the seek's first frame.
+     p->next_is_redraw = frame->still && frame->pts <= 0;
++    p->host_redraw_osd = false;
+     bool redraw_during_reset = p->reset_flush_pending && p->next_is_redraw;
+     // A stepped frame (still), and the first one after a seek or at the start
+     // (none before it), is what the pause is to show.

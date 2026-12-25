@@ -1,0 +1,67 @@
+Subject: [PATCH] player: show subtitles that arrive while paused
+
+Selecting an embedded subtitle track while paused re-reads its packets with a
+refresh seek and then draws the frame again. Two things leave the subtitle out
+until playback resumes.
+
+Until the demuxer thread has executed that seek, the position it read last is
+the old one, past the current time. A subtitle stream was reported as having
+nothing more to read, so nothing waited for its packets.
+
+The player waits 50 ms for them and then goes on, which a source behind a
+network easily exceeds. Packets that came later were decoded, but the frame was
+never drawn again. The same happened when a subtitle delay reached for packets
+that weren't read yet. While paused, draw the frame again once the packets it
+needs have been read.
+
+diff --git a/demux/demux.c b/demux/demux.c
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -2163,11 +2163,13 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
+ {
+     struct demux_internal *in = ds->in;
+     // Attempt to read until force_read_until was reached, or reading has
+-    // stopped for some reason (true EOF, queue overflow).
++    // stopped for some reason (true EOF, queue overflow). A seek that waits to
++    // be executed changes both.
+     return !ds->eager && !in->back_demuxing &&
+-           !in->eof && ds->force_read_until != MP_NOPTS_VALUE &&
+-           (in->demux_ts == MP_NOPTS_VALUE ||
+-            in->demux_ts <= ds->force_read_until);
++           ds->force_read_until != MP_NOPTS_VALUE &&
++           (in->seeking ||
++            (!in->eof && (in->demux_ts == MP_NOPTS_VALUE ||
++                          in->demux_ts <= ds->force_read_until)));
+ }
+ 
+ // Returns true if there was "progress" (lock was released temporarily).
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -350,6 +350,8 @@ typedef struct MPContext {
+ 
+     enum playback_status video_status, audio_status;
+     bool restart_complete;
++    // Paused, and subtitle packets for the frame on screen are still to be read.
++    bool subs_late;
+     int play_dir;
+     // Factors to multiply with opts->playback_speed to get the total audio or
+     // video speed (usually 1.0, but can be set to by the sync code).
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -1035,7 +1035,13 @@ static void handle_update_subtitles(struct MPContext *mpctx)
+     for (int n = 0; n < mpctx->num_tracks; n++) {
+         struct track *track = mpctx->tracks[n];
+         if (track->type == STREAM_SUB && !track->demuxer_ready) {
+-            update_subtitles(mpctx, mpctx->playback_pts);
++            bool read = update_subtitles(mpctx, mpctx->playback_pts);
++            if (mpctx->paused) {
++                // The frame was drawn without them, and no other follows.
++                if (read && mpctx->subs_late && mpctx->video_out)
++                    vo_redraw(mpctx->video_out);
++                mpctx->subs_late = !read;
++            }
+             break;
+         }
+     }

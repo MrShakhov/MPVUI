@@ -1481,6 +1481,22 @@
           "sha256": "6e2429cf38c9286b456accb244fe0d4e71f833656b881a1c1f62d680370dc7a0"
         },
         {
+          "id": "0055-avfoundation-queued-osd-redraw",
+          "path": "Build/Patches/mpv/0055-avfoundation-queued-osd-redraw.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "86f0820dc4bf117e43c2966917a7180fed4f81bd21b23a2434417c8183e2c5af"
+        },
+        {
+          "id": "0056-paused-subtitles-that-arrive-late",
+          "path": "Build/Patches/mpv/0056-paused-subtitles-that-arrive-late.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "3327aff2640ff3be98a1c4b6c38a47850ece69020b3cf172c5016c9fbba49679"
+        },
+        {
           "id": "0059-pcm-credit-across-pauses",
           "path": "Build/Patches/mpv/0059-pcm-credit-across-pauses.patch",
           "platforms": [

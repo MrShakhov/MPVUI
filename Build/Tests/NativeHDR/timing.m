@@ -44,7 +44,7 @@ struct priv {
     int diag_rate_update_count, diag_anchor_count;
     int64_t pool_frame_duration_ns;
     int64_t next_sample_pts_ns;
-    bool presentation_host, host_replace_paused;
+    bool presentation_host, host_replace_paused, host_redraw_osd;
     bool reset_flush_pending;
     void *displayLayer;
     struct mp_pause_clock host_clock;
