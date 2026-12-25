@@ -1,0 +1,61 @@
+Subject: [PATCH] player: show subtitles that arrive while paused
+
+Selecting an embedded subtitle track while paused re-reads its packets with a
+refresh seek and then draws the frame again. Two things leave the subtitle out
+until playback resumes.
+
+Until the demuxer thread has executed that seek, the position it read last is
+the old one, past the current time. A subtitle stream was reported as having
+nothing more to read, so nothing waited for its packets.
+
+The player waits 50 ms for them and then goes on, which a source behind a
+network easily exceeds. Packets that came later were decoded, but the frame was
+never drawn again.
+
+diff --git a/demux/demux.c b/demux/demux.c
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -2163,11 +2163,13 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
+ {
+     struct demux_internal *in = ds->in;
+     // Attempt to read until force_read_until was reached, or reading has
+-    // stopped for some reason (true EOF, queue overflow).
++    // stopped for some reason (true EOF, queue overflow). A seek that waits to
++    // be executed changes both.
+     return !ds->eager && !in->back_demuxing &&
+-           !in->eof && ds->force_read_until != MP_NOPTS_VALUE &&
+-           (in->demux_ts == MP_NOPTS_VALUE ||
+-            in->demux_ts <= ds->force_read_until);
++           ds->force_read_until != MP_NOPTS_VALUE &&
++           (in->seeking ||
++            (!in->eof && (in->demux_ts == MP_NOPTS_VALUE ||
++                          in->demux_ts <= ds->force_read_until)));
+ }
+ 
+ // Returns true if there was "progress" (lock was released temporarily).
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -1032,12 +1032,18 @@ static void handle_update_subtitles(struct MPContext *mpctx)
+         return;
+     }
+ 
++    struct track *unread = NULL;
+     for (int n = 0; n < mpctx->num_tracks; n++) {
+         struct track *track = mpctx->tracks[n];
+-        if (track->type == STREAM_SUB && !track->demuxer_ready) {
+-            update_subtitles(mpctx, mpctx->playback_pts);
+-            break;
+-        }
++        if (track->type == STREAM_SUB && !track->demuxer_ready &&
++            (!unread || track->d_sub))
++            unread = track;
++    }
++    if (unread && update_subtitles(mpctx, mpctx->playback_pts) && unread->d_sub) {
++        unread->demuxer_ready = true;
++        // The frame on screen was drawn without them (reinit_sub()).
++        if (mpctx->paused && mpctx->video_out)
++            vo_redraw(mpctx->video_out);
+     }
+ }
+ 
