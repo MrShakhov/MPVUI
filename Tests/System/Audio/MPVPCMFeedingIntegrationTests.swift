@@ -118,6 +118,29 @@ struct MPVPCMFeedingIntegrationTests {
         #expect(abs(audio.number("audio-pts") - paused - resume.duration(to: .now).seconds) < 0.15)
     }
 
+    /// The renderer asks for audio in portions of up to a second, so before most pauses some has played since it last
+    /// asked. All of it has to be queued again after the pause, or the sound breaks up after a few of them.
+    @Test
+    func `repeated pauses leave the audio queue full`() async throws {
+        let tap = AudioRendererTap()
+        defer { tap.remove() }
+        let audio = try NativeAudioSession(options: ["ao-avfoundation-max-lookahead": "2"])
+        defer { audio.close() }
+        try await audio.load(TestPaths.testMedia("audio-dts-multitrack.mkv"))
+        try await audio.wait("the audio queue fills") { (tap.reserve ?? 0) > 1.5 }
+
+        for pause in 1 ... 4 {
+            tap.stall()
+            try await Task.sleep(for: .milliseconds(600))
+            try audio.set("pause", "yes")
+            try await audio.wait("the output pauses") { audio.string("core-idle") == "yes" }
+            tap.endStall()
+            try audio.set("pause", "no")
+            try await audio.wait("the audio queue fills again after pause \(pause)", timeout: 5) { (tap.reserve ?? 0) > 1.5 }
+        }
+        #expect(!audio.logs.contains("queue ran dry"))
+    }
+
     @Test(arguments: [false, true])
     func transport(bounded: Bool) async throws {
         let audio = try NativeAudioSession(options: bounded ? ["ao-avfoundation-max-lookahead": "2"] : [:])

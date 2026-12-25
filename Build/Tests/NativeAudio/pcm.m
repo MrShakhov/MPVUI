@@ -9,7 +9,8 @@
 #define MPCLAMP(x, low, high) MPMIN(MPMAX(x, low), high)
 #define MP_VERBOSE(ao, ...) ((void)snprintf(NULL, 0, __VA_ARGS__))
 #define MP_FATAL(...) ((void)0)
-#define MP_WARN(...) ((void)0)
+static int warnings;
+#define MP_WARN(ao, ...) ((void)snprintf(NULL, 0, __VA_ARGS__), warnings++)
 #define CONTROL_TRUE 1
 #define CONTROL_FALSE 0
 #include "ao_avfoundation_start.h"
@@ -170,7 +171,7 @@ struct priv {
     CMAudioFormatDescriptionRef format_description;
     int64_t end_time_av, pcm_lookahead_ns, pcm_credit_ns, pcm_credit_time_ns;
     dispatch_source_t feed_timer;
-    bool feed_enabled, pcm_holds, pcm_priming, pcm_eof;
+    bool feed_enabled, pcm_holds, pcm_priming, pcm_eof, pcm_gap_logged;
     double opt_max_lookahead;
     struct avf_scheduled_start start;
     uint64_t start_generation;
@@ -427,6 +428,64 @@ static void test_pause_seek_and_teardown(void) {
     teardown(&a);
 }
 
+// The clock runs while the renderer asks for nothing.
+static void play_unfed(struct priv *p, int64_t elapsed) {
+    now += elapsed;
+    p->synchronizer.observedTime = CMTimeAdd(p->synchronizer.observedTime, CMTimeMake(elapsed, 1000000000));
+}
+
+// What played since the last read can be read ahead again after a pause, or
+// each pause leaves less queued. The pause itself adds nothing.
+static void test_repeated_pauses(void) {
+    __block struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 0, 48000);
+    pcm_start(&a);
+    pump(&a);
+    int64_t initial = a.read_samples, played = 0;
+    warnings = 0;
+    for (int i = 0; i < 20; i++) {
+        play_unfed(&p, MP_TIME_MS_TO_NS(600));
+        played += MP_TIME_MS_TO_NS(600);
+        pcm_set_pause(&a, true);
+        now += MP_TIME_MS_TO_NS(200);
+        if (i % 2)
+            pcm_set_pause(&a, true); // pressed twice
+        now += MP_TIME_MS_TO_NS(1000);
+        pcm_set_pause(&a, false);
+        pump(&a);
+        assert(p.end_time_av == played + p.pcm_lookahead_ns);
+        assert(a.read_samples == initial + played * a.samplerate / 1000000000);
+    }
+    assert(!warnings);
+    teardown(&a);
+}
+
+// A queue that runs dry is silence that nothing else reports: one warning for
+// each start.
+static void test_dry_queue(void) {
+    __block struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 0, 48000);
+    warnings = 0;
+    pcm_start(&a);
+    pump(&a);
+    play_unfed(&p, MP_TIME_MS_TO_NS(1900));
+    tick(&a, MP_TIME_MS_TO_NS(100), CMTimeMake(2, 1));
+    assert(!warnings);
+    for (int start = 1; start <= 2; start++) {
+        for (int i = 0; i < 2; i++) {
+            play_unfed(&p, MP_TIME_MS_TO_NS(2500));
+            tick(&a, 0, p.synchronizer.observedTime);
+            assert(warnings == start);
+        }
+        pcm_set_pause(&a, true);
+        pcm_set_pause(&a, false);
+        pump(&a);
+    }
+    teardown(&a);
+}
+
 // unpause-host-time: a cold start runs the synchronizer from its position at
 // the host time and enqueues from there before it; a pause before the start
 // stops at that position; a start without a time runs at once.
@@ -582,11 +641,13 @@ int main(void) {
         test_steady_playback();
         test_short_reads_and_eof();
         test_pause_seek_and_teardown();
+        test_repeated_pauses();
+        test_dry_queue();
         test_invalid_clock_and_remaining_capacity();
         test_scheduled_start();
         test_prime();
         test_unpause_while_priming();
     }
-    printf("PCM feeder: 10 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
+    printf("PCM feeder: 12 production checks passed (%s)\n", TEST_MOBILE ? "iOS/tvOS" : "macOS");
     return 0;
 }

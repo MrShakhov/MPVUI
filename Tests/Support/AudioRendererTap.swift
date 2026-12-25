@@ -22,6 +22,7 @@ final class AudioRendererTap: @unchecked Sendable {
     private var dropped: [(time: ContinuousClock.Instant, seconds: Double)] = []
     private var restore: [() -> Void] = []
     private var latest: AVSampleBufferAudioRenderer?
+    private var latestEnd = CMTime.invalid
     // Kept alive, so that no new renderer gets its address.
     private var stalled: AVSampleBufferAudioRenderer?
 
@@ -33,6 +34,15 @@ final class AudioRendererTap: @unchecked Sendable {
     /// When queued audio was dropped, played or not, and how much of it there was.
     var flushes: [(time: ContinuousClock.Instant, seconds: Double)] {
         lock.withLock { dropped }
+    }
+
+    /// Seconds of audio that the renderer that got samples last still has to play.
+    var reserve: Double? {
+        lock.withLock {
+            guard let latest, latestEnd.isNumeric else { return nil }
+
+            return (latestEnd - latest.timebase.time).seconds
+        }
     }
 
     init() {
@@ -52,6 +62,7 @@ final class AudioRendererTap: @unchecked Sendable {
                         dropped.append((.now, audible + silent))
                     }
                     (audible, silent) = (0, 0)
+                    latestEnd = .invalid
                 }
                 flush(renderer, Selector(("flush")))
             }
@@ -78,6 +89,11 @@ final class AudioRendererTap: @unchecked Sendable {
         lock.withLock { stalled = latest }
     }
 
+    /// It takes audio again, once it is asked to.
+    func endStall() {
+        lock.withLock { stalled = nil }
+    }
+
     func remove() {
         restore.forEach { $0() }
         restore = []
@@ -88,6 +104,7 @@ final class AudioRendererTap: @unchecked Sendable {
 
         lock.withLock {
             latest = renderer
+            latestEnd = samples.presentationTimeStamp + samples.duration
             if bytes.contains(where: { $0 != 0 }) {
                 audible += samples.duration.seconds
             } else {

@@ -1481,6 +1481,14 @@
           "sha256": "6e2429cf38c9286b456accb244fe0d4e71f833656b881a1c1f62d680370dc7a0"
         },
         {
+          "id": "0059-pcm-credit-across-pauses",
+          "path": "Build/Patches/mpv/0059-pcm-credit-across-pauses.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "19ff21be7fd9cdae5343806ad226d63afddeaaed6bab54add1f0e7bd050ea377"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

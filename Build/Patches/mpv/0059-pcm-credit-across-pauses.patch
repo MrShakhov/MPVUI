@@ -1,0 +1,111 @@
+Subject: [PATCH] ao_avfoundation: keep the read-ahead credit across pauses
+
+The bounded PCM feed (iOS, tvOS) may read as much as has been played since the
+last read. Turning the feed off for a pause restarted that count, so whatever
+had played since the last read was never read ahead again: up to the time a
+renderer goes without asking, on every pause. Only the 1% allowance for clock
+drift gave it back. After enough pauses the queue ran dry and audio dropped
+out until the next seek.
+
+Count what played before the feed is turned off. The time spent paused still
+adds nothing.
+
+A queue that runs dry left no trace, since mpv only notices short reads. Warn
+about it once per start, and log what is queued at a resume.
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -177,6 +177,7 @@ @implementation AVPPositionProbe
+     bool pcm_holds;
+     bool pcm_priming;
+     bool pcm_eof;               // the last read reached the stream's end
++    bool pcm_gap_logged;        // since the clock last started
+     double opt_max_lookahead;
+ 
+     // Start at a host time (unpause-host-time), on p->queue: the synchronizer
+@@ -1252,6 +1253,20 @@ static void pcm_pause_feeding(struct ao *ao, int64_t delay_ns)
+         DISPATCH_TIME_FOREVER, delay_ns / 10);
+ }
+ 
++// On p->queue: playback since the last call may be read ahead again.
++static void pcm_refill_credit(struct priv *p)
++{
++    int64_t now = mp_time_ns();
++    int64_t elapsed = MPCLAMP(now - p->pcm_credit_time_ns, 0,
++                             p->pcm_lookahead_ns);
++    p->pcm_credit_time_ns = now;
++    // Allow 1% device-clock drift. The renderer-lead limit remains exact,
++    // while this independent guard prevents consumption at decode speed.
++    int64_t refill = elapsed + elapsed / 100;
++    p->pcm_credit_ns = MPMIN(p->pcm_lookahead_ns,
++                            p->pcm_credit_ns + refill);
++}
++
+ // Toggle bounded PCM feed on p->queue. start()/stop() already hold queue;
+ // reentrancy check avoids deadlock with timer.
+ static void pcm_set_feeding(struct ao *ao, bool enabled)
+@@ -1259,7 +1274,10 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+     struct priv *p = ao->priv;
+ 
+     void (^block)(void) = ^{
+-        // Pausing cannot accumulate credit for a burst on resume.
++        // What played until a pause can be read ahead again. The pause itself
++        // cannot accumulate credit for a burst on resume.
++        if (p->feed_enabled)
++            pcm_refill_credit(p);
+         p->pcm_credit_time_ns = mp_time_ns();
+         p->feed_enabled = enabled;
+         pcm_cancel_pending_feed(p);
+@@ -1333,15 +1351,7 @@ static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
+     if (!p->pcm_lookahead_ns)
+         return samples;
+ 
+-    int64_t now = mp_time_ns();
+-    int64_t elapsed = MPCLAMP(now - p->pcm_credit_time_ns, 0,
+-                             p->pcm_lookahead_ns);
+-    p->pcm_credit_time_ns = now;
+-    // Allow 1% device-clock drift. The renderer-lead limit remains exact,
+-    // while this independent guard prevents consumption at decode speed.
+-    int64_t refill = elapsed + elapsed / 100;
+-    p->pcm_credit_ns = MPMIN(p->pcm_lookahead_ns,
+-                            p->pcm_credit_ns + refill);
++    pcm_refill_credit(p);
+     int64_t lead = MPMAX(0, p->end_time_av - media_time_ns);
+     int64_t available = MPMIN(p->pcm_credit_ns,
+                               MPMAX(0, p->pcm_lookahead_ns - lead));
+@@ -1423,6 +1433,13 @@ static void feed(struct ao *ao)
+         goto finish;
+     }
+ 
++    // Nothing else tells: the clock runs on, and mpv only sees short reads.
++    if (p->end_time_av >= 0 && cur_time_av > p->end_time_av && !p->pcm_gap_logged) {
++        p->pcm_gap_logged = true;
++        MP_WARN(ao, "silence for %.1f ms: the renderer's queue ran dry\n",
++                (cur_time_av - p->end_time_av) / 1e6);
++    }
++
+     if ((err = CMBlockBufferCreateWithMemoryBlock(
+         NULL,
+         data[0],
+@@ -1492,6 +1509,7 @@ static void pcm_run(struct ao *ao, int64_t start_at, bool cold, bool primed)
+ {
+     struct priv *p = ao->priv;
+     end_scheduled_start(ao);
++    p->pcm_gap_logged = false;
+     CMTime from = [p->synchronizer currentTime];
+     if (!CMTIME_IS_NUMERIC(from) || CMTimeCompare(from, kCMTimeZero) < 0)
+         from = kCMTimeZero;
+@@ -1576,6 +1594,12 @@ static void pcm_set_pause(struct ao *ao, bool paused)
+     void (^block)(void) = ^{
+         pcm_set_feeding(ao, !paused);
+         if (!paused) {
++            CMTime at = [p->synchronizer currentTime];
++            if (p->pcm_lookahead_ns && CMTIME_IS_NUMERIC(at)) {
++                MP_VERBOSE(ao, "resuming with %.0f ms queued, %.0f ms more may be read\n",
++                           (p->end_time_av - CMTimeGetNanoseconds(at)) / 1e6,
++                           p->pcm_credit_ns / 1e6);
++            }
+             // Paused by the driver and then primed: after an underrun, say.
+             pcm_run(ao, start_at, false, pcm_end_prime(p));
+         } else if (p->start.at_ns > mp_time_ns()) {
