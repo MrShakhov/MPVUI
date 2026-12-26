@@ -16,10 +16,12 @@ final class SyntheticCacheStream: @unchecked Sendable {
 
             return Unmanaged<SyntheticCacheStream>.fromOpaque(context).takeUnretainedValue().read(buffer, count: count)
         }
-        info.pointee.seek_fn = { context, offset in
-            guard let context else { return -1 }
+        if Unmanaged<SyntheticCacheStream>.fromOpaque(context).takeUnretainedValue().isSeekable {
+            info.pointee.seek_fn = { context, offset in
+                guard let context else { return -1 }
 
-            return Unmanaged<SyntheticCacheStream>.fromOpaque(context).takeUnretainedValue().seek(offset)
+                return Unmanaged<SyntheticCacheStream>.fromOpaque(context).takeUnretainedValue().seek(offset)
+            }
         }
         info.pointee.size_fn = { context in
             guard let context else { return -1 }
@@ -38,6 +40,7 @@ final class SyntheticCacheStream: @unchecked Sendable {
     private let length: Int64
     private let contents: Data?
     private let deliveryBytesPerSecond: Double?
+    private let isSeekable: Bool
     private let lock = NSCondition()
     private var position: Int64 = 0
     private var limit: Int64?
@@ -53,10 +56,12 @@ final class SyntheticCacheStream: @unchecked Sendable {
     init(length: Int64 = SyntheticCacheStream.bytesPerSecond * 60, deliveryBytesPerSecond: Double? = nil) {
         self.length = length
         self.deliveryBytesPerSecond = deliveryBytesPerSecond
+        isSeekable = true
         contents = nil
     }
 
-    init(contents: Data, deliveryBytesPerSecond: Double? = nil) {
+    init(contents: Data, deliveryBytesPerSecond: Double? = nil, isSeekable: Bool = true) {
+        self.isSeekable = isSeekable
         self.contents = contents
         length = Int64(contents.count)
         self.deliveryBytesPerSecond = deliveryBytesPerSecond

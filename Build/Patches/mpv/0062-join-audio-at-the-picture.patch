@@ -5,14 +5,23 @@ arrived, a second before the picture and later behind it. The frames shown in
 silence were also counted as if they had used up audio. Once the sound started,
 the picture stood still for about as long as the silence had lasted.
 
-Take audio once cache-pause-wait seconds of it follow the picture, start it when
-the picture on screen gets there, and time the next frame by what is queued
-then. A track that goes on after a gap joins the same way.
+While the demuxer reads again what the other tracks have already, take audio
+once cache-pause-wait seconds of it follow the picture. Start it when the
+picture on screen gets there, and time the next frame by what is queued then. A track that goes on after a gap joins the same way.
 
 diff --git a/demux/demux.c b/demux/demux.c
 --- a/demux/demux.c
 +++ b/demux/demux.c
-@@ -4627,6 +4627,11 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
+@@ -4587,6 +4587,8 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
+     }
+     for (int n = 0; n < in->num_streams; n++) {
+         struct demux_stream *ds = in->streams[n]->ds;
++        // (A subtitle stream only notices at its next cue that it caught up.)
++        r->rereading |= ds->eager && ds->refreshing;
+         if (ds->eager && !(!ds->queue->head && ds->eof) && !ds->ignore_eof) {
+             r->underrun |= !ds->reader_head && !ds->eof && !ds->still_image;
+             any_packets |= !!ds->reader_head;
+@@ -4627,6 +4629,11 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
      r->underrun &= !r->idle && in->threading;
      ots->reader = MP_ADD_PTS(ots->reader, in->ts_offset);
      ots->end = MP_ADD_PTS(ots->end, in->ts_offset);
@@ -24,6 +33,17 @@ diff --git a/demux/demux.c b/demux/demux.c
      if (ots->reader != MP_NOPTS_VALUE && ots->reader <= ots->end)
          ots->duration = ots->end - ots->reader;
      if (in->seeking || !any_packets)
+diff --git a/demux/demux.h b/demux/demux.h
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -44,6 +44,7 @@ struct demux_ctrl_ts_info {
+ 
+ struct demux_reader_state {
+     bool eof, underrun, idle;
++    bool rereading; // a new track is behind: going again over what was read
+     bool bof_cached, eof_cached;
+     struct demux_ctrl_ts_info ts_info;
+     struct demux_ctrl_ts_info ts_per_stream[STREAM_TYPE_COUNT];
 diff --git a/player/audio.c b/player/audio.c
 --- a/player/audio.c
 +++ b/player/audio.c
@@ -60,7 +80,7 @@ diff --git a/player/audio.c b/player/audio.c
          mpctx->shown_aframes += samples;
          double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;
          if (mpctx->video_status != STATUS_EOF)
-@@ -964,6 +970,29 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
+@@ -964,6 +970,30 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
      return true;
  }
  
@@ -84,13 +104,14 @@ diff --git a/player/audio.c b/player/audio.c
 +    struct demux_reader_state s;
 +    demux_get_reader_state(track->demuxer, &s);
 +    return mp_audio_can_join(pts, s.ts_per_stream[STREAM_AUDIO].end,
-+                             mpctx->opts->cache_pause_wait, s.underrun, s.idle);
++                             mpctx->opts->cache_pause_wait, s.underrun,
++                             s.rereading, s.idle);
 +}
 +
  // Look whether audio can be started yet - if audio has to start some time
  // after video.
  // Caller needs to ensure mpctx->restart_complete is OK
-@@ -975,6 +1004,9 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -975,6 +1005,9 @@ void audio_start_ao(struct MPContext *mpctx)
      double pts = MP_NOPTS_VALUE;
      if (!get_sync_pts(mpctx, &pts))
          return;
@@ -100,7 +121,7 @@ diff --git a/player/audio.c b/player/audio.c
      double apts = playing_audio_pts(mpctx);
      ao_c->start_lag = 0;
      if (pts != MP_NOPTS_VALUE && apts != MP_NOPTS_VALUE && pts < apts &&
-@@ -992,7 +1024,10 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -992,7 +1025,10 @@ void audio_start_ao(struct MPContext *mpctx)
          }
          if (!get_internal_paused(mpctx))
              mp_set_timeout(mpctx, diff);
@@ -112,7 +133,7 @@ diff --git a/player/audio.c b/player/audio.c
              MP_VERBOSE(mpctx, "delaying audio start %f vs. %f, diff=%f\n",
                         apts, pts, diff);
              mpctx->logged_async_diff = diff;
-@@ -1003,6 +1038,13 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -1003,6 +1039,13 @@ void audio_start_ao(struct MPContext *mpctx)
  
  start:
      MP_VERBOSE(mpctx, "starting audio playback\n");
@@ -126,7 +147,7 @@ diff --git a/player/audio.c b/player/audio.c
      ao_c->delaying_audio_start = false;
      ao_start(ao_c->ao);
      if (ao_c->start_held) {
-@@ -1086,6 +1128,14 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+@@ -1086,6 +1129,14 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
              ok = false;
          }
  
@@ -145,7 +166,7 @@ diff --git a/player/audio_join.h b/player/audio_join.h
 new file mode 100644
 --- /dev/null
 +++ b/player/audio_join.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,46 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -175,13 +196,16 @@ new file mode 100644
 +// reading the track from an earlier position, and the picture would have to
 +// wait for audio taken from there.
 +
-+// Whether the track has what it takes to start at pts: `wait` seconds are
-+// demuxed from there on. demuxed_to: the last timestamp demuxed. underrun:
-+// nothing is queued. idle: the demuxer doesn't read on (file end, full cache).
++// Whether to take audio for a start at pts. A track that is behind the others
++// first has to catch up, and is ready with `wait` seconds from pts on. After
++// that, waiting gains nothing: a live stream never gets further ahead.
++// demuxed_to: the last timestamp demuxed. underrun: nothing is queued.
++// rereading: the demuxer goes again over what it read for the other tracks.
++// idle: it doesn't read on (file end, full cache).
 +static inline bool mp_audio_can_join(double pts, double demuxed_to, double wait,
-+                                     bool underrun, bool idle)
++                                     bool underrun, bool rereading, bool idle)
 +{
-+    if (idle || pts == MP_NOPTS_VALUE)
++    if (!rereading || idle || pts == MP_NOPTS_VALUE)
 +        return true;
 +    if (demuxed_to == MP_NOPTS_VALUE)
 +        return !underrun;

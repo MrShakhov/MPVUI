@@ -77,6 +77,57 @@ struct MPVAudioTrackJoinTests {
         #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - picture.position) < 0.2)
     }
 
+    /// Like a broadcast: about 1.5 s are ever ahead of the picture, less than `cache-pause-wait`. With time shift, what
+    /// was read can be read again. The last subtitle is from 3 s and the next one comes at 19 s.
+    @Test(arguments: [false, true])
+    func `a new audio track starts in a live stream`(isSeekable: Bool) async throws {
+        let stream = try SyntheticCacheStream(contents: Data(contentsOf: TestPaths.multitrackMedia), isSeekable: isSeekable)
+        let bytesPerSecond = 21000.0
+        stream.hold(at: Int64(bytesPerSecond * 1.5))
+        let session = try NativePlaybackSession(options: [
+            "audio": "1",
+            "sid": "1",
+            "sub-auto": "no",
+            "cache": "yes",
+            "cache-pause": "no",
+            "cache-pause-wait": "3",
+            // The first subtitle lasts until 18 s. Going back for it would read the last one again too.
+            "demuxer-mkv-subtitle-preroll-secs-index": "0",
+            // The index is at the end of the file.
+            "index": "recreate",
+        ])
+        defer {
+            stream.release()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try session.registerStream(
+            protocol: "live",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SyntheticCacheStream.open
+        )
+        try await session.load(argument: "live://multitrack.mkv", named: "the live stream")
+        try session.command(["set", "pause", "no"])
+        let clock = ContinuousClock()
+        let start = clock.now
+        func deliver() {
+            stream.hold(at: Int64(bytesPerSecond * ((clock.now - start) / .seconds(1) + 1.5)))
+        }
+        try await eventually("playback", timeout: .seconds(15)) {
+            deliver()
+            return session.property("time-pos")?.doubleValue ?? 0 > 9
+        }
+        #expect(session.property("demuxer-cache-duration")?.doubleValue ?? 10 < 3)
+
+        try session.command(["set", "aid", "2"])
+        try await eventually("the new track plays with the picture") {
+            deliver()
+            return session.property("audio-codec-name")?.stringValue == "opus"
+                && abs((session.property("audio-pts")?.doubleValue ?? 0) - (session.property("time-pos")?.doubleValue ?? 10)) < 0.2
+        }
+        let startedAt = try #require(session.property("time-pos")?.doubleValue)
+        #expect(startedAt < 12, "It waited for something else")
+    }
+
     /// Track 2 ends at 6 s, track 3 has nothing from there to 12 s.
     @Test(arguments: [2, 3])
     func `the picture plays on when a late audio track has nothing to play`(track: Int) async throws {
