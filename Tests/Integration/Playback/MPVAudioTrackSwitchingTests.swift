@@ -7,6 +7,15 @@ import Testing
 @MainActor
 struct MPVAudioTrackSwitchingTests {
 
+    enum CachedChange: CaseIterable {
+
+        case playing
+        case paused
+        case twice
+        case afterSeek
+        case nearTheEnd
+    }
+
     /// The output queues seconds of audio, which a route change or a failure takes with it.
     @Test
     func `a reloaded output goes on from what was heard`() async throws {
@@ -110,6 +119,128 @@ struct MPVAudioTrackSwitchingTests {
         try await eventually("explicit seek still repositions video and subtitles") {
             abs((session.property("time-pos")?.doubleValue ?? 0) - 7) < 0.15
                 && MPVTextSubtitleParser.snapshot(from: session.property("sub-text-snapshot")).text == "long cue"
+        }
+    }
+
+    /// Any seek in the file would wait at the gate for good.
+    @Test(arguments: CachedChange.allCases)
+    func `a cached audio track plays without reading the file again`(change: CachedChange) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: ["start": change == .nearTheEnd ? "17" : "1"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        if change != .paused {
+            try session.command(["set", "pause", "no"])
+            try await eventually("playback") { session.property("audio-pts")?.doubleValue != nil }
+        }
+        if change == .afterSeek {
+            try session.command(["seek", "9", "absolute+exact"])
+        }
+        try session.command(["set", "aid", "2"])
+        if change == .twice {
+            try await eventually("the second track plays") { session.property("audio-codec-name")?.stringValue == "opus" }
+            try session.command(["set", "aid", "1"])
+        }
+        try session.command(["set", "pause", "no"])
+
+        let codec = change == .twice ? "aac" : "opus"
+        let position = switch change {
+        case .afterSeek: 9.0
+        case .nearTheEnd: 17.0
+        default: 1.0
+        }
+        try await eventually("the new track plays with the picture") {
+            session.property("audio-codec-name")?.stringValue == codec
+                && session.property("audio-pts")?.doubleValue ?? 0 > position + 1.5
+                && session.property("time-pos")?.doubleValue ?? 0 > position + 1.5
+                && abs(session.property("avsync")?.doubleValue ?? 10) < 0.15
+        }
+        #expect(stream.isArmed)
+        if change == .nearTheEnd {
+            try await eventually("the file ends") { session.property("eof-reached")?.boolValue == true }
+            #expect(session.property("time-pos")?.doubleValue ?? 0 > 20)
+        }
+    }
+
+    /// Subtitles still read the file again. Packets that are cached already must not be queued twice.
+    @Test
+    func `audio changes while subtitles read the file again leave no packets twice`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: ["gapless-audio": "no", "start": "17"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        try session.command(["set", "sid", "1"])
+        try await eventually("the file is read again") { stream.isBlocked }
+        for track in ["2", "1", "2"] {
+            try session.command(["set", "aid", track])
+        }
+        stream.resume()
+        try await eventually("the file is cached up to its end again") {
+            session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+        }
+
+        try session.command(["set", "aid", "1"])
+        try session.command(["set", "pause", "no"])
+        try await eventually("the file ends without playing the last seconds twice", timeout: .seconds(6)) {
+            session.property("eof-reached")?.boolValue == true
+        }
+    }
+
+    /// The other track takes about 60 kB from here to the end.
+    @Test
+    func `an audio track too large for the cache is read again`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: [
+            "demuxer-donate-buffer": "no",
+            "demuxer-max-back-bytes": "65536",
+        ])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        try session.command(["set", "aid", "2"])
+        try await eventually("the file is read again") { stream.isBlocked }
+        stream.resume()
+        try session.command(["set", "pause", "no"])
+        try await eventually("the new track plays with the picture") {
+            session.property("audio-codec-name")?.stringValue == "opus"
+                && session.property("audio-pts")?.doubleValue ?? 0 > 2
+                && abs(session.property("avsync")?.doubleValue ?? 10) < 0.15
+        }
+    }
+
+    /// Track 2 ends at 6 s, track 3 has nothing from there to 12 s.
+    @Test(arguments: [2, 3], [5.0, 7])
+    func `a cached track that ends or has a gap doesn't hold up the picture`(track: Int, start: Double) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("multitrack-uneven.mkv"))
+        let session = try await cachingSession(stream, options: ["start": "\(start)"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        try session.command(["set", "pause", "no"])
+        try session.command(["set", "aid", "\(track)"])
+
+        let clock = ContinuousClock()
+        try await eventually("playback") { session.property("time-pos")?.doubleValue ?? 0 > start + 0.2 }
+        let began = clock.now
+        let position = try #require(session.property("time-pos")?.doubleValue)
+        try await eventually("the picture passes the gap", timeout: .seconds(10)) {
+            session.property("time-pos")?.doubleValue ?? 0 > 13
+        }
+        #expect((clock.now - began) / .seconds(1) < 13 - position + 0.5)
+        #expect(stream.isArmed)
+        if track == 3, start > 6 {
+            #expect(session.property("audio-pts")?.doubleValue ?? 0 > 12.5)
+            #expect(abs(session.property("avsync")?.doubleValue ?? 10) < 0.15)
         }
     }
 
@@ -243,6 +374,32 @@ struct MPVAudioTrackSwitchingTests {
         #expect(after.handlesCreated == before.handlesCreated)
         #expect(after.seekingStateTransitions == before.seekingStateTransitions)
         #expect(player.lastError == nil)
+    }
+
+    /// Paused on track 1, with everything up to the end of the file read.
+    private func cachingSession(
+        _ stream: SeekGatedMediaStream,
+        options: [String: String]
+    ) async throws -> NativePlaybackSession {
+        let session = try NativePlaybackSession(options: [
+            "audio": "1",
+            "sid": "no",
+            "sub-auto": "no",
+            "cache": "yes",
+            "cache-secs": "60",
+            "demuxer-cache-other-audio": "yes",
+            "start": "1",
+        ].merging(options) { $1 })
+        try session.registerStream(
+            protocol: "gated",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SeekGatedMediaStream.open
+        )
+        try await session.load(argument: "gated://media.mkv", named: "the gated file")
+        try await eventually("the file is cached up to its end") {
+            session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+        }
+        return session
     }
 
     private func videoCacheDuration(_ session: NativePlaybackSession) -> Double? {
