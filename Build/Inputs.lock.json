@@ -1521,6 +1521,14 @@
           "sha256": "0acc6a8e4be8e206b332c32245f76d1372f6253909ada7e550cf14f9f683f9da"
         },
         {
+          "id": "0060-start-a-queue-lead-ahead",
+          "path": "Build/Patches/mpv/0060-start-a-queue-lead-ahead.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "26171da8d07824bf9ac7f35cb3ebea4e7f12e56a147e2338e2acf9d961fab295"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

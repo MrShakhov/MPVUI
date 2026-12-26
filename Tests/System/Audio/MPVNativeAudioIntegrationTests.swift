@@ -1118,6 +1118,58 @@ struct MPVNativeAudioIntegrationTests {
         #expect(abs(audio.number("time-pos") - 10) < 0.05)
     }
 
+    #if os(macOS)
+    /// A start gets a time so that its first frames show, and passthrough keeps one only with enough data.
+    @Test
+    func `the picture starts with passthrough from a slow source`() async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let stream = try SyntheticCacheStream(
+            contents: Data(contentsOf: TestPaths.testMedia("audio-eac3-atmos-flag.mka")),
+            deliveryBytesPerSecond: 240_000
+        )
+        let options = try screen.options.merging(atmos(hasPicture: true)) { _, new in new }
+            .merging(["audio-files": "testaudio\\://stream", "cache-pause": "no"]) { _, new in new }
+        let audio = try streamed(stream, options: options)
+        defer {
+            stream.release()
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try await audio.load(atmosFile(hasPicture: true))
+        try await audio.wait("playback") { audio.number("audio-pts") > 0.5 }
+
+        audio.logs = ""
+        try audio.command(["seek", "8", "absolute+exact"])
+        try await expectSoundWithPicture(audio, from: 8)
+        #expect(!audio.logs.contains(/missed|started again|falling back/), "\(audio.logs)")
+    }
+
+    /// Audio often begins a few milliseconds after the picture, and sometimes much later.
+    @Test(arguments: [0.02, 0.6])
+    func `sound that begins after the picture starts that much after it`(delay: Double) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let options = screen.options.merging(["vid": "auto", "audio-delay": String(delay)]) { _, new in new }
+        let audio = try Session(options: options)
+        defer { audio.close() }
+        try await audio.load(TestPaths.multitrackMedia)
+        try await audio.wait("playback") { audio.number("time-pos") > 2 }
+
+        // Loaded while playing, unlike the first time.
+        try audio.command(["loadfile", TestPaths.multitrackMedia.path])
+        try await audio.wait("the load") { audio.number("time-pos") < 1 }
+        try await audio.wait("playback") { audio.number("time-pos") > 1.5 }
+        #expect(abs(audio.number("avsync")) < 0.03, "\(audio.number("avsync"))")
+        let frames = tap.frames
+        let start = try #require(frames.lastIndex { ($0.notice ?? 0) < 0.05 })
+        let steps = zip(frames[start...], frames[start...].dropFirst()).map { $1.time - $0.time }
+        #expect(steps.count > 8 && steps.allSatisfy { $0 > 0.03 }, "\(steps)")
+    }
+    #endif
+
     /// Audio that changes its format at 4 s, for beside a video.
     private func stereoThenSurround() throws -> [String: String] {
         let parts = try [("audio-pcm-stereo.mka", 4), ("audio-pcm-5.1.mka", 6)].map { name, length in
