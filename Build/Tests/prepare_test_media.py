@@ -28,7 +28,7 @@ DOLBY_VISION_CHART = SCRIPTS.parents[1] / "Example/Sources/MPVUIExample/Resource
 INBAND_DOLBY_VISION = "dolby-vision-inband.hevc"
 GROUPS = {
     "baseline": (("ffmpeg",), ("baseline.mp4", "baseline.en.srt", "baseline.es.srt")),
-    "multitrack": (("ffmpeg", "ffprobe"), ("multitrack.mkv",)),
+    "multitrack": (("ffmpeg", "ffprobe"), ("multitrack.mkv", "multitrack-uneven.mkv")),
     "video": (
         ("ffmpeg",),
         (

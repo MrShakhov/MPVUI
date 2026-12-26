@@ -285,6 +285,25 @@ struct MPVHostPresentationTests {
         }
     }
 
+    /// Frames are queued half a second ahead, and the new sound must not take that for the position.
+    @Test
+    func `an audio change keeps the position with the clock`() async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let session = try screen.session(options: ["aid": "1", "avfoundation-queue-lead-ms": "500"])
+        defer { session.close() }
+        try await session.load(TestPaths.multitrackMedia)
+        try session.command(["set", "pause", "no"])
+        try await eventually("playback") { (session.property("time-pos")?.doubleValue ?? 0) > 1.5 }
+
+        try session.command(["set", "aid", "2"])
+        let picture = try await session.watchPicture(for: 2)
+        #expect(picture.longestStand < 0.2)
+        #expect(abs(picture.drift) < 0.1)
+        #expect(session.property("audio-codec-name")?.stringValue == "opus")
+        #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - picture.position) < 0.1)
+    }
+
     /// A step isn't playback, so its frame doesn't wait for the display's lead.
     @Test
     func `a frame step shows its frame at once`() async throws {
