@@ -3,8 +3,7 @@ import AVFoundation
 import Foundation
 import ObjectiveC
 
-/// Records when a layer's `AVSampleBufferVideoRenderer` gets each frame and when it is due. Affects the whole process
-/// until `remove()`.
+/// Records when a layer's `AVSampleBufferVideoRenderer` gets each frame and when it is due, until `remove()`.
 final class VideoRendererTap: @unchecked Sendable {
 
     struct Frame {
@@ -24,20 +23,32 @@ final class VideoRendererTap: @unchecked Sendable {
 
     private typealias Enqueue = @convention(c) (AVSampleBufferVideoRenderer, Selector, CMSampleBuffer) -> Void
 
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var taps: [VideoRendererTap] = []
+
+    /// Replaces the method once for the process, since tests with a tap can overlap.
+    private static let install: Void = {
+        let selector = NSSelectorFromString("enqueueSampleBuffer:")
+        let method = class_getInstanceMethod(AVSampleBufferVideoRenderer.self, selector)!
+        let enqueue = unsafeBitCast(method_getImplementation(method), to: Enqueue.self)
+        let block: @convention(block) (AVSampleBufferVideoRenderer, CMSampleBuffer) -> Void = { renderer, frame in
+            lock.withLock { taps.first { $0.renderer === renderer }?.record(frame) }
+            enqueue(renderer, selector, frame)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }()
+
     /// The host clock, in seconds.
     static var now: Double {
         CMClockGetTime(CMClockGetHostTimeClock()).seconds
     }
 
-    private let lock = NSLock()
     private let renderer: AVSampleBufferVideoRenderer
-    private let method: Method
-    private let original: IMP
     private var recorded: [Frame] = []
 
     /// In the order they came.
     var frames: [Frame] {
-        lock.withLock { recorded }
+        Self.lock.withLock { recorded }
     }
 
     /// The renderer's clock. A start that is set but still ahead already runs it, from an earlier time.
@@ -47,23 +58,18 @@ final class VideoRendererTap: @unchecked Sendable {
 
     init(_ layer: AVSampleBufferDisplayLayer) {
         renderer = layer.sampleBufferRenderer
-        let selector = NSSelectorFromString("enqueueSampleBuffer:")
-        method = class_getInstanceMethod(type(of: renderer), selector)!
-        original = method_getImplementation(method)
-        let enqueue = unsafeBitCast(original, to: Enqueue.self)
-        let block: @convention(block) (AVSampleBufferVideoRenderer, CMSampleBuffer) -> Void = { [self] target, frame in
-            if target === renderer {
-                let time = frame.presentationTimeStamp.seconds
-                let notice = target.timebase.rate > 0 ? time - target.timebase.time.seconds : nil
-                lock.withLock { recorded.append(Frame(time: time, enqueued: Self.now, notice: notice)) }
-            }
-            enqueue(target, selector, frame)
-        }
-        method_setImplementation(method, imp_implementationWithBlock(block))
+        Self.install
+        Self.lock.withLock { Self.taps.append(self) }
     }
 
     func remove() {
-        method_setImplementation(method, original)
+        Self.lock.withLock { Self.taps.removeAll { $0 === self } }
+    }
+
+    private func record(_ frame: CMSampleBuffer) {
+        let time = frame.presentationTimeStamp.seconds
+        let notice = renderer.timebase.rate > 0 ? time - renderer.timebase.time.seconds : nil
+        recorded.append(Frame(time: time, enqueued: Self.now, notice: notice))
     }
 }
 #endif

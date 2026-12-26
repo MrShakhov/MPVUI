@@ -154,11 +154,6 @@ struct MPVHostPresentationTests {
         defer { session.close() }
         try await play(session, until: 1, then: stop)
 
-        if stop == "playback-hold" {
-            // Media mode answers a redraw with the last frame it has queued.
-            try session.command(["show-text", "redraw"])
-            try await Task.sleep(for: .milliseconds(100))
-        }
         let before = tap.frames.count
         let stopped = tap.clock
         let asked = VideoRendererTap.now
@@ -172,9 +167,7 @@ struct MPVHostPresentationTests {
         } else {
             try #require(first.element.due) - asked
         }
-        // The frame after the one a redraw brought is up to a frame further away.
-        let isFurther = presentation == "media" && stop == "playback-hold"
-        #expect((0.23 ..< (isFurther ? 0.34 : 0.27)).contains(due), "\(due)")
+        #expect((0.23 ..< 0.27).contains(due), "\(due)")
     }
 
     /// The renderer takes few frames while its clock is short of the start, whatever the frame rate.

@@ -24,11 +24,6 @@ Frames go to the layer until the start although it reports itself not ready. It
 does so after a few frames while its clock is short of the start, and at 50 fps
 the rest came too late.
 
-Sound that begins after the picture (common with E-AC-3) starts that much after
-it, as at a paused restart, and the picture keeps its pace until then. The
-core's own delayed audio start gave the first two frames one time and rushed the
-next ten.
-
 A start with unpause-host-time that comes before a seek has loaded is kept
 without sound too. The picture used to run ahead by the wait.
 
@@ -37,10 +32,6 @@ to bring the newest of them forward, by now up to a whole lead.
 
 Subtitles read between a pause and its stop are drawn. All frames went to the
 display without them by then, and a paused player got no other.
-
-In media mode a redraw in a pause for buffering or a hold shows the newest
-frame and drops the queue. Such frames count as shown, or the picture would
-stand for two leads.
 
 diff --git a/audio/out/buffer.c b/audio/out/buffer.c
 --- a/audio/out/buffer.c
@@ -65,26 +56,6 @@ diff --git a/audio/out/buffer.c b/audio/out/buffer.c
      return ao->driver->control(ao, AOCONTROL_CAN_START_AT_HOST_TIME, NULL) == CONTROL_TRUE;
  }
  
-diff --git a/player/audio.c b/player/audio.c
---- a/player/audio.c
-+++ b/player/audio.c
-@@ -982,12 +982,15 @@ void audio_start_ao(struct MPContext *mpctx)
-     {
-         double diff = mp_audio_start_lag(pts, apts, mpctx->opts->playback_speed);
-         if (mp_audio_start_lag_prepares(get_internal_paused(mpctx),
--                                        mpctx->opts->audio_prepare_paused, diff))
-+                                        mpctx->opts->audio_prepare_paused ||
-+                                        mpctx->start_hold, diff))
-         {
-             // Start (paused) now; the unpause schedules the lag.
-             MP_VERBOSE(mpctx, "audio starts %.1f ms after video: output started "
-                        "now, started that long after the unpause\n", diff * 1e3);
-             ao_c->start_lag = diff;
-+            // The output's delay will include the lag (ao_set_paused_at()).
-+            mpctx->delay += apts - pts;
-             goto start;
-         }
-         if (!get_internal_paused(mpctx))
 diff --git a/player/core.h b/player/core.h
 --- a/player/core.h
 +++ b/player/core.h
@@ -130,7 +101,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  }
  
  // The host time unpause-host-time asks this unpause to start at, as
-@@ -197,6 +199,54 @@ static int64_t take_scheduled_start(struct MPContext *mpctx, int64_t now)
+@@ -197,6 +199,51 @@ static int64_t take_scheduled_start(struct MPContext *mpctx, int64_t now)
      return at;
  }
  
@@ -160,14 +131,11 @@ diff --git a/player/playloop.c b/player/playloop.c
 +        return 0;
 +    }
 +
-+    // The frames still to be shown, unless the VO shows one of them already.
-+    double picture = vo_get_paused_picture(mpctx->video_out);
 +    int64_t offsets[MAX_NUM_VO_PTS];
 +    int count = 0;
 +    for (int n = 0; n < mpctx->num_past_frames; n++) {
 +        double pts = mpctx->past_frames[n].pts;
-+        if (pts == MP_NOPTS_VALUE || mpctx->video_pts == MP_NOPTS_VALUE ||
-+            (picture != MP_NOPTS_VALUE && pts <= picture + 1e-6))
++        if (pts == MP_NOPTS_VALUE || mpctx->video_pts == MP_NOPTS_VALUE)
 +            break;
 +        offsets[count++] = MP_TIME_S_TO_NS((mpctx->video_pts - pts) /
 +                                           mpctx->video_speed);
@@ -185,7 +153,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  // The value passed here is the new value for mpctx->opts->pause
  static void handle_playback_time(struct MPContext *mpctx);
  
-@@ -244,7 +294,12 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+@@ -244,7 +291,12 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
          mpctx->paused = internal_paused;
  
          int64_t now = mp_time_ns();
@@ -199,7 +167,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          mp_pause_clock_set(&mpctx->pause_clock, internal_paused,
                             start_at ? start_at : now);
  
-@@ -1036,12 +1091,9 @@ static void handle_update_subtitles(struct MPContext *mpctx)
+@@ -1036,12 +1088,9 @@ static void handle_update_subtitles(struct MPContext *mpctx)
          struct track *track = mpctx->tracks[n];
          if (track->type == STREAM_SUB && !track->demuxer_ready) {
              bool read = update_subtitles(mpctx, mpctx->playback_pts);
@@ -215,7 +183,7 @@ diff --git a/player/playloop.c b/player/playloop.c
              break;
          }
      }
-@@ -1375,7 +1427,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1375,7 +1424,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
  
      handle_update_cache(mpctx);
  
@@ -225,7 +193,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          mpctx->video_status = STATUS_PLAYING;
          get_relative_time(mpctx);
          mp_wakeup_core(mpctx);
-@@ -1391,9 +1444,26 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1391,9 +1441,26 @@ static void handle_playback_restart(struct MPContext *mpctx)
              execute_queued_seek(mpctx);
              return;
          }
@@ -253,7 +221,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  
      if (!mpctx->restart_complete) {
          mpctx->hrseek_active = false;
-@@ -1440,6 +1510,11 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1440,6 +1507,11 @@ static void handle_playback_restart(struct MPContext *mpctx)
              mpctx->audio_status == STATUS_EOF)
              mpctx->seek = (struct seek_params){0};
      }
@@ -339,66 +307,7 @@ diff --git a/player/sub.c b/player/sub.c
 diff --git a/video/out/vo.c b/video/out/vo.c
 --- a/video/out/vo.c
 +++ b/video/out/vo.c
-@@ -162,6 +162,7 @@ struct vo_internal {
- 
-     int64_t flip_queue_offset; // queue flip events at most this much in advance
-     struct mp_pause_clock pause_clock; // core thread's pauses, see vo_pause_clock.h
-+    double paused_picture_pts;  // see vo_get_paused_picture()
-     int64_t timing_offset;     // same (but from options; not VO configured)
- 
-     int64_t delayed_count;
-@@ -299,6 +300,7 @@ static struct vo *vo_create(bool probing, struct mpv_global *global,
-         .dispatch = mp_dispatch_create(vo),
-         .req_frames = 1,
-         .estimated_vsync_jitter = -1,
-+        .paused_picture_pts = MP_NOPTS_VALUE,
-         .stats = stats_ctx_create(vo, global, "vo"),
-     };
-     mp_dispatch_set_wakeup_fn(vo->in->dispatch, dispatch_wakeup_cb, vo);
-@@ -711,6 +713,7 @@ static void forget_frames(struct vo *vo)
-         in->current_frame->num_vsyncs = 0; // but reset future repeats
-         in->current_frame->display_synced = false; // mark discontinuity
-     }
-+    in->paused_picture_pts = MP_NOPTS_VALUE;
- }
- 
- // VOs which have no special requirements on UI event loops etc. can set the
-@@ -1291,6 +1294,8 @@ void vo_set_paused_showing(struct vo *vo, bool paused, int64_t resume_at_ns,
-                            !paused && resume_at_ns > now ? resume_at_ns : now);
-         in->pause_clock.has_shown_pts = paused && shown_pts != MP_NOPTS_VALUE;
-         in->pause_clock.shown_pts = in->pause_clock.has_shown_pts ? shown_pts : 0;
-+        if (paused)
-+            in->paused_picture_pts = MP_NOPTS_VALUE;
-         if (paused && vo->driver->pause_now)
-             vo->driver->pause_now(vo, &in->pause_clock);
-         if (in->paused && in->dropped_frame) {
-@@ -1303,6 +1308,25 @@ void vo_set_paused_showing(struct vo *vo, bool paused, int64_t resume_at_ns,
-     mp_mutex_unlock(&in->lock);
- }
- 
-+// Called by the driver: while paused, it put this frame on screen in place of
-+// the ones it had queued.
-+void vo_set_paused_picture(struct vo *vo, double pts)
-+{
-+    mp_mutex_lock(&vo->in->lock);
-+    vo->in->paused_picture_pts = pts;
-+    mp_mutex_unlock(&vo->in->lock);
-+}
-+
-+// The frame of vo_set_paused_picture() in this pause or the last, or
-+// MP_NOPTS_VALUE: the queued frames are still to be shown.
-+double vo_get_paused_picture(struct vo *vo)
-+{
-+    mp_mutex_lock(&vo->in->lock);
-+    double r = vo->in->paused_picture_pts;
-+    mp_mutex_unlock(&vo->in->lock);
-+    return r;
-+}
-+
- int64_t vo_get_drop_count(struct vo *vo)
- {
-     mp_mutex_lock(&vo->in->lock);
-@@ -1406,6 +1430,16 @@ void vo_set_queue_params(struct vo *vo, int64_t offset_ns, int num_req_frames)
+@@ -1406,6 +1406,16 @@ void vo_set_queue_params(struct vo *vo, int64_t offset_ns, int num_req_frames)
      mp_mutex_unlock(&in->lock);
  }
  
@@ -428,13 +337,11 @@ diff --git a/video/out/vo.h b/video/out/vo.h
      bool scheduled_resume;
      // Set by the driver in preinit: a reconfig keeps the frames it has drawn
      // presented (they are in its own queue), so a reconfig waits only for the
-@@ -593,6 +594,9 @@ int vo_query_and_reset_events(struct vo *vo, int events);
+@@ -593,6 +594,7 @@ int vo_query_and_reset_events(struct vo *vo, int events);
  struct mp_image *vo_get_current_frame(struct vo *vo);
  void vo_set_queue_params(struct vo *vo, int64_t offset_ns, int num_req_frames);
  int vo_get_num_req_frames(struct vo *vo);
 +int64_t vo_get_queue_lead(struct vo *vo);
-+void vo_set_paused_picture(struct vo *vo, double pts);
-+double vo_get_paused_picture(struct vo *vo);
  double vo_get_vsync_interval(struct vo *vo);
  double vo_get_estimated_vsync_interval(struct vo *vo);
  double vo_get_estimated_vsync_jitter(struct vo *vo);
@@ -506,20 +413,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  static void host_redraw_queued_osd(struct vo *vo)
  {
      struct priv *p = vo->priv;
-@@ -4097,8 +4101,11 @@ static void flip_page(struct vo *vo)
-             }
- 
-             bool video_enqueued = enqueue_video_sample(vo, video_buf);
--            if (video_enqueued)
-+            if (video_enqueued) {
-                 p->reset_flush_pending = false;
-+                if (replaces_paused_picture(p))
-+                    vo_set_paused_picture(vo, p->next_pts);
-+            }
-             if (video_enqueued && p->presentation_host) {
-                 if (p->host_replace_paused) {
-                     host_clear_enqueued(p);
-@@ -4164,6 +4171,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -4164,6 +4168,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      // from before the seek and up to the queue lead later than the picture on
      // screen. The picture stays until the seek's first frame.
      p->next_is_redraw = frame->still && frame->pts <= 0;
