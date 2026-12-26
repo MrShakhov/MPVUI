@@ -1,0 +1,79 @@
+Subject: [PATCH] player: time video to audio that is still draining
+
+Frames are timed by the audio only while audio_status is STATUS_PLAYING. Once
+all audio is decoded and with the output, the status is STATUS_DRAINING, and
+frames follow the time of the first one until the end of the file. An output
+that takes many seconds ahead gets there right after a start or a seek near the
+end, so whatever its clock was late by at the start stays.
+
+The output's delay stays valid until it has played everything, so keep timing
+frames by it up to the end of the audio. Frames after that follow the last one,
+as before.
+
+On passthrough whose length wasn't known at its start, AVPlayer's clock stops
+about 0.1 s before the end of the data, and the driver waits 0.25 s before it
+takes that for the end. Let the delay run out meanwhile, or frames wait for it.
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -1040,6 +1040,12 @@ static bool avp_publish_clock(struct ao *ao)
+     }
+     bool drained = (p->avp_eof && !p->stash_len && p->es_pts - position <= sample_ns) ||
+                    avp_stream_tail_drained(ao, position, rate, clock_valid);
++    if (!drained && p->avp_eof_parked_since) {
++        // The clock stopped short of the end. Frames follow the delay, so it
++        // runs out meanwhile.
++        delay = MPMAX(delay - MPMAX(now - p->avp_eof_parked_since, 0), 0);
++        rate = 1;
++    }
+     // Device underrun permits refill/re-arm start(). Reuse item; EOF/seek
+     // starts new epoch.
+     bool underrun = !p->avp_eof && p->avp_start_deadline < 0 && !delay;
+diff --git a/player/video.c b/player/video.c
+--- a/player/video.c
++++ b/player/video.c
+@@ -335,6 +335,15 @@ static void check_framedrop(struct MPContext *mpctx, struct vo_chain *vo_c)
+     }
+ }
+ 
++// Whether the audio output's delay is the time frames follow. Once all audio is
++// decoded, up to its end: mpctx->delay is how much of it follows the frame.
++static bool video_follows_audio(struct MPContext *mpctx)
++{
++    return mpctx->audio_status == STATUS_PLAYING ||
++           (mpctx->audio_status == STATUS_DRAINING && mpctx->ao &&
++            mpctx->delay > 0);
++}
++
+ /* Modify video timing to match the audio timeline. There are two main
+  * reasons this is needed. First, video and audio can start from different
+  * positions at beginning of file or after a seek (MPlayer starts both
+@@ -348,7 +357,7 @@ static void adjust_sync(struct MPContext *mpctx, double v_pts, double frame_time
+ {
+     struct MPOpts *opts = mpctx->opts;
+ 
+-    if (mpctx->audio_status != STATUS_PLAYING)
++    if (!video_follows_audio(mpctx))
+         return;
+ 
+     double a_pts = written_audio_pts(mpctx) + opts->audio_delay - mpctx->delay;
+@@ -600,7 +609,7 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
+         mpctx->time_frame = 0;
+     } else if (mpctx->display_sync_active || vo->opts->video_sync == VS_NONE) {
+         // don't touch the timing
+-    } else if (mpctx->audio_status == STATUS_PLAYING &&
++    } else if (video_follows_audio(mpctx) &&
+                mpctx->video_status == STATUS_PLAYING &&
+                !ao_untimed(mpctx->ao))
+     {
+@@ -644,8 +653,7 @@ static void update_av_diff(struct MPContext *mpctx, double offset)
+ 
+     mpctx->last_av_difference = 0;
+ 
+-    if (mpctx->audio_status != STATUS_PLAYING ||
+-        mpctx->video_status != STATUS_PLAYING)
++    if (!video_follows_audio(mpctx) || mpctx->video_status != STATUS_PLAYING)
+         return;
+ 
+     if (mpctx->vo_chain && mpctx->vo_chain->is_sparse)
