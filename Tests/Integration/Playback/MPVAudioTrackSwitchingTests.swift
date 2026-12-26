@@ -165,9 +165,10 @@ struct MPVAudioTrackSwitchingTests {
         }
     }
 
-    /// Subtitles still read the file again. Packets that are cached already must not be queued twice.
-    @Test
-    func `audio changes while subtitles read the file again leave no packets twice`() async throws {
+    /// Subtitles still read the file again. Packets that are cached already must not be queued twice,
+    /// whether the track was selected at that time (1) or only cached (2).
+    @Test(arguments: ["1", "2"])
+    func `audio changes while subtitles read the file again leave no packets twice`(played: String) async throws {
         let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
         let session = try await cachingSession(stream, options: ["gapless-audio": "no", "start": "17"])
         defer {
@@ -185,7 +186,7 @@ struct MPVAudioTrackSwitchingTests {
             session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
         }
 
-        try session.command(["set", "aid", "1"])
+        try session.command(["set", "aid", played])
         try session.command(["set", "pause", "no"])
         try await eventually("the file ends without playing the last seconds twice", timeout: .seconds(6)) {
             session.property("eof-reached")?.boolValue == true
