@@ -52,6 +52,13 @@ final class SeekGatedMediaStream: @unchecked Sendable {
         return blocked
     }
 
+    /// Whether the seek that `arm()` holds is still to come.
+    var isArmed: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return gateNextSeek
+    }
+
     init(_ url: URL) throws {
         file = try FileHandle(forReadingFrom: url)
         size = try Int64(file.seekToEnd())
