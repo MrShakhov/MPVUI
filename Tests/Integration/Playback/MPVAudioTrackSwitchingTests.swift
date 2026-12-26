@@ -193,6 +193,54 @@ struct MPVAudioTrackSwitchingTests {
         }
     }
 
+    /// Track 2 has come to about 2 s when subtitles read the file again from 4 s on, 11 s before the picture. What it misses
+    /// in between must not count as cached.
+    @Test
+    func `a change before the last one caught up leaves no gap in the cache`() async throws {
+        let stream = try SyntheticCacheStream(contents: Data(contentsOf: TestPaths.multitrackMedia))
+        let session = try NativePlaybackSession(options: [
+            "audio": "1",
+            "sid": "no",
+            "sub-auto": "no",
+            "cache": "yes",
+            "cache-pause": "no",
+            "cache-secs": "60",
+            // Nothing is kept until the first change.
+            "demuxer-cache-other-audio": "no",
+            "pause": "yes",
+        ])
+        defer {
+            stream.release()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try session.registerStream(
+            protocol: "held",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SyntheticCacheStream.open
+        )
+        func isCachedToTheEnd() -> Bool {
+            session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+        }
+        try await session.load(argument: "held://media.mkv", named: "the held file")
+        try await eventually("the file is cached up to its end") { isCachedToTheEnd() }
+        try session.command(["set", "demuxer-cache-other-audio", "yes"])
+
+        stream.hold(at: 40000)
+        try session.command(["set", "aid", "2"])
+        try await eventually("track 2 is read up to the held offset") { stream.isWaiting }
+        try session.command(["set", "aid", "no"])
+        try session.command(["seek", "15", "absolute+exact"])
+        try await eventually("the picture is far past it") { session.property("time-pos")?.doubleValue ?? 0 > 14.9 }
+        try session.command(["set", "sid", "1"])
+        stream.release()
+        try await eventually("the file is cached up to its end again") { isCachedToTheEnd() }
+
+        try session.command(["set", "aid", "2"])
+        let ranges = try #require(session.property("demuxer-cache-state")?.mapValue?["seekable-ranges"]?.arrayValue)
+        let start = try #require(ranges.last?.mapValue?["start"]?.doubleValue)
+        #expect(start > 3)
+    }
+
     /// The other track takes about 60 kB from here to the end.
     @Test
     func `an audio track too large for the cache is read again`() async throws {

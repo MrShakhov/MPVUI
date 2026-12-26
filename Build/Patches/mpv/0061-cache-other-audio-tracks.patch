@@ -80,7 +80,7 @@ diff --git a/demux/demux.c b/demux/demux.c
  }
  
  static void clear_cached_range(struct demux_internal *in,
-@@ -861,6 +869,115 @@ static void wakeup_ds(struct demux_stream *ds)
+@@ -861,6 +869,116 @@ static void wakeup_ds(struct demux_stream *ds)
      }
  }
  
@@ -144,11 +144,12 @@ diff --git a/demux/demux.c b/demux/demux.c
 +    }
 +}
 +
-+// The demuxer is about to read packets again that are already queued. Without
-+// a way to tell them apart, a kept stream has to start over.
-+static void refresh_kept_stream(struct demux_stream *ds)
++// The demuxer is about to read again from start on, packets included that are
++// already queued. A kept stream has to start over without a way to tell them
++// apart, or if it was still behind start: it would miss those in between.
++static void refresh_kept_stream(struct demux_stream *ds, double start)
 +{
-+    ds->refreshing = ds->queue->tail &&
++    ds->refreshing = ds->queue->tail && ds->queue->last_ts >= start &&
 +                     (ds->queue->correct_dts || ds->queue->correct_pos);
 +    if (!ds->refreshing) {
 +        ds_clear_reader_queue_state(ds);
@@ -196,7 +197,7 @@ diff --git a/demux/demux.c b/demux/demux.c
  static void update_stream_selection_state(struct demux_internal *in,
                                            struct demux_stream *ds)
  {
-@@ -897,6 +1014,8 @@ static void update_stream_selection_state(struct demux_internal *in,
+@@ -897,6 +1015,8 @@ static void update_stream_selection_state(struct demux_internal *in,
      if (!any_streams)
          in->blocked = false;
  
@@ -205,7 +206,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      ds_clear_reader_state(ds, true);
  
      // Make sure any stream reselection or addition is reflected in the seek
-@@ -906,7 +1025,7 @@ static void update_stream_selection_state(struct demux_internal *in,
+@@ -906,7 +1026,7 @@ static void update_stream_selection_state(struct demux_internal *in,
      for (int n = 0; n < in->num_ranges; n++) {
          struct demux_cached_range *range = in->ranges[n];
  
@@ -214,7 +215,7 @@ diff --git a/demux/demux.c b/demux/demux.c
              clear_queue(range->streams[ds->index]);
  
          update_seek_ranges(range);
-@@ -914,6 +1033,11 @@ static void update_stream_selection_state(struct demux_internal *in,
+@@ -914,6 +1034,11 @@ static void update_stream_selection_state(struct demux_internal *in,
  
      free_empty_cached_ranges(in);
  
@@ -226,7 +227,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      wakeup_ds(ds);
  }
  
-@@ -937,6 +1061,7 @@ static void add_missing_streams(struct demux_internal *in,
+@@ -937,6 +1062,7 @@ static void add_missing_streams(struct demux_internal *in,
              .range = range,
          };
          clear_queue(queue);
@@ -234,7 +235,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          MP_TARRAY_APPEND(range, range->streams, range->num_streams, queue);
          mp_assert(range->streams[ds->index] == queue);
      }
-@@ -1677,6 +1802,10 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1677,6 +1803,10 @@ static void attempt_range_joining(struct demux_internal *in)
          struct demux_queue *q1 = current->streams[n];
          struct demux_queue *q2 = next->streams[n];
  
@@ -245,7 +246,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          if (!ds->global_correct_pos && !ds->global_correct_dts) {
              MP_WARN(in, "stream %d: ranges unjoinable\n", n);
              goto failed;
-@@ -1745,6 +1874,16 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1745,6 +1875,16 @@ static void attempt_range_joining(struct demux_internal *in)
          struct demux_stream *ds = in->streams[n]->ds;
          mp_assert(ds->queue == q1);
  
@@ -262,7 +263,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          // First new packet that is appended to the current range.
          struct demux_packet *join_point = q2->head;
  
-@@ -1774,7 +1913,7 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1774,7 +1914,7 @@ static void attempt_range_joining(struct demux_internal *in)
  
          // A reader that ran out of packets waits to be woken. Packets added
          // later would do it, but a full cache adds none.
@@ -271,16 +272,16 @@ diff --git a/demux/demux.c b/demux/demux.c
              ds->reader_head = join_point;
              wakeup_ds(ds);
          }
-@@ -1797,6 +1936,8 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1797,6 +1937,8 @@ static void attempt_range_joining(struct demux_internal *in)
  
          // For moving demuxer position.
          ds->refreshing = ds->selected;
 +        if (ds->kept)
-+            refresh_kept_stream(ds);
++            refresh_kept_stream(ds, next->seek_end - 1.0);
      }
  
      for (int n = 0; n < next->num_metadata; n++) {
-@@ -2018,7 +2159,7 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+@@ -2018,7 +2160,7 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
  
      struct demux_queue *queue = ds->queue;
  
@@ -289,7 +290,7 @@ diff --git a/demux/demux.c b/demux/demux.c
  
      if (!drop) {
          // If libavformat splits packets, some packets will have pos unset, so
-@@ -2049,7 +2190,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+@@ -2049,7 +2191,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
          return;
      }
  
@@ -299,7 +300,7 @@ diff --git a/demux/demux.c b/demux/demux.c
  
      if (in->cache && in->d_user->opts->disk_cache && !dp->is_wrapped_avframe) {
          int64_t pos = demux_cache_write(in->cache, dp);
-@@ -2115,8 +2257,9 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+@@ -2115,8 +2258,9 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
      // May need to reduce backward cache.
      prune_old_packets(in);
  
@@ -311,7 +312,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          // FFmpeg's animated WebP demuxer supplies per-frame durations but no
          // stream duration. Include the final frame's display interval instead
          // of reporting only its starting timestamp as the animation length.
-@@ -2195,11 +2338,11 @@ static bool read_packet(struct demux_internal *in)
+@@ -2195,11 +2339,11 @@ static bool read_packet(struct demux_internal *in)
          } else {
              if (lazy_stream_needs_wait(ds)) {
                  read_more = true;
@@ -325,7 +326,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          if (ds->eager && ds->queue->last_ts != MP_NOPTS_VALUE &&
              in->min_secs > 0 && ds->base_ts != MP_NOPTS_VALUE &&
              ds->queue->last_ts >= ds->base_ts &&
-@@ -2210,7 +2353,8 @@ static bool read_packet(struct demux_internal *in)
+@@ -2210,7 +2354,8 @@ static bool read_packet(struct demux_internal *in)
              if (!in->hyst_active)
                  prefetch_more |= ds->queue->last_ts - ds->base_ts < in->min_secs;
          }
@@ -335,7 +336,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      }
  
      MP_TRACE(in, "bytes=%zd, read_more=%d prefetch_more=%d, refresh_more=%d\n",
-@@ -2259,7 +2403,7 @@ static bool read_packet(struct demux_internal *in)
+@@ -2259,7 +2404,7 @@ static bool read_packet(struct demux_internal *in)
          for (int n = 0; n < in->num_streams; n++) {
              struct demux_stream *ds = in->streams[n]->ds;
              in->current_range->streams[n]->is_bof =
@@ -344,7 +345,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          }
      }
  
-@@ -2312,20 +2456,51 @@ static void prune_old_packets(struct demux_internal *in)
+@@ -2312,20 +2457,51 @@ static void prune_old_packets(struct demux_internal *in)
      // big.
      while (1) {
          uint64_t fw_bytes = 0;
@@ -397,7 +398,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          double earliest_ts = MP_NOPTS_VALUE;
          struct demux_stream *earliest_stream = NULL;
  
-@@ -2333,6 +2508,9 @@ static void prune_old_packets(struct demux_internal *in)
+@@ -2333,6 +2509,9 @@ static void prune_old_packets(struct demux_internal *in)
              struct demux_queue *queue = range->streams[n];
              struct demux_stream *ds = queue->ds;
  
@@ -407,7 +408,7 @@ diff --git a/demux/demux.c b/demux/demux.c
              if (queue->head && queue->head != ds->reader_head) {
                  struct demux_packet *dp = queue->head;
                  double ts = queue->seek_start;
-@@ -2486,6 +2664,8 @@ static void update_opts(struct demuxer *demuxer)
+@@ -2486,6 +2665,8 @@ static void update_opts(struct demuxer *demuxer)
              seekable = 1;
      }
      in->seekable_cache = seekable == 1;
@@ -416,7 +417,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      in->using_network_cache_opts = is_streaming && use_cache;
  
      if (!in->seekable_cache)
-@@ -2741,6 +2921,7 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+@@ -2741,6 +2922,7 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
      double ts = MP_PTS_OR_DEF(pkt->dts, pkt->pts);
      if (ts != MP_NOPTS_VALUE)
          ds->base_ts = ts;
@@ -424,16 +425,16 @@ diff --git a/demux/demux.c b/demux/demux.c
  
      if (pkt->keyframe && ts != MP_NOPTS_VALUE) {
          // Update bitrate - only at keyframe points, because we use the
-@@ -3789,6 +3970,8 @@ static void execute_cache_seek(struct demux_internal *in,
+@@ -3789,6 +3971,8 @@ static void execute_cache_seek(struct demux_internal *in,
              struct demux_stream *ds = in->streams[n]->ds;
  
              ds->refreshing = ds->selected;
 +            if (ds->kept)
-+                refresh_kept_stream(ds);
++                refresh_kept_stream(ds, in->seek_pts);
          }
  
          MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
-@@ -3874,6 +4057,11 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
+@@ -3874,6 +4058,11 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
      in->reading = false;
      in->back_demuxing = set_backwards;
  
@@ -445,7 +446,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      clear_reader_state(in, clear_back_state);
  
      in->blocked = block;
-@@ -3961,8 +4149,10 @@ static void initiate_refresh_seek(struct demux_internal *in,
+@@ -3961,8 +4150,10 @@ static void initiate_refresh_seek(struct demux_internal *in,
          }
  
          uint64_t buffered_bytes = 0;
@@ -458,7 +459,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          // A full queue would prevent even the first track read, especially
          // while paused. Keep the existing bounded refill path in that case.
          bool keep_av = (stream->type == STREAM_AUDIO || stream->type == STREAM_SUB) &&
-@@ -3972,6 +4162,9 @@ static void initiate_refresh_seek(struct demux_internal *in,
+@@ -3972,6 +4163,9 @@ static void initiate_refresh_seek(struct demux_internal *in,
          for (int n = 0; n < in->num_streams; n++) {
              struct demux_stream *ds = in->streams[n]->ds;
  
@@ -468,7 +469,7 @@ diff --git a/demux/demux.c b/demux/demux.c
              bool correct_pos = ds->queue->correct_pos;
              bool correct_dts = ds->queue->correct_dts;
  
-@@ -3997,6 +4190,7 @@ static void initiate_refresh_seek(struct demux_internal *in,
+@@ -3997,6 +4191,7 @@ static void initiate_refresh_seek(struct demux_internal *in,
              // selecting a new stream.)
              ds_clear_reader_queue_state(ds);
              clear_queue(ds->queue);
@@ -476,7 +477,7 @@ diff --git a/demux/demux.c b/demux/demux.c
  
              // Streams which didn't have any packets yet will return all packets,
              // other streams return packets only starting from the last position.
-@@ -4016,6 +4210,18 @@ static void initiate_refresh_seek(struct demux_internal *in,
+@@ -4016,6 +4211,18 @@ static void initiate_refresh_seek(struct demux_internal *in,
          start_ts -= 1.0; // small offset to get correct overlap
      }
  
@@ -489,13 +490,13 @@ diff --git a/demux/demux.c b/demux/demux.c
 +            ds_clear_reader_queue_state(ds);
 +            clear_queue(ds->queue);
 +        }
-+        refresh_kept_stream(ds);
++        refresh_kept_stream(ds, start_ts);
 +    }
 +
      MP_VERBOSE(in, "refresh seek to %f\n", start_ts);
      in->seeking = true;
      in->seek_flags = SEEK_HR;
-@@ -4068,11 +4274,23 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
+@@ -4068,11 +4275,23 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
      // don't flush buffers if stream is already selected / unselected
      if (ds->selected != selected) {
          MP_VERBOSE(in, "%sselect track %d\n", selected ? "" : "de", stream->index);
@@ -520,7 +521,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          if (in->threading) {
              mp_cond_signal(&in->wakeup);
          } else {
-@@ -4098,9 +4316,7 @@ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
+@@ -4098,9 +4317,7 @@ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
  }
  
  // This is for demuxer implementations only. demuxer_select_track() sets the
@@ -531,7 +532,7 @@ diff --git a/demux/demux.c b/demux/demux.c
  bool demux_stream_is_selected(struct sh_stream *stream)
  {
      if (!stream)
-@@ -4112,6 +4328,18 @@ bool demux_stream_is_selected(struct sh_stream *stream)
+@@ -4112,6 +4329,18 @@ bool demux_stream_is_selected(struct sh_stream *stream)
      return r;
  }
  
@@ -550,7 +551,7 @@ diff --git a/demux/demux.c b/demux/demux.c
  void demux_set_stream_wakeup_cb(struct sh_stream *sh,
                                  void (*cb)(void *ctx), void *ctx)
  {
-@@ -4311,7 +4539,7 @@ static void dump_cache(struct demux_internal *in, double start, double end)
+@@ -4311,7 +4540,7 @@ static void dump_cache(struct demux_internal *in, double start, double end)
              struct demux_queue *q = r->streams[i];
              struct demux_stream *ds = q->ds;
  
@@ -559,7 +560,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          }
  
          // We need to reinterleave the separate streams somehow, which makes
-@@ -4602,7 +4830,8 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
+@@ -4602,7 +4831,8 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
              i->end = MP_PTS_MIN(i->end, ts_end);
              i->duration = ts_duration;
          }

@@ -1534,7 +1534,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "33aebfb503d9206cdba3f35a18308083c0b7ccf8004a39bd2979dd24575958d6"
+          "sha256": "a1a4c8fb65460ce61b402519d5b9520b574f2026eeb98cc8469121b5a9d477b7"
         },
         {
           "id": "0012-display-untimed-bitmap-subtitles",
