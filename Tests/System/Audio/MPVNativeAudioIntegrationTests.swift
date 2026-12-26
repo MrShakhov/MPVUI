@@ -1118,6 +1118,34 @@ struct MPVNativeAudioIntegrationTests {
         #expect(abs(audio.number("time-pos") - 10) < 0.05)
     }
 
+    #if os(macOS)
+    /// A start gets a time so that its first frames show, and passthrough keeps one only with enough data.
+    @Test
+    func `the picture starts with passthrough from a slow source`() async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let stream = try SyntheticCacheStream(
+            contents: Data(contentsOf: TestPaths.testMedia("audio-eac3-atmos-flag.mka")),
+            deliveryBytesPerSecond: 240_000
+        )
+        let options = try screen.options.merging(atmos(hasPicture: true)) { _, new in new }
+            .merging(["audio-files": "testaudio\\://stream", "cache-pause": "no"]) { _, new in new }
+        let audio = try streamed(stream, options: options)
+        defer {
+            stream.release()
+            audio.close()
+            withExtendedLifetime(stream) {}
+        }
+        try await audio.load(atmosFile(hasPicture: true))
+        try await audio.wait("playback") { audio.number("audio-pts") > 0.5 }
+
+        audio.logs = ""
+        try audio.command(["seek", "8", "absolute+exact"])
+        try await expectSoundWithPicture(audio, from: 8)
+        #expect(!audio.logs.contains(/missed|started again|falling back/), "\(audio.logs)")
+    }
+    #endif
+
     /// Audio that changes its format at 4 s, for beside a video.
     private func stereoThenSurround() throws -> [String: String] {
         let parts = try [("audio-pcm-stereo.mka", 4), ("audio-pcm-5.1.mka", 6)].map { name, length in

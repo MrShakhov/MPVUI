@@ -34,7 +34,7 @@ struct priv {
     struct mp_image *next_image;
     double next_pts;
     CMTimebaseRef timebase;
-    int64_t next_present_host_ns, next_media_pts_ns, last_media_pts_ns;
+    int64_t next_present_host_ns, next_media_pts_ns, last_media_pts_ns, next_start_ns;
     bool next_media_pts_valid, last_media_pts_valid;
     double next_timebase_rate;
     bool next_timebase_rate_valid, next_is_redraw, next_queued_before_pause;
@@ -229,12 +229,20 @@ int main(void) {
         assert(mp_time_ns() - start < MP_TIME_MS_TO_NS(50));
     }
     assert(!dropped);
-    // While playing, a frame the layer doesn't take by its deadline is dropped.
     mp_pause_clock_set(&p.host_clock, false, mp_time_ns());
+    // Before a start the layer doesn't drain either, and the frame carries when that is.
+    struct vo_frame starting = {.pts = mp_time_ns()};
+    mp_pause_clock_set(&starting.pause_clock, true, mp_time_ns());
+    mp_pause_clock_set(&starting.pause_clock, false, mp_time_ns() + MP_TIME_S_TO_NS(5));
+    assert(draw_frame(&vo, &starting));
+    assert(wait_until_ready_for_more_media_data(&vo, mp_time_ns() - MP_TIME_MS_TO_NS(1)));
+    assert(!dropped);
+    p.next_start_ns = mp_time_ns();
+    // While playing, a frame the layer doesn't take by its deadline is dropped.
     assert(!wait_until_ready_for_more_media_data(&vo, mp_time_ns() + MP_TIME_MS_TO_NS(20)));
     assert(dropped == 1);
 
     CFRelease(p.timebase);
-    puts("Presentation timing: first-frame speed changes, paused and playing redraws, seek, irregular cadence, empty frames on the pause clock, redraws during a paused reset and frames queued across a pause passed");
+    puts("Presentation timing: first-frame speed changes, paused and playing redraws, seek, irregular cadence, empty frames on the pause clock, redraws during a paused reset and frames queued across a pause or before a start passed");
     return 0;
 }
