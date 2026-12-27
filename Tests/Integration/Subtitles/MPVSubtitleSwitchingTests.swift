@@ -241,6 +241,24 @@ struct MPVSubtitleSwitchingTests {
         #expect(stream.isArmed)
     }
 
+    /// The line from 1 to 18 s began more than 10 s ago, and others began after it.
+    @Test(arguments: ["2", "no"])
+    func `a long line that is cached shows again`(other: String) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: ["sid": other == "no" ? "1" : other])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        try session.command(["seek", "14", "absolute+exact"])
+        try await eventually("the seek completes") { session.property("time-pos")?.doubleValue ?? 0 > 13.9 }
+        try session.command(["set", "sid", other])
+        try session.command(["set", "sid", "1"])
+        try await eventually("the line shows") { text(session).contains("long cue") }
+        #expect(stream.isArmed)
+    }
+
     /// The history starts at about 9 s. The lines before it are over. The seek to 1 s, without subtitles, was 10 s ago.
     @Test
     func `a subtitle track is cached although its past lines are not`() async throws {

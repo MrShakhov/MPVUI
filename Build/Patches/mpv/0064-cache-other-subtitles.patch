@@ -51,7 +51,7 @@ index 2b285a0..1a0a0c2 100644
  ``--demuxer-seekable-cache=<yes|no|auto>``
      Debugging option to control whether seeking can use the demuxer cache
 diff --git a/demux/demux.c b/demux/demux.c
-index 06d4264..13833f3 100644
+index 06d4264..cc94814 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
 @@ -101,7 +101,7 @@ const struct m_sub_options demux_conf = {
@@ -101,20 +101,31 @@ index 06d4264..13833f3 100644
      bool eager;             // try to keep at least 1 packet queued
                              // if false, this stream is disabled, or passively
                              // read (like subtitles)
-@@ -700,6 +706,12 @@ static void remove_head_packet(struct demux_queue *queue)
+@@ -688,6 +694,14 @@ broken:
+     prune_metadata(range);
+ }
+ 
++// Without a duration, a subtitle is on screen until the next one.
++static double get_subtitle_end(struct demux_packet *dp)
++{
++    double end = dp->duration > 0 ? MP_ADD_PTS(dp->pts, dp->duration)
++                                  : (dp->next ? dp->next->pts : INFINITY);
++    return MP_PTS_OR_DEF(end, INFINITY);
++}
++
+ // Remove queue->head from the queue.
+ static void remove_head_packet(struct demux_queue *queue)
+ {
+@@ -700,6 +714,8 @@ static void remove_head_packet(struct demux_queue *queue)
          queue->keyframe_latest = NULL;
      queue->is_bof = false;
  
-+    // Without a duration, a subtitle is on screen until the next one.
-+    double end = dp->duration > 0 ? MP_ADD_PTS(dp->pts, dp->duration)
-+                                   : (dp->next ? dp->next->pts : INFINITY);
-+    queue->missing_until =
-+        MPMAX(queue->missing_until, MP_PTS_OR_DEF(end, INFINITY));
++    queue->missing_until = MPMAX(queue->missing_until, get_subtitle_end(dp));
 +
      uint64_t end_pos = dp->next ? dp->next->cum_pos : queue->tail_cum_pos;
      queue->ds->in->total_bytes -= end_pos - dp->cum_pos;
  
-@@ -751,6 +763,7 @@ static void clear_queue(struct demux_queue *queue)
+@@ -751,6 +767,7 @@ static void clear_queue(struct demux_queue *queue)
      queue->is_eof = false;
      queue->is_bof = false;
      queue->complete = false;
@@ -122,7 +133,7 @@ index 06d4264..13833f3 100644
  }
  
  static void clear_cached_range(struct demux_internal *in,
-@@ -881,11 +894,18 @@ static uint64_t get_cached_bytes(struct demux_stream *ds)
+@@ -881,11 +898,18 @@ static uint64_t get_cached_bytes(struct demux_stream *ds)
      return bytes;
  }
  
@@ -142,7 +153,7 @@ index 06d4264..13833f3 100644
              return true;
      }
      return false;
-@@ -904,7 +924,7 @@ static void drop_kept_stream(struct demux_stream *ds)
+@@ -904,7 +928,7 @@ static void drop_kept_stream(struct demux_stream *ds)
  // that its packets count as forward or backward cache as theirs do.
  static void advance_kept_streams(struct demux_internal *in)
  {
@@ -151,7 +162,7 @@ index 06d4264..13833f3 100644
          return;
  
      double pos = MP_NOPTS_VALUE;
-@@ -929,33 +949,55 @@ static void advance_kept_streams(struct demux_internal *in)
+@@ -929,33 +953,68 @@ static void advance_kept_streams(struct demux_internal *in)
      }
  }
  
@@ -205,13 +216,26 @@ index 06d4264..13833f3 100644
  
 -// Decide which streams are kept, after a stream was selected or deselected.
 -static void update_kept_streams(struct demux_internal *in, bool any_av_streams)
++// The first packet to read for a subtitle stream at pts: the earliest that is
++// still on screen, but no later than usual. Others may build on those before.
++static struct demux_packet *find_subtitle_target(struct demux_queue *queue,
++                                                 double pts)
++{
++    struct demux_packet *target = find_seek_target(queue, pts - SUB_LOOKBACK, 0);
++    for (struct demux_packet *dp = queue->head; dp && dp != target; dp = dp->next) {
++        if (get_subtitle_end(dp) > pts)
++            return dp;
++    }
++    return target;
++}
++
 +// Decide which streams are kept, after changed was selected or deselected.
 +static void update_kept_streams(struct demux_internal *in,
 +                                struct demux_stream *changed, bool any_av_streams)
  {
      // Not open yet. Nothing is read before the player selected its streams.
      if (!in->current_range)
-@@ -967,15 +1009,18 @@ static void update_kept_streams(struct demux_internal *in, bool any_av_streams)
+@@ -967,15 +1026,18 @@ static void update_kept_streams(struct demux_internal *in, bool any_av_streams)
  
      for (int n = 0; n < in->num_streams; n++) {
          struct demux_stream *ds = in->streams[n]->ds;
@@ -234,7 +258,7 @@ index 06d4264..13833f3 100644
      }
  }
  
-@@ -1015,7 +1060,7 @@ static void update_stream_selection_state(struct demux_internal *in,
+@@ -1015,7 +1077,7 @@ static void update_stream_selection_state(struct demux_internal *in,
      if (!any_streams)
          in->blocked = false;
  
@@ -243,7 +267,7 @@ index 06d4264..13833f3 100644
  
      ds_clear_reader_state(ds, true);
  
-@@ -1063,6 +1108,8 @@ static void add_missing_streams(struct demux_internal *in,
+@@ -1063,6 +1125,8 @@ static void add_missing_streams(struct demux_internal *in,
          };
          clear_queue(queue);
          queue->complete = ds->selected || ds->kept;
@@ -252,7 +276,7 @@ index 06d4264..13833f3 100644
          MP_TARRAY_APPEND(range, range->streams, range->num_streams, queue);
          mp_assert(range->streams[ds->index] == queue);
      }
-@@ -1883,6 +1930,7 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1883,6 +1947,7 @@ static void attempt_range_joining(struct demux_internal *in)
              q1->keyframe_first = q2->keyframe_first;
              q1->seek_start = q2->seek_start;
              q1->last_pruned = q2->last_pruned;
@@ -260,7 +284,7 @@ index 06d4264..13833f3 100644
          }
  
          // First new packet that is appended to the current range.
-@@ -2512,7 +2560,7 @@ static void prune_old_packets(struct demux_internal *in)
+@@ -2512,7 +2577,7 @@ static void prune_old_packets(struct demux_internal *in)
              if (prune_kept && !ds->kept)
                  continue;
  
@@ -269,7 +293,7 @@ index 06d4264..13833f3 100644
                  struct demux_packet *dp = queue->head;
                  double ts = queue->seek_start;
                  // If the ts is NOPTS, the queue has no retainable packets, so
-@@ -2665,8 +2713,8 @@ static void update_opts(struct demuxer *demuxer)
+@@ -2665,8 +2730,8 @@ static void update_opts(struct demuxer *demuxer)
              seekable = 1;
      }
      in->seekable_cache = seekable == 1;
@@ -280,7 +304,7 @@ index 06d4264..13833f3 100644
      in->using_network_cache_opts = is_streaming && use_cache;
  
      if (!in->seekable_cache)
-@@ -4072,6 +4120,15 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
+@@ -4072,6 +4137,15 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
      } else {
          switch_to_fresh_cache_range(in);
  
@@ -296,7 +320,7 @@ index 06d4264..13833f3 100644
          in->seeking = true;
          in->seek_flags = flags;
          in->seek_pts = seek_pts;
-@@ -4211,6 +4268,9 @@ static void initiate_refresh_seek(struct demux_internal *in,
+@@ -4211,6 +4285,9 @@ static void initiate_refresh_seek(struct demux_internal *in,
          start_ts -= 1.0; // small offset to get correct overlap
      }
  
@@ -306,7 +330,7 @@ index 06d4264..13833f3 100644
      for (int n = 0; n < in->num_streams; n++) {
          struct demux_stream *ds = in->streams[n]->ds;
          if (!ds->kept)
-@@ -4235,6 +4295,8 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
+@@ -4235,6 +4312,8 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
  {
      struct demux_stream *ds = stream->ds;
      ref_pts = MP_ADD_PTS(ref_pts, -in->ts_offset);
@@ -315,7 +339,7 @@ index 06d4264..13833f3 100644
  
      if (in->back_demuxing)
          ds->back_seek_pos = ref_pts;
-@@ -4279,14 +4341,18 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
+@@ -4279,15 +4358,19 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
          bool cached = ds->kept && is_cached_from(ds, pts);
          bool refreshing = ds->refreshing;
          ds->selected = selected;
@@ -331,11 +355,13 @@ index 06d4264..13833f3 100644
          in->tracks_switched = true;
          if (cached) {
              MP_VERBOSE(in, "stream %d is cached from %f on\n", stream->index, pts);
-+            if (ds->type == STREAM_SUB)
-+                pts -= SUB_LOOKBACK;
-             ds->reader_head = find_seek_target(ds->queue, pts, 0);
+-            ds->reader_head = find_seek_target(ds->queue, pts, 0);
++            ds->reader_head = ds->type == STREAM_SUB
++                ? find_subtitle_target(ds->queue, pts)
++                : find_seek_target(ds->queue, pts, 0);
              ds->eof = in->eof;
          } else if (ds->selected) {
+             refresh_track(in, stream, ref_pts);
 diff --git a/demux/demux.h b/demux/demux.h
 index 52fadd7..0a71d37 100644
 --- a/demux/demux.h
