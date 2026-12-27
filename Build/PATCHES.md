@@ -32,6 +32,7 @@
 | [0048-chapter-after-replaced-seek](Patches/mpv/0048-chapter-after-replaced-seek.patch)                                               | Apple          | Keep the chapter property available after a seek that replaces a chapter seek still waiting to run.                                               |
 | [0049-decoded-dolby-dialnorm](Patches/mpv/0049-decoded-dolby-dialnorm.patch)                                                         | Apple          | Apply dialnorm to decoded AC-3 and E-AC-3, as Dolby's decoders do.                                                                                |
 | [0050-cache-other-audio-tracks](Patches/mpv/0050-cache-other-audio-tracks.patch)                                                     | Apple          | Keep the packets of unselected audio tracks in the cache, so that a change doesn't read the file again.                                           |
+| [0052-avfoundation-copy-buffer-attachments](Patches/mpv/0052-avfoundation-copy-buffer-attachments.patch)                             | Apple          | Never change a buffer the display layer holds, and read its attachments through a copy. The layer changes them on a thread of its own. |
 
 ## FFmpeg
 
