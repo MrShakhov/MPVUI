@@ -49,6 +49,17 @@ public struct MPVPlaybackTiming: Equatable, Sendable {
     public let generation: UInt64
     /// Current playback position.
     public let position: Duration
+    /// When MPVUI's engine queue read ``position`` from mpv, in nanoseconds of
+    /// `CMClockGetHostTimeClock()`. A position that stays the same keeps the time it was first read.
+    ///
+    /// `nil` when the position wasn't read from mpv: the start of a new item or the target of a
+    /// seek, until mpv has reported one, the end of an item, and external playback.
+    ///
+    /// Updates wait for the main actor, so while it is busy they arrive late. Compare a position
+    /// with another clock at this time, not at the update's arrival. The engine queue itself can
+    /// be late too, when it waits for mpv or for a processor: the time is then later than the
+    /// moment mpv was at the position.
+    public let positionHostNanoseconds: UInt64?
     /// Media duration, or zero when unknown.
     public let duration: Duration
     /// Whether the source supports seeking.
@@ -59,6 +70,7 @@ public struct MPVPlaybackTiming: Equatable, Sendable {
     package init(snapshot: MPVSessionSnapshot) {
         generation = snapshot.generation
         position = snapshot.position
+        positionHostNanoseconds = snapshot.positionHostNanoseconds
         duration = snapshot.duration
         isSeekable = snapshot.isSeekable
         buffer = snapshot.buffer

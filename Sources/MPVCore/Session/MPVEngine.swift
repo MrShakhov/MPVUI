@@ -90,7 +90,13 @@ public final class MPVSession: @unchecked Sendable {
 
     // MARK: - Published state
 
-    package var lastPosition: Duration = .zero
+    package var lastPosition: Duration = .zero {
+        didSet { lastPositionHostNanoseconds = nil }
+    }
+
+    /// When ``lastPosition`` was read from mpv. `nil` when it was set in another way, as the target of a
+    /// seek or for a new item. Only ``didReadPosition(_:)`` sets it.
+    package private(set) var lastPositionHostNanoseconds: UInt64?
     package var lastDuration: Duration = .zero
     package var lastSeekable = false
     package var lastState: MPVPlaybackState = .idle
@@ -215,5 +221,14 @@ public final class MPVSession: @unchecked Sendable {
         for observer in observers.values {
             observer.finish()
         }
+    }
+
+    /// Takes a position just read from mpv. One that stays the same keeps the time it was first read.
+    package func didReadPosition(_ position: Duration) {
+        let position = position.clampPositiveOrZero
+        let firstRead = position == lastPosition ? lastPositionHostNanoseconds : nil
+
+        lastPosition = position
+        lastPositionHostNanoseconds = firstRead ?? DispatchTime.now().uptimeNanoseconds
     }
 }

@@ -224,6 +224,7 @@ private final class Subscription: @unchecked Sendable {
         case let .snapshot(snapshot):
             var comparison = previous
             comparison?.position = snapshot.position
+            comparison?.positionHostNanoseconds = snapshot.positionHostNanoseconds
             comparison?.buffer = snapshot.buffer
             comparison?.diagnostics = snapshot.diagnostics
 
