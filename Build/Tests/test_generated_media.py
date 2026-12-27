@@ -1300,6 +1300,20 @@ class GeneratedMediaContractTests(unittest.TestCase):
         self.assertEqual(mpl2["format"]["format_name"], "mpl2")
         self.assertEqual([track["codec_name"] for track in mpl2["streams"]], ["mpl2"])
 
+    def test_long_subtitle_lines_differ_in_what_the_index_says(self):
+        def entries(name, track):
+            with tempfile.TemporaryDirectory() as directory:
+                cues = Path(directory) / "cues.txt"
+                # It fails when the file has no entry at all, and writes nothing.
+                subprocess.run(["mkvextract", str(self.output / name), "cues", f"{track}:{cues}"], stdout=subprocess.DEVNULL)
+                lines = cues.read_text().splitlines() if cues.exists() else []
+            return [(line.split()[0][-12:-10], line.split()[1].removeprefix("duration=")[6:8]) for line in lines if line]
+
+        self.assertEqual(entries("subtitles-long.mkv", 3), [("17", "28"), ("22", "02")])
+        self.assertEqual(entries("subtitles-long.mkv", 5), [("15", ""), ("21", "")])
+        self.assertEqual(entries("subtitles-long-undated.mkv", 3), [("17", ""), ("22", "")])
+        self.assertEqual(entries("subtitles-long-unlisted.mkv", 3), [])
+
     def test_zlib_matroska_tracks_match_uncompressed_packets(self):
         encoded = self.output / "subtitles-zlib.mkv"
         tracks = json.loads(subprocess.check_output(["mkvmerge", "-J", str(encoded)]))["tracks"]

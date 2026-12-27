@@ -124,6 +124,9 @@ GROUPS = {
         (
             "subtitles.mkv",
             "subtitles-positioned.mkv",
+            "subtitles-long.mkv",
+            "subtitles-long-unlisted.mkv",
+            "subtitles-long-undated.mkv",
             "subtitles-none.mkv",
             "subtitles-zlib.mkv",
             "subtitles-xsub.avi",

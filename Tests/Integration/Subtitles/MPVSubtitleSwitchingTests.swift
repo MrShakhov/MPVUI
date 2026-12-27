@@ -17,6 +17,38 @@ struct MPVSubtitleSwitchingTests {
         case styled
     }
 
+    /// A line that began before the point the last seek read from.
+    enum EarlierLine: CaseIterable {
+
+        /// The index has no durations for pictures.
+        case picture
+        /// More than 10 s before the seek's target, which is as far as mpv looks back.
+        case longAgo
+        /// The track is turned on more than 10 s after the seek.
+        case afterAWhile
+        /// The file's index has no subtitles.
+        case unlisted
+        /// The file's index doesn't say how long they last, and a shorter line began after this one.
+        case undated
+
+        var media: String {
+            switch self {
+            case .picture, .longAgo, .afterAWhile: "subtitles-long.mkv"
+            case .unlisted: "subtitles-long-unlisted.mkv"
+            case .undated: "subtitles-long-undated.mkv"
+            }
+        }
+
+        var options: [String: String] {
+            switch self {
+            case .picture: ["sid": "3", "start": "16.5"]
+            case .longAgo: ["sid": "1", "start": "30"]
+            case .afterAWhile: ["sid": "no", "start": "25"]
+            case .unlisted, .undated: ["sid": "1", "start": "25"]
+            }
+        }
+    }
+
     private var shortHistory: [String: String] {
         [
             "cache-secs": "2",
@@ -309,6 +341,107 @@ struct MPVSubtitleSwitchingTests {
         try await eventually("the file is read again") { stream.isBlocked }
         stream.resume()
         try await eventually("the line shows") { text(session).contains("long cue") }
+    }
+
+    @Test(arguments: EarlierLine.allCases)
+    func `a line that began before the seek shows`(line: EarlierLine) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia(line.media))
+        let session = try await cachingSession(stream, options: line.options)
+        defer { withExtendedLifetime(stream) { session.close() } }
+        if line == .afterAWhile {
+            try await play(session, to: 36)
+            try session.command(["set", "pause", "yes"])
+        }
+        try session.command(["set", "sid", line == .picture ? "4" : "2"])
+        try await eventually("the line shows") {
+            try line == .picture ? showsPicture(session) : text(session).contains("long line")
+        }
+    }
+
+    /// The index says that no line of the track began before 25 s and is still on screen.
+    @Test
+    func `a seek without subtitles that missed none needs nothing read again`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long.mkv"))
+        let session = try await cachingSession(stream, options: ["start": "25.5"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        try session.command(["set", "sid", "1"])
+        try await eventually("the line shows") { text(session).contains("talk 25") }
+        #expect(stream.isArmed)
+    }
+
+    /// The index doesn't list the subtitles, but nothing comes before the start.
+    @Test
+    func `a seek to the start misses no subtitle`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long-unlisted.mkv"))
+        let session = try await cachingSession(stream, options: ["start": "25"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try session.command(["seek", "0", "absolute+exact"])
+        try session.command(["set", "pause", "no"])
+        try await eventually("playback starts over and all is cached") {
+            1.2 ... 3.5 ~= session.property("time-pos")?.doubleValue ?? 0
+                && session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+        }
+        stream.arm()
+        try session.command(["set", "sid", "1"])
+        try await eventually("the line shows") { text(session).contains("talk 1") }
+        #expect(stream.isArmed)
+    }
+
+    /// No line began in the last second of that part. The other one is apart from it, or they are joined.
+    @Test(arguments: [31, 13])
+    func `a subtitle track stays cached in a part of the cache that is played again`(other: Int) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long.mkv"))
+        let session = try await cachingSession(stream, options: ["cache-secs": "10"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        for position in [Double(other), 5.5] {
+            try session.command(["seek", "\(position)", "absolute+exact"])
+            try await eventually("the cache is filled from \(position) s on") {
+                abs((session.property("time-pos")?.doubleValue ?? 0) - position) < 0.2
+                    && session.property("demuxer-cache-time")?.doubleValue ?? 0 > position + 9
+                    && session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+            }
+        }
+        let ranges = session.property("demuxer-cache-state")?.mapValue?["seekable-ranges"]?.arrayValue ?? []
+        #expect((ranges.count == 1) == (other == 13), "\(ranges)")
+        stream.arm()
+        try session.command(["set", "sid", "1"])
+        try await eventually("the line shows") { text(session).contains("talk 5") }
+        #expect(stream.isArmed)
+    }
+
+    /// The lines that were cached before it were dropped. They are over.
+    @Test
+    func `the selected subtitles are cached again after the video was read again`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long.mkv"))
+        let session = try await cachingSession(stream, options: [
+            "cache-secs": "5",
+            "sid": "1",
+            "speed": "4",
+            "start": "5.5",
+        ])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try session.command(["set", "vid", "no"])
+        try session.command(["set", "vid", "1"])
+        try await play(session, to: 14)
+        try session.command(["set", "pause", "yes"])
+        stream.arm()
+        try session.command(["set", "sid", "no"])
+        try session.command(["set", "sid", "1"])
+        try await eventually("the line shows") { text(session).contains("talk 13") }
+        #expect(stream.isArmed)
     }
 
     /// The second PGS track. Its packets have no duration.

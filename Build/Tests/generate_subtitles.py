@@ -16,7 +16,7 @@ def segment(kind, payload, seconds):
     return b"PG" + struct.pack(">IIBH", seconds * 90000, 0, kind, len(payload)) + payload
 
 
-def bitmap_subtitle(colors=False, clear_time=4):
+def bitmap_subtitle(colors=False, clear_time=4, start=0):
     # A 160x32 white rectangle at (100, 560) on a 360x640 canvas.
     # PGS display sets: composition, window, palette, RLE object, end;
     # a second empty composition clears it at four seconds.
@@ -32,7 +32,7 @@ def bitmap_subtitle(colors=False, clear_time=4):
     obj = struct.pack(">HBB", 0, 0, 0xC0) + (len(rle) + 4).to_bytes(3, "big")
     obj += struct.pack(">HH", 160, 32) + rle
     data = b"".join(
-        segment(kind, payload, 0)
+        segment(kind, payload, start)
         for kind, payload in [
             (0x16, composition),
             (0x17, window),
@@ -241,6 +241,64 @@ def generate_wtv_subtitles(output, work):
     (output / "subtitles-dvb.wtv").write_bytes(wtv_dvb(carrier.read_bytes(), cues))
 
 
+def srt(*lines):
+    return "".join(
+        f"{number}\n00:00:{start:02},000 --> 00:00:{end:02},000\n{text}\n\n" for number, (start, end, text) in enumerate(lines, 1)
+    )
+
+
+def generate_long_lines(output, work):
+    """Lines that begin long before a seek's target, and what different muxers say about them in the index."""
+    film = work / "film.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x203040:size=360x640:rate=15:duration=50",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=50",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "15",
+            "-c:a",
+            "ac3",
+            "-b:a",
+            "64k",
+            film,
+        ],
+        check=True,
+    )
+    talk = work / "talk.srt"
+    talk.write_text(srt(*((start, start + 3, f"talk {start}") for start in range(1, 49, 4))), encoding="utf-8")
+    long = work / "long.srt"
+    long.write_text(srt((17, 45, "long line"), (22, 24, "short line")), encoding="utf-8")
+    first, second = work / "first.sup", work / "second.sup"
+    first.write_bytes(bitmap_subtitle(start=2, clear_time=5))
+    # No other line is on screen at 16 s, so nothing makes a seek look further back.
+    second.write_bytes(bitmap_subtitle(start=15, clear_time=21))
+    for name, cues, options in (
+        ("subtitles-long.mkv", (), ()),
+        ("subtitles-long-unlisted.mkv", ("--cues", "0:none"), ()),
+        # As mkvmerge wrote it before it knew about durations in the index.
+        ("subtitles-long-undated.mkv", (), ("--engage", "no_cue_duration")),
+    ):
+        tracks = [value for track in (talk, long, first, second) for value in (*cues, track)]
+        subprocess.run(["mkvmerge", "--quiet", *options, "--output", output / name, film, *tracks], check=True)
+
+
 def generate(output):
     output.mkdir(parents=True, exist_ok=True)
     (output / "subtitles-cues.mpl2").write_text("[10][20]First cue\n[25][35]Second cue\n[40][50]Third cue\n", encoding="utf-8")
@@ -322,6 +380,7 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,Styled subtitle sample
             check=True,
         )
         generate_positioned_subtitles(output, work)
+        generate_long_lines(output, work)
         generate_additional_containers(output)
         generate_wtv_subtitles(output, work)
         (output / "subtitles-external.dvb").write_bytes(raw_dvb_sidecar(output / "subtitles.mkv"))
