@@ -605,8 +605,7 @@ package extension MPVSession {
         securityScopedURL = nil
     }
 
-    /// A switching display shows nothing, so playback stops at once. The `pause` option would play
-    /// the frames already queued first.
+    /// A switching display shows nothing, so playback stops meanwhile, beside the user's pause.
     func applyDisplaySwitchHold() -> Int32 {
         setPropertyImmediately("playback-hold", to: isDisplaySwitchInProgress ? "yes" : "no")
     }

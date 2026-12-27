@@ -23,10 +23,12 @@ final class VideoRendererTap: @unchecked Sendable {
 
     private typealias Enqueue = @convention(c) (AVSampleBufferVideoRenderer, Selector, CMSampleBuffer) -> Void
 
+    private typealias Flush = @convention(c) (AVSampleBufferVideoRenderer, Selector) -> Void
+
     private static let lock = NSLock()
     private nonisolated(unsafe) static var taps: [VideoRendererTap] = []
 
-    /// Replaces the method once for the process, since tests with a tap can overlap.
+    /// Replaces the methods once for the process, since tests with a tap can overlap.
     private static let install: Void = {
         let selector = NSSelectorFromString("enqueueSampleBuffer:")
         let method = class_getInstanceMethod(AVSampleBufferVideoRenderer.self, selector)!
@@ -36,6 +38,22 @@ final class VideoRendererTap: @unchecked Sendable {
             enqueue(renderer, selector, frame)
         }
         method_setImplementation(method, imp_implementationWithBlock(block))
+
+        let isLost = NSSelectorFromString("requiresFlushToResumeDecoding")
+        let isLostMethod = class_getInstanceMethod(AVSampleBufferVideoRenderer.self, isLost)!
+        let isLostBlock: @convention(block) (AVSampleBufferVideoRenderer) -> Bool = { renderer in
+            lock.withLock { taps.first { $0.renderer === renderer }?.hasLostFrames ?? false }
+        }
+        method_setImplementation(isLostMethod, imp_implementationWithBlock(isLostBlock))
+
+        let flush = NSSelectorFromString("flush")
+        let flushMethod = class_getInstanceMethod(AVSampleBufferVideoRenderer.self, flush)!
+        let flushRenderer = unsafeBitCast(method_getImplementation(flushMethod), to: Flush.self)
+        let flushBlock: @convention(block) (AVSampleBufferVideoRenderer) -> Void = { renderer in
+            lock.withLock { taps.first { $0.renderer === renderer }?.hasLostFrames = false }
+            flushRenderer(renderer, flush)
+        }
+        method_setImplementation(flushMethod, imp_implementationWithBlock(flushBlock))
     }()
 
     /// The host clock, in seconds.
@@ -45,6 +63,7 @@ final class VideoRendererTap: @unchecked Sendable {
 
     private let renderer: AVSampleBufferVideoRenderer
     private var recorded: [Frame] = []
+    private var hasLostFrames = false
 
     /// In the order they came.
     var frames: [Frame] {
@@ -60,6 +79,11 @@ final class VideoRendererTap: @unchecked Sendable {
         renderer = layer.sampleBufferRenderer
         Self.install
         Self.lock.withLock { Self.taps.append(self) }
+    }
+
+    /// Makes the renderer say that it needs a flush, as after the app was in the background.
+    func loseFrames() {
+        Self.lock.withLock { hasLostFrames = true }
     }
 
     func remove() {

@@ -8,7 +8,7 @@ codec's header declares as soon as the decoder is open.
 diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
 --- a/DOCS/man/input.rst
 +++ b/DOCS/man/input.rst
-@@ -3478,6 +3478,14 @@
+@@ -3478,6 +3478,14 @@ Property list
          Dolby Vision profile and level. May not be available if the container
          does not provide this information.
  
@@ -23,7 +23,7 @@ diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
      ``track-list/N/metadata``,
          Works like the ``metadata`` property, but it accesses metadata that is
          set per track/stream instead of global values for the entire file.
-@@ -3535,6 +3543,7 @@
+@@ -3535,6 +3543,7 @@ Property list
                  "replaygain-album-gain" MPV_FORMAT_DOUBLE
                  "dolby-vision-profile" MPV_FORMAT_INT64
                  "dolby-vision-level" MPV_FORMAT_INT64
@@ -34,7 +34,7 @@ diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
 diff --git a/demux/stheader.h b/demux/stheader.h
 --- a/demux/stheader.h
 +++ b/demux/stheader.h
-@@ -122,6 +122,8 @@
+@@ -122,6 +122,8 @@ struct mp_codec_params {
      struct pl_color_space color; // colorspace info where available
      struct pl_color_repr repr;   // color representation info where available
      enum pl_chroma_location chroma_location; // chroma location
@@ -46,7 +46,7 @@ diff --git a/demux/stheader.h b/demux/stheader.h
 diff --git a/player/command.c b/player/command.c
 --- a/player/command.c
 +++ b/player/command.c
-@@ -2203,6 +2203,9 @@
+@@ -2176,6 +2176,9 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
          {"demux-bitrate",  SUB_PROP_INT(p.bitrate), .unavailable = p.bitrate <= 0},
          {"demux-rotation", SUB_PROP_INT(p.rotate),  .unavailable = p.rotate <= 0},
          {"demux-par",      SUB_PROP_DOUBLE(par),    .unavailable = par <= 0},
@@ -68,13 +68,10 @@ diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
  #include "mpv_talloc.h"
  #include "common/msg.h"
  #include "options/m_config.h"
-@@ -709,7 +711,29 @@
-         do {
-             force_fallback(vd);
-         } while (!ctx->avctx);
-+    }
-+}
-+
+@@ -712,6 +714,28 @@ static void reinit(struct mp_filter *vd)
+     }
+ }
+ 
 +// Tell what the stream declares before a frame is decoded. A decoder that read
 +// the codec's header when it opened has set the profile. An SEI message can
 +// still signal HLG over a BT.2020 transfer, so that one isn't final.
@@ -91,14 +88,16 @@ diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
 +        trc = pl_transfer_from_av(avctx->color_trc);
 +        if (!trc)
 +            trc = PL_COLOR_TRC_BT_1886; // the guess for an untagged frame
-     }
++    }
 +    if (may_change && !pl_color_transfer_is_hdr(trc))
 +        trc = PL_COLOR_TRC_UNKNOWN;
 +    ctx->codec->declared_transfer = trc;
- }
- 
++}
++
  static void init_avctx(struct mp_filter *vd)
-@@ -880,6 +904,8 @@
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+@@ -880,6 +904,8 @@ static void init_avctx(struct mp_filter *vd)
          avcodec_flush_buffers(ctx->avctx);
      }
  

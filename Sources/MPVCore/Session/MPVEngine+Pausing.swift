@@ -13,9 +13,7 @@ package extension MPVSession {
     static let pauseObservationID = UInt64.max - 2
 
     /// Pauses and returns where mpv stopped, read right after the pause on the engine's queue,
-    /// so no later report moves it: the frame a scheduled pause ends on (`pause-stop-pts`), the
-    /// frame on screen (`video-pts-on-screen`; time-pos runs on between frames), or time-pos
-    /// where mpv can't tell. `nil` when no file plays.
+    /// so no later report moves it. `nil` when no file plays.
     func pauseReadingPosition() async -> Duration? {
         await withCheckedContinuation { continuation in
             queue.async { [weak self] in
@@ -30,8 +28,7 @@ package extension MPVSession {
         }
     }
 
-    /// Pauses, waits until playback has stopped, and returns where. `pause` is set at once, but a
-    /// scheduled pause plays the frames already queued first. `nil` when no file plays, when a
+    /// Pauses, waits until playback has stopped, and returns where. `nil` when no file plays, when a
     /// seek hasn't finished, or when playback, a seek, another item, or cancellation ends the wait.
     @discardableResult
     func pauseAndWait() async -> Duration? {
@@ -111,11 +108,6 @@ package extension MPVSession {
             return
         }
 
-        // Buffering keeps the frames a scheduled pause waits for from playing. A hold applies
-        // such a pause now and leaves one that took effect as it is.
-        _ = setPropertyImmediately("playback-hold", to: "yes")
-        _ = applyDisplaySwitchHold()
-
         finishPauses(at: pausedPosition() ?? lastPosition)
     }
 
@@ -136,7 +128,6 @@ package extension MPVSession {
     private func pausedPosition() -> Duration? {
         guard handle != nil, isFileLoaded else { return nil }
 
-        return (getDouble("pause-stop-pts") ?? getDouble("video-pts-on-screen") ?? getDouble("time-pos"))
-            .flatMap(Duration.init(mpvSeconds:))
+        return getDouble("time-pos").flatMap(Duration.init(mpvSeconds:))
     }
 }

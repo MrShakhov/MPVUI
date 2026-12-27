@@ -181,6 +181,16 @@ int main(void) {
     pause_before_reset();
     scheduled_resume();
     pause_before_scheduled_resume();
+    // The frame queued last is due 41.7 ms after the clock, which stands still: time-pos is
+    // that much before it. A VO that shows each frame at its deadline has shown it already.
+    int64_t stopped = 5000 * MS, due = stopped + 41708333;
+    assert(mp_playback_ahead_of_picture(true, due, stopped) == 41708333);
+    assert(mp_playback_ahead_of_picture(false, due, stopped) == 0);
+    // No frame queued, one already due, or an implausible time: nothing.
+    assert(mp_playback_ahead_of_picture(true, 0, stopped) == 0);
+    assert(mp_playback_ahead_of_picture(true, stopped - MS, stopped) == 0);
+    assert(mp_playback_ahead_of_picture(true, stopped + 1000 * MS, stopped) == 0);
+
     puts("VO pause clock: transitions, collapsed, frames across pauses, seek while paused, pause before reset and scheduled resume passed");
     return 0;
 }

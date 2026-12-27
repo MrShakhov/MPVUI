@@ -5,41 +5,27 @@
 
 #define MS INT64_C(1000000)
 
-// The delay of a start, and what the first new frame then has.
-static void check(int64_t lead, int64_t clock, int64_t due, int64_t delay) {
-    int64_t at = mp_start_with_lead(5000 * MS, lead, clock, due);
-    assert(at == 5000 * MS + delay);
-    if (due >= clock && due - clock < lead)
-        assert(at + (due - clock) == 5000 * MS + lead);
-}
-
 int main(void) {
-    const int64_t frame = 41708333;
+    const int64_t frame = 41708333, lead = 250 * MS, notice = 2 * frame;
 
-    // A pause ends halfway through its last frame: the next one is due half a frame after the clock starts.
-    int64_t due = mp_next_frame_due(1000 * MS + frame / 2, 1000 * MS, frame, NULL, 0);
-    assert(due == 1000 * MS + frame);
-    check(250 * MS, 1000 * MS + frame / 2, due, 250 * MS - (frame - frame / 2));
+    // Nothing waits in the VO: the first new frame gets the whole lead, whatever the frame rate.
+    assert(mp_start_delay(lead, notice, 0) == lead);
+    assert(mp_start_delay(lead, notice, frame) == lead - frame);
+    assert(mp_start_delay(lead, 2 * 16683333, 16683333) == lead - 16683333);
+    // An overdue frame gets no more than that.
+    assert(mp_start_delay(lead, notice, -40 * MS) == lead);
 
-    // Frames are still queued past the clock (a pause for buffering): the first of them counts.
-    int64_t offsets[] = {0, frame, 2 * frame, 3 * frame};
-    assert(mp_next_frame_due(1000 * MS - 2 * frame + 1, 1000 * MS, frame, offsets, 4) == 1000 * MS - frame);
-    assert(mp_next_frame_due(1000 * MS - frame, 1000 * MS, frame, offsets, 4) == 1000 * MS);
-    assert(mp_next_frame_due(1000 * MS, 1000 * MS, frame, offsets, 4) == 1000 * MS + frame);
-    assert(mp_next_frame_due(0, 1000 * MS, frame, offsets, 4) == 1000 * MS - 3 * frame);
-    assert(mp_next_frame_due(1000 * MS, 1000 * MS, -1, offsets, 4) == 1000 * MS);
+    // After a pause soon after a start only some frames wait: the new one still gets its lead.
+    assert(mp_start_delay(lead, notice, 160 * MS) == 90 * MS);
 
-    // Every frame rate gets the same lead for its first new frame.
-    check(250 * MS, 0, frame, 250 * MS - frame);
-    check(250 * MS, 0, 20 * MS, 230 * MS);
-    check(250 * MS, 0, 16683333, 250 * MS - 16683333);
+    // A lead of frames waits, or more: only their notice is left.
+    assert(mp_start_delay(lead, notice, 170 * MS) == notice);
+    assert(mp_start_delay(lead, notice, lead) == notice);
+    assert(mp_start_delay(lead, notice, lead + frame) == notice);
 
-    // A frame due after the lead needs no delay, and one that is overdue has the whole of it.
-    check(250 * MS, 0, 500 * MS, 0);
-    check(250 * MS, 0, 250 * MS, 0);
-    check(250 * MS, 100 * MS, 60 * MS, 250 * MS);
-    // No lead, no delay.
-    check(0, 0, frame, 0);
+    // The notice is never longer than the lead. No lead, no delay.
+    assert(mp_start_delay(50 * MS, notice, 50 * MS) == 50 * MS);
+    assert(mp_start_delay(0, notice, frame) == 0);
 
-    puts("Start with a lead: the first new frame is due one queue lead after the ask passed");
+    puts("Start delay: a lead for the first new frame, a notice for those that wait passed");
 }

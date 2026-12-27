@@ -45,7 +45,7 @@ class StartLeadTests(unittest.TestCase):
                 ],
             )
             result = self.run_checked([str(binary)])
-            self.assertIn("Start with a lead: the first new frame is due one queue lead after the ask passed", result.stdout)
+            self.assertIn("Start delay: a lead for the first new frame, a notice for those that wait passed", result.stdout)
 
 
 if __name__ == "__main__":
