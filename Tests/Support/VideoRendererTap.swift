@@ -14,6 +14,8 @@ final class VideoRendererTap: @unchecked Sendable {
         let enqueued: Double
         /// How long before it is due that was. `nil` while the clock stands.
         let notice: Double?
+        /// Whether a subtitle frame has anything in it. `nil` for a picture.
+        let isDrawn: Bool?
 
         /// When it is due on the host clock, which goes on while a start still waits.
         var due: Double? {
@@ -50,7 +52,7 @@ final class VideoRendererTap: @unchecked Sendable {
         let flushMethod = class_getInstanceMethod(AVSampleBufferVideoRenderer.self, flush)!
         let flushRenderer = unsafeBitCast(method_getImplementation(flushMethod), to: Flush.self)
         let flushBlock: @convention(block) (AVSampleBufferVideoRenderer) -> Void = { renderer in
-            lock.withLock { taps.first { $0.renderer === renderer }?.hasLostFrames = false }
+            lock.withLock { taps.first { $0.renderer === renderer }?.recordFlush() }
             flushRenderer(renderer, flush)
         }
         method_setImplementation(flushMethod, imp_implementationWithBlock(flushBlock))
@@ -63,11 +65,17 @@ final class VideoRendererTap: @unchecked Sendable {
 
     private let renderer: AVSampleBufferVideoRenderer
     private var recorded: [Frame] = []
+    private var recordedFlushes: [Int] = []
     private var hasLostFrames = false
 
     /// In the order they came.
     var frames: [Frame] {
         Self.lock.withLock { recorded }
+    }
+
+    /// How many frames had come before each flush, which takes those that haven't shown yet.
+    var flushes: [Int] {
+        Self.lock.withLock { recordedFlushes }
     }
 
     /// The renderer's clock. A start that is set but still ahead already runs it, from an earlier time.
@@ -90,10 +98,19 @@ final class VideoRendererTap: @unchecked Sendable {
         Self.lock.withLock { Self.taps.removeAll { $0 === self } }
     }
 
+    private func recordFlush() {
+        recordedFlushes.append(recorded.count)
+        hasLostFrames = false
+    }
+
     private func record(_ frame: CMSampleBuffer) {
         let time = frame.presentationTimeStamp.seconds
         let notice = renderer.timebase.rate > 0 ? time - renderer.timebase.time.seconds : nil
-        recorded.append(Frame(time: time, enqueued: Self.now, notice: notice))
+        let image = CMSampleBufferGetImageBuffer(frame)
+        let isDrawn = image.flatMap {
+            CVPixelBufferGetPixelFormatType($0) == kCVPixelFormatType_32BGRA ? $0.visiblePixels > 0 : nil
+        }
+        recorded.append(Frame(time: time, enqueued: Self.now, notice: notice, isDrawn: isDrawn))
     }
 }
 #endif

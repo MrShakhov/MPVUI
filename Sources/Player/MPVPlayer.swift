@@ -337,8 +337,8 @@ public final class MPVPlayer {
 
     /// Starts or resumes playback.
     ///
-    /// With sample-buffer output, picture and sound start together about 0.2 s later, so that the
-    /// display shows the first frames too. ``state`` is `playing` and ``position`` stands meanwhile.
+    /// With sample-buffer output, picture and sound start together about 0.2 s later, or 0.1 s after
+    /// a pause, so that the display shows the first frames too. ``state`` is `playing` and ``position`` stands meanwhile.
     public func play() {
         if isUsingExternalPlayback {
             storedExternalPlayback?.setPlaying(true)
@@ -348,9 +348,11 @@ public final class MPVPlayer {
         engine?.play()
     }
 
-    /// Whether a paused load or seek also readies audio that begins after the video's first
-    /// frame (mpv's `audio-prepare-paused`), so that ``play(atHostTime:)`` can start both on
-    /// time. Other audio is always ready once ``isPlaybackReady`` is true or a seek has ended.
+    /// Whether a paused load or seek also readies audio for ``play(atHostTime:)`` that isn't ready
+    /// for it otherwise (mpv's `audio-prepare-paused`): audio that begins after the video's first
+    /// frame, and Atmos passthrough, which needs more of the file for a start at a given time than
+    /// for one at once. Without it, ``isPlaybackReady`` or the end of a seek only says that Atmos can
+    /// start at once, and at a given time it can start late. Other audio is always ready by then.
     /// Off by default. Applies from the next load or seek.
     public func setPreparesStartWhilePaused(_ prepares: Bool) {
         setProperty("audio-prepare-paused", to: prepares ? "yes" : "no")

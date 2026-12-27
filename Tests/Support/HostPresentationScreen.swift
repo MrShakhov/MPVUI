@@ -8,6 +8,12 @@ import Foundation
 @MainActor
 final class HostPresentationScreen {
 
+    /// Whether `picture` and `subtitlePixels` can be read: layers show nothing while the screen is locked or off.
+    nonisolated static var isOn: Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return CGDisplayIsAsleep(CGMainDisplayID()) == 0 && session?["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
     let video = AVSampleBufferDisplayLayer()
     let subtitles = AVSampleBufferDisplayLayer()
     private let window: NSWindow
@@ -39,16 +45,7 @@ final class HostPresentationScreen {
     var subtitlePixels: Int {
         guard let b = subtitles.sampleBufferRenderer.displayedPixelBuffer() else { return -1 }
 
-        CVPixelBufferLockBaseAddress(b, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(b)?.assumingMemoryBound(to: UInt8.self) else { return -1 }
-
-        let stride = CVPixelBufferGetBytesPerRow(b)
-        var n = 0
-        for y in 0 ..< CVPixelBufferGetHeight(b) {
-            for x in 0 ..< CVPixelBufferGetWidth(b) where base[y * stride + x * 4 + 3] > 0 { n += 1 }
-        }
-        return n
+        return b.visiblePixels
     }
 
     init() {
@@ -76,6 +73,23 @@ final class HostPresentationScreen {
 
     func close() {
         window.orderOut(nil)
+    }
+}
+
+extension CVPixelBuffer {
+
+    /// The pixels of a BGRA image that aren't fully transparent.
+    var visiblePixels: Int {
+        CVPixelBufferLockBaseAddress(self, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(self, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(self)?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+
+        let stride = CVPixelBufferGetBytesPerRow(self)
+        var n = 0
+        for y in 0 ..< CVPixelBufferGetHeight(self) {
+            for x in 0 ..< CVPixelBufferGetWidth(self) where base[y * stride + x * 4 + 3] > 0 { n += 1 }
+        }
+        return n
     }
 }
 #endif
