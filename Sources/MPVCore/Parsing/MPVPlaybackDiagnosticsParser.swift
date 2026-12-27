@@ -17,6 +17,15 @@ package enum MPVPlaybackDiagnosticsParser {
         value.flatMap { $0 >= 0 ? $0 : nil }
     }
 
+    /// Whether started video has yet to report its first drawn frame. `nil` passes mean that the output doesn't report them.
+    package static func isAwaitingRenderPasses(
+        _ passes: [MPVPlaybackDiagnostics.RenderPass]?,
+        hasPlaybackStarted: Bool,
+        hasVideoOutput: Bool
+    ) -> Bool {
+        hasPlaybackStarted && hasVideoOutput && passes?.isEmpty == true
+    }
+
     package static func nativeStatistics(_ node: MPVNodeValue?) -> MPVPlaybackDiagnostics.NativeOutputStatistics? {
         guard let map = node?.mapValue else { return nil }
 
