@@ -235,8 +235,8 @@ struct MPVHostPresentationTests {
         defer { session.close() }
         try await play(session, film(), until: 1, then: "pause")
 
-        SlowAudioStart.begin(seconds: 0.05)
-        defer { SlowAudioStart.end() }
+        AudioStarts.record(delayedBy: 0.05)
+        defer { AudioStarts.end() }
         let stopped = tap.clock
         let told = Task.detached {
             while !tap.isRunning, !Task.isCancelled {
@@ -296,6 +296,41 @@ struct MPVHostPresentationTests {
         #expect(tap.flushes.allSatisfy { $0 < before }, "A flush takes the frames that wait")
         // The renderer takes fewer ahead while the display sleeps, 0.11 s of them.
         #expect(frames.allSatisfy { ($0.notice ?? 1) > 0.05 }, "\(frames.map(\.notice))")
+    }
+
+    /// What a pause leaves of the time to the next frame. Without sound to follow, nothing corrects it later. The sound
+    /// takes a while to stop, and a step comes before the start that it replaces would have been. With the iPhone's timing
+    /// the frames carry the file's times, so only the Apple TV's shows this.
+    @Test(arguments: ["the sound goes", "a step"])
+    func `frames without sound keep their times after a pause`(change: String) async throws {
+        let hasSound = change == "the sound goes"
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let session = try screen.session(options: hasSound ? sound : [:])
+        defer { session.close() }
+        try await play(session, film(), until: 1)
+
+        let before = tap.frames.count
+        try session.command(["set", "pause", "yes"])
+        try await Task.sleep(for: .milliseconds(200))
+        if hasSound {
+            try session.command(["set", "aid", "no"])
+        } else {
+            try session.command(["set", "pause", "no"])
+            try session.command(["set", "pause", "yes"])
+            try session.command(["frame-step"])
+            try await eventually("the step", pollInterval: .milliseconds(2)) {
+                session.property("pause")?.boolValue == true
+            }
+        }
+        try session.command(["set", "pause", "no"])
+        try await eventually("frames") { tap.frames.count >= before + 16 }
+
+        let frames = tap.frames[(before - 1)...]
+        let steps = zip(frames, frames.dropFirst()).map { $1.time - $0.time }
+        #expect(steps.allSatisfy { abs($0 - 1.0 / 24) < 0.006 }, "\(steps)")
     }
 
     /// What iOS does to the renderer of an app in the background.
@@ -493,6 +528,8 @@ struct MPVHostPresentationTests {
     func `an audio change while playback stands still keeps the position`(presentation: String, stop: String) async throws {
         let screen = HostPresentationScreen()
         defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
         let session = try screen.session(options: sound.merging([
             "audio": "1",
             "avfoundation-presentation": presentation,
@@ -506,8 +543,13 @@ struct MPVHostPresentationTests {
         try await Task.sleep(for: .milliseconds(300))
         #expect(session.property("time-pos")?.doubleValue == position)
 
+        AudioStarts.record()
+        defer { AudioStarts.end() }
+        let stopped = tap.clock
         try session.command(["set", stop, "no"])
         let picture = try await session.watchPicture(for: 2)
+        let start = VideoRendererTap.now - (tap.clock - stopped)
+        #expect(try abs(#require(AudioStarts.last) - start) < 0.01, "The new sound starts with the picture")
         #expect(picture.longestStand < 0.2)
         #expect(abs(picture.drift) < 0.1)
         #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - picture.position) < 0.1)

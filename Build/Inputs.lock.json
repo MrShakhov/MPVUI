@@ -1326,7 +1326,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "cb5d1a54a74e61c7cf9cace73a59285d555a6156a0ee27bf9f7e74c9dbd50c89"
+          "sha256": "8967d776f2531fc7115fe08896807dd88da5addb82faf04e380a420aa01c3bc1"
         },
         {
           "id": "0036-avfoundation-paused-reset-keeps-picture",
@@ -1526,7 +1526,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "6070bff475202c22e251dfb180eb1795c9a3d24a4c1f2dc88ff94873955690d7"
+          "sha256": "c4f9fcb22b6c63c01338c9dbcb174861a4e6c7ab2fbb390d3bd3a8d0d685a687"
         },
         {
           "id": "0061-cache-other-audio-tracks",
@@ -1542,7 +1542,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "f319510e0689c2c4f27d91a6213bf260f49e208778dc220f81f9c2faf69d306b"
+          "sha256": "7766c7bacbf8e2ff8d24b1425540ebd6c48ed86db7987fae2d686ecaf4217f03"
         },
         {
           "id": "0012-display-untimed-bitmap-subtitles",

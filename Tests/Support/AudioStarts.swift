@@ -3,13 +3,15 @@ import AVFoundation
 import Foundation
 import ObjectiveC
 
-/// Makes a start of the audio clock at a host time take longer to ask for, as a slow output would, until `end()`.
-enum SlowAudioStart {
+/// Tells when the audio clock starts at a host time, and can make such a start take longer to ask for, as a slow output
+/// would. From `record()` until `end()`.
+enum AudioStarts {
 
     private typealias SetRate = @convention(c) (AVSampleBufferRenderSynchronizer, Selector, Float, CMTime, CMTime) -> Void
 
     private static let lock = NSLock()
-    private nonisolated(unsafe) static var seconds = 0.0
+    private nonisolated(unsafe) static var delay = 0.0
+    private nonisolated(unsafe) static var recorded: Double?
 
     /// Replaces the method once for the process.
     private static let install: Void = {
@@ -17,19 +19,29 @@ enum SlowAudioStart {
         let method = class_getInstanceMethod(AVSampleBufferRenderSynchronizer.self, selector)!
         let setRate = unsafeBitCast(method_getImplementation(method), to: SetRate.self)
         let block: @convention(block) (AVSampleBufferRenderSynchronizer, Float, CMTime, CMTime) -> Void = {
-            Thread.sleep(forTimeInterval: lock.withLock { seconds })
+            Thread.sleep(forTimeInterval: lock.withLock { delay })
             setRate($0, selector, $1, $2, $3)
+            let start = $3.seconds
+            lock.withLock { recorded = start }
         }
         method_setImplementation(method, imp_implementationWithBlock(block))
     }()
 
-    static func begin(seconds: Double) {
+    /// The host time of the last one.
+    static var last: Double? {
+        lock.withLock { recorded }
+    }
+
+    static func record(delayedBy seconds: Double = 0) {
         install
-        lock.withLock { self.seconds = seconds }
+        lock.withLock {
+            delay = seconds
+            recorded = nil
+        }
     }
 
     static func end() {
-        lock.withLock { seconds = 0 }
+        lock.withLock { delay = 0 }
     }
 }
 #endif
