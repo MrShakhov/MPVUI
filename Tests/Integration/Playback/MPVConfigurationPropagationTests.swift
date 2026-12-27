@@ -114,6 +114,7 @@ struct MPVConfigurationPropagationTests {
             "cache-secs",
             "cache-pause-wait",
             "cache-pause-initial",
+            "demuxer-cache-other-audio",
             "loop-file",
             "speed",
             "volume",
@@ -166,6 +167,7 @@ struct MPVConfigurationPropagationTests {
             #expect(observed["cache-secs"].flatMap(Double.init) == 7)
             #expect(observed["cache-pause-wait"].flatMap(Double.init) == 0.125)
             #expect(observed["cache-pause-initial"] == "yes")
+            #expect(observed["demuxer-cache-other-audio"] == "yes")
             #expect(observed["loop-file"] == "inf")
             #expect(observed["speed"].flatMap(Double.init) == 1.25)
             #expect(observed["volume"].flatMap(Double.init) == 37)

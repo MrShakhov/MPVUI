@@ -1461,6 +1461,14 @@
           "sha256": "8dac607ea50b2e215f068ebd9fedba8e08563a5caaf30f21afd78fb9116a2dd6"
         },
         {
+          "id": "0050-cache-other-audio-tracks",
+          "path": "Build/Patches/mpv/0050-cache-other-audio-tracks.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "0001eb6687ffe91385cf429c0fc67e0184efc754a7e99839a6fb03c03c3caf1f"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

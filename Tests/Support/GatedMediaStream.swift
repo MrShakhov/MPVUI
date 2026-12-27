@@ -58,6 +58,13 @@ final class GatedMediaStream: @unchecked Sendable {
         return blocked
     }
 
+    /// Whether the operation that `hold(_:)` waits for is still to come.
+    var isArmed: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return nextOperation != nil
+    }
+
     init(_ url: URL) throws {
         file = try FileHandle(forReadingFrom: url)
         size = try Int64(file.seekToEnd())
