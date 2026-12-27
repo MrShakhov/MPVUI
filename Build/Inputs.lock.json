@@ -1664,6 +1664,14 @@
           "sha256": "de190828160c98f6ca7a7d8a9a989f79e26beed19ffaa447f8d3cc0aad294df8"
         },
         {
+          "id": "0020-videotoolbox-flush-drops-references",
+          "path": "Build/Patches/ffmpeg/0020-videotoolbox-flush-drops-references.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "2a88cb2b6bc418ba02d6e9b2899a424b09d6f45b9e5f647d37a6a7eecafff1ee"
+        },
+        {
           "id": "0001-mediacodec-dolby-vision",
           "path": "Build/Android/Patches/0001-mediacodec-dolby-vision.patch",
           "platforms": [

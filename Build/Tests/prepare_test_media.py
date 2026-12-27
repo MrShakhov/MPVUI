@@ -42,6 +42,8 @@ GROUPS = {
             "video-h264-long-gop.mkv",
             "video-h264-long-gop.mp4",
             "video-h264-long-gop.ts",
+            "video-h264-open-gop.mkv",
+            "video-h264-open-gop-no-sei.mkv",
             "video-hdmi-sync-pcm.mov",
             "video-hdmi-sync-eac3.mp4",
         ),

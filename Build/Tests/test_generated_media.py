@@ -879,6 +879,28 @@ class GeneratedMediaContractTests(unittest.TestCase):
                 clicks = {index // 200 for index, (sample,) in enumerate(struct.iter_unpack("<h", pcm)) if abs(sample) > 1024}
                 self.assertEqual(sorted(clicks), expected)
 
+    def test_open_gop_video_has_recovery_points_between_its_idrs(self):
+        for name, has_sei in [("video-h264-open-gop.mkv", True), ("video-h264-open-gop-no-sei.mkv", False)]:
+            with self.subTest(name=name):
+                path = str(self.output / name)
+
+                probe = ["ffprobe", "-v", "error", "-show_entries", "frame=pts_time,pict_type", "-of", "csv=p=0", path]
+                entries = [line.split(",") for line in subprocess.check_output(probe, text=True).splitlines()]
+                intra = [round(float(time), 2) for time, picture in entries if picture == "I"]
+
+                def frames(types):
+                    # The output's time base is a millisecond.
+                    output = subprocess.check_output(
+                        ["ffmpeg", "-v", "error", "-i", path, "-c:v", "copy", "-bsf:v", f"filter_units=pass_types={types}"]
+                        + ["-f", "framecrc", "-"],
+                        text=True,
+                    )
+                    return [int(line.split(",")[2]) / 1000 for line in output.splitlines() if not line.startswith("#")]
+
+                self.assertEqual(intra, list(range(12)))
+                self.assertEqual(frames(5), [0, 8])
+                self.assertEqual(bool(frames(6)), has_sei)
+
     def test_color_transfer_tags_and_static_metadata_survive_muxing(self):
         for name, transfer in [("color-hdr10", "smpte2084"), ("color-hlg", "arib-std-b67")]:
             with self.subTest(name=name):
