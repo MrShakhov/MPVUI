@@ -10,15 +10,24 @@ import Testing
 @MainActor
 struct MPVHostPresentationTests {
 
-    /// A user's pause plays the queued frames first. A hold stops at once, with frames queued for the resume.
+    /// Silent.
+    private let sound = ["audio": "auto", "ao": "avfoundation", "volume": "0"]
+
+    /// Frames wait in the renderer for the resume meanwhile, and the picture mustn't move on to them.
     @Test(
         .enabled(if: HostPresentationScreen.isOn, "Reads what the screen shows, so it needs one that is on and unlocked."),
-        arguments: ["pause", "playback-hold"]
+        arguments: ["host", "media"],
+        ["pause", "playback-hold"]
     )
-    func `a subtitle change while playback stands still shows at once`(stop: String) async throws {
+    func `a subtitle change while playback stands still shows at once`(presentation: String, stop: String) async throws {
         let screen = HostPresentationScreen()
         defer { screen.close() }
-        let session = try screen.session(options: ["sid": "2", "sub-visibility": "no", "start": "1.5"])
+        let session = try screen.session(options: [
+            "avfoundation-presentation": presentation,
+            "sid": "2",
+            "sub-visibility": "no",
+            "start": "1.5",
+        ])
         defer { session.close() }
         try await play(session, until: 1.8, then: stop)
 
@@ -46,8 +55,8 @@ struct MPVHostPresentationTests {
 
     /// The cue lasts from 1 s to 4 s, and the frames queued for the resume reach past its start or its end. The output
     /// tells the subtitle layer when to change, which it can do with the screen locked too.
-    @Test(arguments: [1.0, 4])
-    func `a subtitle changed during a hold keeps its time`(edge: Double) async throws {
+    @Test(arguments: [1.0, 4], ["pause", "playback-hold"])
+    func `a subtitle changed while playback stands still keeps its time`(edge: Double, stop: String) async throws {
         let isStart = edge == 1
         let screen = HostPresentationScreen()
         defer { screen.close() }
@@ -60,7 +69,7 @@ struct MPVHostPresentationTests {
             "avfoundation-queue-lead-ms": "500",
         ])
         defer { session.close() }
-        try await play(session, until: edge - 0.25, then: "playback-hold")
+        try await play(session, until: edge - 0.25, then: stop)
         try await Task.sleep(for: .milliseconds(100))
         let position = try #require(session.property("time-pos")?.doubleValue)
         try #require(position < edge)
@@ -74,7 +83,7 @@ struct MPVHostPresentationTests {
         let before = tap.frames.count
         try session.command(["set", "sub-visibility", "yes"])
         try await Task.sleep(for: .milliseconds(300))
-        try session.command(["set", "playback-hold", "no"])
+        try session.command(["set", stop, "no"])
         try await eventually("playback goes on") { session.property("time-pos")?.doubleValue ?? 0 > edge + 0.1 }
 
         // One for the frame on screen, one for the edge.
@@ -157,16 +166,53 @@ struct MPVHostPresentationTests {
         try await eventually("the subtitle shows", timeout: .seconds(3)) { screen.subtitlePixels > 0 }
     }
 
-    /// The display takes a frame well before it shows it, so one that comes later never shows.
+    /// The sound takes longer to stop, and the picture mustn't run on meanwhile.
+    @Test(arguments: ["host", "media"])
+    func `a pause stops at the press and reports where the clock stands`(presentation: String) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let session = try screen.session(options: sound.merging(["avfoundation-presentation": presentation]) { $1 })
+        defer { session.close() }
+        try await play(session, film(), until: 1)
+
+        var offsets: [Double] = []
+        for wait in [410, 430, 450] {
+            try await Task.sleep(for: .milliseconds(wait))
+            let running = tap.clock
+            try session.command(["set", "pause", "yes"])
+            let position = try #require(session.property("time-pos")?.doubleValue)
+            #expect(session.property("core-idle")?.boolValue == true)
+
+            let count = tap.frames.count
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(tap.clock - running < 0.01)
+            #expect(session.property("time-pos")?.doubleValue == position)
+            // Those on their way at the press still come.
+            let late = tap.frames[(count - 1)...].map(\.time)
+            #expect(late.count <= 3 && zip(late, late.dropFirst()).allSatisfy { $0 < $1 }, "\(late)")
+            #expect(tap.frames.count { $0.time > tap.clock } >= 3)
+            offsets.append(position - tap.clock)
+            try session.command(["set", "pause", "no"])
+        }
+        #expect(offsets.allSatisfy { abs($0 - offsets[0]) < 0.004 }, "\(offsets)")
+    }
+
+    /// The display takes a frame well before it shows it, and the frames that wait there need to know of the start as
+    /// early.
     @Test(arguments: ["host", "media"], ["pause", "playback-hold"])
-    func `the first frame of a resume is due a queue lead after it`(presentation: String, stop: String) async throws {
+    func `a resume starts a queue lead later`(
+        presentation: String,
+        stop: String
+    ) async throws {
         let screen = HostPresentationScreen()
         defer { screen.close() }
         let tap = VideoRendererTap(screen.video)
         defer { tap.remove() }
         let session = try screen.session(options: ["avfoundation-presentation": presentation])
         defer { session.close() }
-        try await play(session, until: 1, then: stop)
+        try await play(session, film(), until: 1, then: stop)
 
         let before = tap.frames.count
         let stopped = tap.clock
@@ -174,14 +220,150 @@ struct MPVHostPresentationTests {
         try session.command(["set", stop, "no"])
         try await eventually("frames") { tap.frames.count >= before + 8 }
 
-        // A hold leaves frames in the renderer.
-        let first = try #require(tap.frames.enumerated().first { $0.offset >= before || $0.element.time > stopped })
-        let due = if first.offset < before {
-            VideoRendererTap.now + first.element.time - tap.clock - asked
-        } else {
-            try #require(first.element.due) - asked
+        let start = VideoRendererTap.now - (tap.clock - stopped) - asked
+        #expect((0.245 ..< 0.27).contains(start), "\(start)")
+    }
+
+    /// The time that the sound takes to start mustn't come out of the notice that the display gets.
+    @Test(arguments: ["host", "media"])
+    func `the display learns of a resume before the sound does`(presentation: String) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let session = try screen.session(options: sound.merging(["avfoundation-presentation": presentation]) { $1 })
+        defer { session.close() }
+        try await play(session, film(), until: 1, then: "pause")
+
+        AudioStarts.record(delayedBy: 0.05)
+        defer { AudioStarts.end() }
+        let stopped = tap.clock
+        let told = Task.detached {
+            while !tap.isRunning, !Task.isCancelled {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            return VideoRendererTap.now
         }
-        #expect((0.23 ..< 0.27).contains(due), "\(due)")
+        defer { told.cancel() }
+        try session.command(["set", "pause", "no"])
+        try await eventually("the start") { tap.isRunning && tap.clock > stopped + 0.1 }
+        let start = VideoRendererTap.now - (tap.clock - stopped)
+        let notice = try await start - told.value
+        #expect(notice > 0.23, "\(notice)")
+    }
+
+    /// Pauses in milliseconds. The next one comes soon after the start, except that the first two follow at once.
+    @Test(arguments: ["host", "media"], [
+        ([0, 0, 300], false),
+        ([0, 0, 300], true),
+        ([20, 60, 100, 150, 220, 300], true),
+        ([2500], true),
+    ])
+    func `every frame comes once and in time across pauses`(
+        presentation: String,
+        pauses: (lengths: [Int], hasSound: Bool)
+    ) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let session = try screen.session(options: (pauses.hasSound ? sound : [:]).merging(
+            ["avfoundation-presentation": presentation]
+        ) { $1 })
+        defer { session.close() }
+        try await play(session, film(), until: 1)
+
+        let before = tap.frames.count
+        for pause in pauses.lengths {
+            try session.command(["set", "pause", "yes"])
+            try await Task.sleep(for: .milliseconds(pause))
+            let resumed = VideoRendererTap.now
+            let stopped = tap.clock
+            let next = tap.frames.first { $0.time > stopped + 0.001 }
+            try session.command(["set", "pause", "no"])
+            if pause > 0 {
+                try await Task.sleep(for: .milliseconds(320))
+                let start = VideoRendererTap.now - (tap.clock - stopped)
+                let notice = try start - resumed + #require(next).time - stopped
+                #expect(notice > 0.24, "\(notice) s after a pause of \(pause) ms")
+            }
+        }
+        try await eventually("frames") { tap.frames.count >= before + 24 }
+
+        let frames = tap.frames[before...]
+        let steps = zip(frames, frames.dropFirst()).map { $1.time - $0.time }
+        #expect(steps.allSatisfy { abs($0 - 1.0 / 24) < 0.006 }, "\(steps)")
+        #expect(tap.flushes.allSatisfy { $0 < before }, "A flush takes the frames that wait")
+        // The renderer takes fewer ahead while the display sleeps, 0.11 s of them.
+        #expect(frames.allSatisfy { ($0.notice ?? 1) > 0.05 }, "\(frames.map(\.notice))")
+    }
+
+    /// What a pause leaves of the time to the next frame. Without sound to follow, nothing corrects it later. The sound
+    /// takes a while to stop, and a step comes before the start that it replaces would have been. With the iPhone's timing
+    /// the frames carry the file's times, so only the Apple TV's shows this.
+    @Test(arguments: ["the sound goes", "a step"])
+    func `frames without sound keep their times after a pause`(change: String) async throws {
+        let hasSound = change == "the sound goes"
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let session = try screen.session(options: hasSound ? sound : [:])
+        defer { session.close() }
+        try await play(session, film(), until: 1)
+
+        let before = tap.frames.count
+        try session.command(["set", "pause", "yes"])
+        try await Task.sleep(for: .milliseconds(200))
+        if hasSound {
+            try session.command(["set", "aid", "no"])
+        } else {
+            try session.command(["set", "pause", "no"])
+            try session.command(["set", "pause", "yes"])
+            try session.command(["frame-step"])
+            try await eventually("the step", pollInterval: .milliseconds(2)) {
+                session.property("pause")?.boolValue == true
+            }
+        }
+        try session.command(["set", "pause", "no"])
+        try await eventually("frames") { tap.frames.count >= before + 16 }
+
+        let frames = tap.frames[(before - 1)...]
+        let steps = zip(frames, frames.dropFirst()).map { $1.time - $0.time }
+        #expect(steps.allSatisfy { abs($0 - 1.0 / 24) < 0.006 }, "\(steps)")
+    }
+
+    /// What iOS does to the renderer of an app in the background.
+    @Test(arguments: ["host", "media"], [("the resume", false), ("the resume", true), ("a redraw", true)])
+    func `frames that wait for the resume are handed over again when the renderer loses them`(
+        presentation: String,
+        loss: (next: String, isFailing: Bool)
+    ) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let session = try screen.session(options: ["avfoundation-presentation": presentation])
+        defer { session.close() }
+        try await play(session, film(), until: 1, then: "pause")
+
+        let waiting = tap.frames.map(\.time).filter { $0 > tap.clock }
+        try #require(waiting.count >= 3)
+        let before = tap.frames.count
+        tap.loseFrames(failing: loss.isFailing)
+        if loss.next == "a redraw" {
+            try session.command(["show-text", "text"])
+            try await eventually("the frames") { tap.frames.count > before + waiting.count }
+            // The one on screen comes first.
+            #expect(tap.frames[before].time <= tap.clock)
+        }
+        try session.command(["set", "pause", "no"])
+        try await eventually("new frames") { tap.frames.count >= before + 16 }
+
+        #expect(tap.flushes.filter { $0 >= before } == [before], "It takes no frames until it is flushed")
+        let times = tap.frames[before...].map(\.time)
+        #expect(times.drop { $0 < waiting[0] }.starts(with: waiting), "\(times) \(waiting)")
+        #expect(zip(times, times.dropFirst()).allSatisfy { abs($1 - $0 - 1.0 / 24) < 0.006 }, "\(times)")
     }
 
     /// The renderer takes few frames while its clock is short of the start, whatever the frame rate.
@@ -199,12 +381,16 @@ struct MPVHostPresentationTests {
         try session.command(["set", "pause", "no"])
         try await eventually("frames") { tap.frames.count >= before + 16 }
         let frames = tap.frames[before ..< before + 16]
-        #expect(frames.allSatisfy { ($0.notice ?? 0) > 0.2 }, "\(frames.map(\.notice))")
+        // The first ones come before the clock runs. How far ahead the renderer takes the others
+        // depends on the display: 0.11 s while it sleeps.
+        #expect(frames.prefix(8).allSatisfy { ($0.notice ?? 0) > 0.2 }, "\(frames.map(\.notice))")
+        #expect(frames.allSatisfy { ($0.notice ?? 0) > 0.05 }, "\(frames.map(\.notice))")
         #expect(zip(frames, frames.dropFirst()).allSatisfy { $1.time - $0.time < 0.01 }, "\(frames.map(\.time))")
     }
 
-    @Test(arguments: ["load", "seek", "next file"])
-    func `a restart shows its first frame at once and the next one a queue lead later`(start: String) async throws {
+    /// Pressed right before a seek, Play has a wait of its own that the seek drops.
+    @Test(arguments: ["load", "seek", "Play and seek", "next file"])
+    func `a restart shows its first frame at once and starts a queue lead later`(start: String) async throws {
         let screen = HostPresentationScreen()
         defer { screen.close() }
         let tap = VideoRendererTap(screen.video)
@@ -216,8 +402,15 @@ struct MPVHostPresentationTests {
             try await session.load(media)
             try await eventually("playback") { (session.property("time-pos")?.doubleValue ?? 0) > 1 }
         }
+        if start.contains("Play") {
+            try session.command(["set", "pause", "yes"])
+            try await Task.sleep(for: .milliseconds(200))
+        }
         let before = tap.frames.count
-        if start == "seek" {
+        if start.contains("Play") {
+            try session.command(["set", "pause", "no"])
+        }
+        if start.contains("seek") {
             try session.command(["seek", "5", "absolute+exact"])
         } else {
             try await session.load(media)
@@ -227,17 +420,23 @@ struct MPVHostPresentationTests {
         var frames: [VideoRendererTap.Frame] = []
         try await eventually("frames") {
             let new = tap.frames.dropFirst(before)
-            guard let shown = new.lastIndex(where: { ($0.notice ?? 0) < 0.05 }) else { return false }
+            guard let shown = new.lastIndex(where: { $0.time - $0.clock < 0.05 }) else { return false }
 
             frames = Array(new[shown...])
             return frames.count > 8
         }
         // The first frame may come again, with its subtitles.
-        let next = try #require(frames.first { $0.time - frames[0].time > 0.05 }?.due)
-        let wait = next - frames[0].enqueued
-        #expect((0.24 ..< 0.3).contains(wait), "\(frames)")
+        let next = try #require(frames.first { $0.time - frames[0].time > 0.05 })
+        // It can come just before the clock runs, so a later frame tells when it is due.
+        let last = try #require(frames.last)
+        let wait = try #require(last.due) - (last.time - next.time) - frames[0].enqueued
+        #expect((0.28 ..< 0.34).contains(wait), "\(frames)")
+        // The position starts a frame before that. A next frame that comes early runs it ahead.
+        let position = try #require(session.property("time-pos")?.doubleValue) - (start.contains("seek") ? 5 : 0)
+        let started = VideoRendererTap.now - position - frames[0].enqueued
+        #expect(started > 0.2, "\(started)")
         // A subtitle that changes meanwhile doesn't bring a later frame forward.
-        #expect(zip(frames, frames.dropFirst()).allSatisfy { $0.time < $1.time }, "\(frames)")
+        #expect(zip(frames, frames.dropFirst()).allSatisfy { $0.time <= $1.time }, "\(frames)")
     }
 
     @Test(arguments: ["pause", "seek"])
@@ -262,7 +461,7 @@ struct MPVHostPresentationTests {
             try session.command(["set", "pause", "yes"])
             try await eventually("the stop", timeout: .seconds(1)) { session.property("core-idle")?.boolValue == true }
             let end = try #require(session.property("time-pos")?.doubleValue)
-            #expect(end < stop + 0.5)
+            #expect(abs(end - stop) < 0.005)
             try await Task.sleep(for: .milliseconds(400))
             #expect(session.property("time-pos")?.doubleValue == end)
             try session.command(["set", "pause", "no"])
@@ -277,13 +476,19 @@ struct MPVHostPresentationTests {
     }
 
     /// Without sound, a start can be given while the seek before it still loads.
-    @Test(arguments: [false, true])
-    func `a start keeps the host time it is given`(isSeeking: Bool) async throws {
+    @Test(arguments: ["during a pause", "right after the press", "during a seek"])
+    func `a start keeps the host time it is given`(when: String) async throws {
+        let isSeeking = when.contains("seek")
         let screen = HostPresentationScreen()
         defer { screen.close() }
         let session = try screen.session(options: isSeeking ? ["aid": "no"] : [:])
         defer { session.close() }
-        try await play(session, until: 1, then: "pause")
+        if when.contains("press") {
+            try await play(session, until: 1)
+            try session.command(["set", "pause", "yes"])
+        } else {
+            try await play(session, until: 1, then: "pause")
+        }
 
         if isSeeking {
             try session.command(["seek", "5", "absolute+exact"])
@@ -318,6 +523,38 @@ struct MPVHostPresentationTests {
         #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - picture.position) < 0.1)
     }
 
+    /// Frames wait for the resume, and the new sound starts where the clock stands, not after the last of them.
+    @Test(arguments: ["host", "media"], ["pause", "playback-hold"])
+    func `an audio change while playback stands still keeps the position`(presentation: String, stop: String) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let session = try screen.session(options: sound.merging([
+            "audio": "1",
+            "avfoundation-presentation": presentation,
+        ]) { $1 })
+        defer { session.close() }
+        try await play(session, until: 1.5, then: stop)
+
+        let position = session.property("time-pos")?.doubleValue
+        try session.command(["set", "aid", "2"])
+        try await eventually("the new track") { session.property("audio-codec-name")?.stringValue == "opus" }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(session.property("time-pos")?.doubleValue == position)
+
+        AudioStarts.record()
+        defer { AudioStarts.end() }
+        let stopped = tap.clock
+        try session.command(["set", stop, "no"])
+        let picture = try await session.watchPicture(for: 2)
+        let start = VideoRendererTap.now - (tap.clock - stopped)
+        #expect(try abs(#require(AudioStarts.last) - start) < 0.01, "The new sound starts with the picture")
+        #expect(picture.longestStand < 0.2)
+        #expect(abs(picture.drift) < 0.1)
+        #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - picture.position) < 0.1)
+    }
+
     /// A step isn't playback, so its frame doesn't wait for the display's lead.
     @Test
     func `a frame step shows its frame at once`() async throws {
@@ -338,15 +575,74 @@ struct MPVHostPresentationTests {
         }
     }
 
+    /// With frames waiting, a step plays until the renderer takes one more. The first can end at
+    /// once, when the pause came just before that.
+    @Test(arguments: ["host", "media"])
+    func `frame steps after a pause go on one frame at a time`(presentation: String) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let session = try screen.session(options: ["avfoundation-presentation": presentation])
+        defer { session.close() }
+        try await play(session, film(), until: 1, then: "pause")
+
+        var positions: [Double] = []
+        for _ in 0 ..< 6 {
+            try session.command(["frame-step"])
+            try await eventually("the step", pollInterval: .milliseconds(2)) {
+                session.property("pause")?.boolValue == true
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            try positions.append(#require(session.property("time-pos")?.doubleValue))
+        }
+        let steps = zip(positions, positions.dropFirst()).map { $1 - $0 }
+        // The renderer's moment moves by up to half a frame, and the next step makes up for it.
+        #expect(steps.allSatisfy { (0.01 ..< 0.06).contains($0) }, "\(steps)")
+        #expect((0.17 ..< 0.25).contains(positions[5] - positions[0]), "\(steps)")
+    }
+
+    /// The clock mostly stops inside a frame, so the step starts from the frame, not from the clock.
+    @Test(arguments: ["host", "media"], [-1.0, 1])
+    func `a step by seeking after a pause shows the frame next to it`(
+        presentation: String,
+        step: Double
+    ) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let session = try screen.session(options: ["avfoundation-presentation": presentation])
+        defer { session.close() }
+
+        // One of these pauses at the start of a frame would hide the fault, all three wouldn't.
+        for until in [1.0, 2.0, 3.0] {
+            try await play(session, film(), until: until, then: "pause")
+            let paused = try #require(session.property("time-pos")?.doubleValue)
+            // The file rounds the frames' times to milliseconds.
+            let shown = (((paused * 1000 + 0.01).rounded(.down) + 0.5) * 0.024).rounded(.down)
+            for count in [1.0, 2.0] {
+                try session.command(step < 0 ? ["frame-back-step"] : ["frame-step", "1", "seek"])
+                try await eventually("step \(count) from \(paused)") {
+                    // A step during another one's seek is ignored, and the position is the seek's target by then.
+                    session.property("seeking")?.boolValue == false
+                        && abs((session.property("time-pos")?.doubleValue ?? 0) - (shown + count * step) / 24) < 0.002
+                }
+            }
+        }
+    }
+
+    private func film() throws -> URL {
+        try TestPaths.testMedia("audio-dts-multitrack.mkv")
+    }
+
     private func play(
         _ session: NativePlaybackSession,
         _ media: URL = TestPaths.multitrackMedia,
         until position: Double,
-        then stop: String
+        then stop: String? = nil
     ) async throws {
         try await session.load(media)
         try session.command(["set", "pause", "no"])
         try await eventually("playback") { (session.property("time-pos")?.doubleValue ?? 0) > position }
+        guard let stop else { return }
+
         try session.command(["set", stop, "yes"])
         try await eventually("the stop") { session.property("core-idle")?.boolValue == true }
         try await Task.sleep(for: .milliseconds(200))

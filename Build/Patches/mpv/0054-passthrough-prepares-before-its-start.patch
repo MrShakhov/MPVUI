@@ -739,10 +739,10 @@ diff --git a/player/audio_start_lag.h b/player/audio_start_lag.h
 diff --git a/player/core.h b/player/core.h
 --- a/player/core.h
 +++ b/player/core.h
-@@ -439,8 +439,6 @@ typedef struct MPContext {
-     // A user pause waiting for its stop (pause_stop.h); opts->pause is set
-     // meanwhile.
-     struct mp_pause_stop pause_stop;
+@@ -431,8 +431,6 @@ typedef struct MPContext {
+     struct mp_pause_clock pause_clock;
+     // Pause clock time at which the frame of video_pts is shown, or 0.
+     int64_t video_pts_clock_ns;
 -    // mp_time_ns() since which the restart waits for the ao to prepare, or 0.
 -    int64_t prepare_wait_ns;
      bool playback_active;   // not paused, restarting, loading, unloading
@@ -751,15 +751,15 @@ diff --git a/player/core.h b/player/core.h
 diff --git a/player/playloop.c b/player/playloop.c
 --- a/player/playloop.c
 +++ b/player/playloop.c
-@@ -460,7 +460,6 @@ void reset_playback_state(struct MPContext *mpctx)
+@@ -346,7 +346,6 @@ void reset_playback_state(struct MPContext *mpctx)
+     mpctx->step_frames = 0;
      mpctx->ab_loop_clip = true;
      mpctx->restart_complete = false;
-     mp_pause_stop_restart(&mpctx->pause_stop);
 -    mpctx->prepare_wait_ns = 0;
      mpctx->paused_for_cache = false;
      mpctx->cache_buffer = 100;
      mpctx->cache_update_pts = MP_NOPTS_VALUE;
-@@ -1390,23 +1389,6 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1282,23 +1281,6 @@ static void handle_playback_restart(struct MPContext *mpctx)
          audio_start_ao(mpctx);
      }
  

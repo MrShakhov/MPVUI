@@ -30,7 +30,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
  // Startup lead allows seconds of preroll before playhead moves. Steady-state
  // cap would deadlock against frozen clock.
  #define AVP_START_LEAD_NS(p) (2 * (p)->avp_lead_ns)
-@@ -1252,6 +1254,22 @@ static void pcm_pause_feeding(struct ao *ao, int64_t delay_ns)
+@@ -1258,6 +1260,22 @@ static void pcm_pause_feeding(struct ao *ao, int64_t delay_ns)
          DISPATCH_TIME_FOREVER, delay_ns / 10);
  }
  
@@ -53,7 +53,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
  // Toggle bounded PCM feed on p->queue. start()/stop() already hold queue;
  // reentrancy check avoids deadlock with timer.
  static void pcm_set_feeding(struct ao *ao, bool enabled)
-@@ -1259,7 +1277,10 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+@@ -1265,7 +1283,10 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
      struct priv *p = ao->priv;
  
      void (^block)(void) = ^{
@@ -65,7 +65,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
          p->pcm_credit_time_ns = mp_time_ns();
          p->feed_enabled = enabled;
          pcm_cancel_pending_feed(p);
-@@ -1280,7 +1301,9 @@ static bool pcm_init_feeding(struct ao *ao)
+@@ -1286,7 +1307,9 @@ static bool pcm_init_feeding(struct ao *ao)
      struct priv *p = ao->priv;
  
      if (p->opt_max_lookahead > 0) {
@@ -76,7 +76,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
  #if TARGET_OS_IPHONE
          // This is a queue capacity, not a timestamp offset. The synchronizer
          // already owns the device clock and its latency compensation.
-@@ -1326,26 +1349,23 @@ static void pcm_uninit_feeding(struct ao *ao)
+@@ -1332,26 +1355,23 @@ static void pcm_uninit_feeding(struct ao *ao)
  
  // All pacing state is confined to p->queue. Limit the next read as well as
  // the already queued lead, so even one buffer cannot exceed the bound.
@@ -114,7 +114,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
  }
  
  // AOCONTROL_PRIME: enough is queued for the start; pcm_start() feeds on.
-@@ -1384,13 +1404,14 @@ static void feed(struct ao *ao)
+@@ -1390,13 +1410,14 @@ static void feed(struct ao *ao)
      int64_t cur_time_mp = mp_time_ns();
      int64_t cur_time_av = avf_start_position(&p->start, CMTimeGetNanoseconds(current),
                                               cur_time_mp);
@@ -131,7 +131,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
          return;
      }
  
-@@ -1414,8 +1435,11 @@ static void feed(struct ao *ao)
+@@ -1420,8 +1441,11 @@ static void feed(struct ao *ao)
          ao_stop_streaming(ao);
      } else if (real_sample_count < request_sample_count) {
          // A short read puts mpv into underrun recovery. Yield the callback
@@ -145,7 +145,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
      }
      if (real_sample_count == 0) {
          if (eof && p->pcm_priming)
-@@ -1576,6 +1600,12 @@ static void pcm_set_pause(struct ao *ao, bool paused)
+@@ -1582,6 +1606,12 @@ static void pcm_set_pause(struct ao *ao, bool paused)
      void (^block)(void) = ^{
          pcm_set_feeding(ao, !paused);
          if (!paused) {

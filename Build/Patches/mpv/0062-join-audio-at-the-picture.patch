@@ -10,10 +10,13 @@ once cache-pause-wait seconds of it follow the picture. Start it when the
 picture on screen gets there, and time the next frame by what is queued then.
 A track that goes on after a gap joins the same way.
 
+While the picture stands still, a new track starts where it stands and not at
+the last frame queued, which waits for the resume. Then both start together.
+
 diff --git a/demux/demux.c b/demux/demux.c
 --- a/demux/demux.c
 +++ b/demux/demux.c
-@@ -4587,6 +4587,8 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
+@@ -4816,6 +4816,8 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
      }
      for (int n = 0; n < in->num_streams; n++) {
          struct demux_stream *ds = in->streams[n]->ds;
@@ -22,7 +25,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          if (ds->eager && !(!ds->queue->head && ds->eof) && !ds->ignore_eof) {
              r->underrun |= !ds->reader_head && !ds->eof && !ds->still_image;
              any_packets |= !!ds->reader_head;
-@@ -4627,6 +4629,11 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
+@@ -4857,6 +4859,11 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
      r->underrun &= !r->idle && in->threading;
      ots->reader = MP_ADD_PTS(ots->reader, in->ts_offset);
      ots->end = MP_ADD_PTS(ots->end, in->ts_offset);
@@ -56,8 +59,8 @@ diff --git a/player/audio.c b/player/audio.c
  #include "audio_start_lag.h"
  #include "command.h"
  
-@@ -964,6 +965,30 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
-     return true;
+@@ -935,6 +936,15 @@ void reload_audio_output(struct MPContext *mpctx)
+     mp_wakeup_core(mpctx);
  }
  
 +// Whether audio starts while the picture is already playing.
@@ -69,6 +72,28 @@ diff --git a/player/audio.c b/player/audio.c
 +           mpctx->video_status < STATUS_EOF && mpctx->video_pts != MP_NOPTS_VALUE;
 +}
 +
+ // Returns audio start pts for seeking or video sync.
+ // Returns false if PTS is not known yet.
+ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
+@@ -952,8 +962,12 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
+     if (sync_to_video) {
+         if (mpctx->video_status < STATUS_READY)
+             return false; // wait until we know a video PTS
+-        if (mpctx->video_pts != MP_NOPTS_VALUE)
+-            *pts = mpctx->video_pts - opts->audio_delay;
++        // With a picture that stands still, audio starts where it stands. While
++        // it runs, the last frame queued leaves time to get there.
++        double vpts = audio_joins_video(mpctx) && get_internal_paused(mpctx)
++            ? get_picture_time(mpctx) : mpctx->video_pts;
++        if (vpts != MP_NOPTS_VALUE)
++            *pts = vpts - opts->audio_delay;
+     } else if (mpctx->hrseek_active) {
+         *pts = mpctx->hrseek_pts;
+     } else {
+@@ -964,6 +978,21 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
+     return true;
+ }
+ 
 +// Whether to take audio for a start at pts now (audio_join.h).
 +static bool audio_can_join(struct MPContext *mpctx, double pts)
 +{
@@ -87,7 +112,7 @@ diff --git a/player/audio.c b/player/audio.c
  // Look whether audio can be started yet - if audio has to start some time
  // after video.
  // Caller needs to ensure mpctx->restart_complete is OK
-@@ -975,6 +1000,9 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -975,6 +1004,9 @@ void audio_start_ao(struct MPContext *mpctx)
      double pts = MP_NOPTS_VALUE;
      if (!get_sync_pts(mpctx, &pts))
          return;
@@ -97,7 +122,7 @@ diff --git a/player/audio.c b/player/audio.c
      double apts = playing_audio_pts(mpctx);
      ao_c->start_lag = 0;
      if (pts != MP_NOPTS_VALUE && apts != MP_NOPTS_VALUE && pts < apts &&
-@@ -992,7 +1020,10 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -992,7 +1024,10 @@ void audio_start_ao(struct MPContext *mpctx)
          }
          if (!get_internal_paused(mpctx))
              mp_set_timeout(mpctx, diff);
@@ -109,7 +134,7 @@ diff --git a/player/audio.c b/player/audio.c
              MP_VERBOSE(mpctx, "delaying audio start %f vs. %f, diff=%f\n",
                         apts, pts, diff);
              mpctx->logged_async_diff = diff;
-@@ -1003,6 +1034,13 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -1003,6 +1038,13 @@ void audio_start_ao(struct MPContext *mpctx)
  
  start:
      MP_VERBOSE(mpctx, "starting audio playback\n");
@@ -123,7 +148,7 @@ diff --git a/player/audio.c b/player/audio.c
      ao_c->delaying_audio_start = false;
      ao_start(ao_c->ao);
      if (ao_c->start_held) {
-@@ -1086,6 +1124,8 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+@@ -1086,6 +1128,8 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
              ok = false;
          }
  
@@ -186,23 +211,23 @@ new file mode 100644
 diff --git a/player/core.h b/player/core.h
 --- a/player/core.h
 +++ b/player/core.h
-@@ -641,6 +641,7 @@ void reset_playback_state(struct MPContext *mpctx);
+@@ -633,6 +633,7 @@ void handle_option_callbacks(struct MPContext *mpctx);
+ double get_relative_time(struct MPContext *mpctx);
+ void reset_playback_state(struct MPContext *mpctx);
  void set_pause_state(struct MPContext *mpctx, bool user_pause);
- void set_pause_state_user(struct MPContext *mpctx, bool user_pause);
- double get_video_pts_on_screen(struct MPContext *mpctx);
 +double get_picture_time(struct MPContext *mpctx);
  void update_internal_pause_state(struct MPContext *mpctx);
- void update_playback_hold(struct MPContext *mpctx);
  void update_core_idle_state(struct MPContext *mpctx);
+ void add_step_frame(struct MPContext *mpctx, int dir, bool use_seek);
 diff --git a/player/playloop.c b/player/playloop.c
 --- a/player/playloop.c
 +++ b/player/playloop.c
-@@ -1380,6 +1380,19 @@ static void handle_dummy_ticks(struct MPContext *mpctx)
+@@ -1272,6 +1272,19 @@ static void handle_dummy_ticks(struct MPContext *mpctx)
      }
  }
  
-+// The playback time of the picture on screen (pause_stop.h), not of the last
-+// frame queued.
++// The playback time of the picture on screen (vo_pause_clock.h), not of the
++// last frame queued.
 +double get_picture_time(struct MPContext *mpctx)
 +{
 +    if (mpctx->video_pts == MP_NOPTS_VALUE)
@@ -217,12 +242,11 @@ diff --git a/player/playloop.c b/player/playloop.c
  // Update current playback time.
  static void handle_playback_time(struct MPContext *mpctx)
  {
-@@ -1388,15 +1401,7 @@ static void handle_playback_time(struct MPContext *mpctx)
+@@ -1280,14 +1293,7 @@ static void handle_playback_time(struct MPContext *mpctx)
          mpctx->video_status >= STATUS_PLAYING &&
          mpctx->video_status < STATUS_EOF)
      {
 -        mpctx->playback_pts = mpctx->video_pts;
--        // Report the frame on screen (pause_stop.h).
 -        if (mpctx->playback_pts != MP_NOPTS_VALUE) {
 -            int64_t ahead = mp_playback_ahead_of_picture(
 -                mpctx->video_out && mpctx->video_out->scheduled_resume,

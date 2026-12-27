@@ -337,7 +337,7 @@ public final class MPVPlayer {
 
     /// Starts or resumes playback.
     ///
-    /// With sample-buffer output, picture and sound start together about 0.2 s later, so that the
+    /// With sample-buffer output, picture and sound start together 0.25 s later, so that the
     /// display shows the first frames too. ``state`` is `playing` and ``position`` stands meanwhile.
     public func play() {
         if isUsingExternalPlayback {
@@ -348,9 +348,11 @@ public final class MPVPlayer {
         engine?.play()
     }
 
-    /// Whether a paused load or seek also readies audio that begins after the video's first
-    /// frame (mpv's `audio-prepare-paused`), so that ``play(atHostTime:)`` can start both on
-    /// time. Other audio is always ready once ``isPlaybackReady`` is true or a seek has ended.
+    /// Whether a paused load or seek also readies audio for ``play(atHostTime:)`` that isn't ready
+    /// for it otherwise (mpv's `audio-prepare-paused`): audio that begins after the video's first
+    /// frame, and Atmos passthrough, which needs more of the file for a start at a given time than
+    /// for one at once. Without it, ``isPlaybackReady`` or the end of a seek only says that Atmos can
+    /// start at once, and at a given time it can start late. Other audio is always ready by then.
     /// Off by default. Applies from the next load or seek.
     public func setPreparesStartWhilePaused(_ prepares: Bool) {
         setProperty("audio-prepare-paused", to: prepares ? "yes" : "no")
@@ -376,9 +378,8 @@ public final class MPVPlayer {
         return await engine?.audioPositionReading()
     }
 
-    /// Pauses playback and returns where it stops, without waiting for it: the time of the video
-    /// frame the pause ends on, which can be up to a frame before ``position``. Use
-    /// ``pauseAndWait()`` to wait for the stop. `nil` with external playback or when no file plays.
+    /// Pauses playback and returns where it stops. A seek that hasn't finished can still move it.
+    /// Use ``pauseAndWait()`` to rule that out. `nil` with external playback or when no file plays.
     public func pauseReadingPosition() async -> Duration? {
         if isUsingExternalPlayback {
             storedExternalPlayback?.setPlaying(false)
@@ -389,9 +390,6 @@ public final class MPVPlayer {
     }
 
     /// Pauses playback, waits until it has stopped, and returns where.
-    ///
-    /// ``isPaused`` changes at once, but sample-buffer output first plays the frames it has queued.
-    /// Until it stops, ``play(atHostTime:)`` can't start at its host time.
     ///
     /// Returns `nil` when playing, seeking, stopping, loading other media, or canceling the task
     /// ends the wait, when an earlier seek hasn't finished, with external playback, or when no file

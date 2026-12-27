@@ -9,7 +9,7 @@ timestamps counted from the wrong packet. Reset the buffer directly instead.
 diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
 --- a/demux/demux_lavf.c
 +++ b/demux/demux_lavf.c
-@@ -1315,10 +1315,14 @@
+@@ -1315,10 +1315,14 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
  static void demux_drop_buffers_lavf(demuxer_t *demuxer)
  {
      lavf_priv_t *priv = demuxer->priv;

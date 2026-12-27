@@ -10,7 +10,7 @@ import Testing
 struct MPVPauseCompletionTests {
 
     @Test
-    func `an awaited pause returns the announced frame once its queued frames have played`() async throws {
+    func `an awaited pause returns the announced position`() async throws {
         let session = PausableSession()
         defer { session.close() }
         let engine = session.engine
@@ -20,48 +20,23 @@ struct MPVPauseCompletionTests {
             try await session.play()
 
             let announced = try #require(await engine.pauseReadingPosition())
-            try #require(session.isPlayingQueuedFrames, "The pause took effect before the wait began")
+            #expect(session.flag("core-idle") == true)
 
             async let first = engine.pauseAndWait()
             async let second = engine.pauseAndWait()
-            let positions = await [first, second]
-
-            #expect(session.flag("core-idle") == true)
-            #expect(positions == [announced, announced])
+            #expect(await [first, second] == [announced, announced])
         }
     }
 
     @Test
     func `a start at a host time right after an awaited pause keeps that time`() async throws {
-        let session = PausableSession()
+        let session = PausableSession(options: ["audio": "no"])
         defer { session.close() }
         try await session.load(TestPaths.baselineMedia)
         try await session.play()
 
         _ = try #require(await session.engine.pauseAndWait())
 
-        try await session.expectStartKeepsHostTime()
-    }
-
-    @Test
-    func `a core idled by buffering applies the pause that still waits for its frames`() async throws {
-        let session = PausableSession()
-        defer { session.close() }
-        let engine = session.engine
-        try await session.load(TestPaths.baselineMedia)
-        try await session.play()
-
-        let position = await withCheckedContinuation { continuation in
-            engine.queue.async {
-                engine.setPlayingImmediately(false)
-                #expect(engine.getFlag("core-idle") == false, "The pause took effect before the core idled")
-                engine.pauseRequests.append(.init(cancellation: .init(), continuation: continuation))
-                engine.completePauses()
-            }
-        }
-
-        #expect(position != nil)
-        #expect(session.flag("core-idle") == true)
         try await session.expectStartKeepsHostTime()
     }
 
@@ -73,22 +48,18 @@ struct MPVPauseCompletionTests {
         try await session.load(TestPaths.multitrackMedia)
         try await session.play()
 
-        let wait = Task { await engine.pauseAndWait() }
-        try await eventually("the wait begins", pollInterval: .milliseconds(5)) { session.isWaiting }
-
-        switch action {
-        case "play": engine.play()
-        case "raw unpause": engine.command(["set", "pause", "no"])
-        case "load": engine.load(TestPaths.baselineMedia, playAutomatically: false, startTime: nil, generation: 2)
-        case "stop": engine.stop()
-        case "raw stop": engine.command(["stop"])
-        case "shutdown": engine.shutdownSynchronously()
-        default: wait.cancel()
+        let position = try await session.positionOfPause { wait in
+            switch action {
+            case "play": engine.play()
+            case "raw unpause": engine.command(["set", "pause", "no"])
+            case "load": engine.load(TestPaths.baselineMedia, playAutomatically: false, startTime: nil, generation: 2)
+            case "stop": engine.stop()
+            case "raw stop": engine.command(["stop"])
+            case "shutdown": engine.shutdownSynchronously()
+            default: wait.cancel()
+            }
         }
-
-        // Long before the end of the file, which would end the wait too.
-        try await eventually("the wait ends", timeout: .seconds(3)) { !session.isWaiting }
-        #expect(await wait.value == nil)
+        #expect(position == nil)
     }
 
     @Test(arguments: ["seek", "raw seek", "position", "position alias"])
@@ -99,17 +70,15 @@ struct MPVPauseCompletionTests {
         try await session.load(TestPaths.multitrackMedia)
         try await session.play()
 
-        let wait = Task { await engine.pauseAndWait() }
-        try await eventually("the wait begins", pollInterval: .milliseconds(5)) { session.isWaiting }
-
-        switch action {
-        case "seek": engine.seek(to: .seconds(5))
-        case "raw seek": engine.command(["set", "time-pos", "5"])
-        case "position": engine.setProperty("time-pos", to: "5")
-        default: engine.setProperty("playback-time", to: "5")
+        let position = try await session.positionOfPause { _ in
+            switch action {
+            case "seek": engine.seek(to: .seconds(5))
+            case "raw seek": engine.command(["set", "time-pos", "5"])
+            case "position": engine.setProperty("time-pos", to: "5")
+            default: engine.setProperty("playback-time", to: "5")
+            }
         }
-
-        #expect(await wait.value == nil)
+        #expect(position == nil)
     }
 
     @Test(arguments: ["seek", "raw seek", "position", "position alias"])
@@ -300,7 +269,7 @@ struct MPVPauseCompletionTests {
     }
 }
 
-/// A session with sample-buffer video, whose pauses first play the frames already queued.
+/// A session with sample-buffer video.
 @MainActor
 private final class PausableSession {
 
@@ -322,18 +291,10 @@ private final class PausableSession {
     private let log = Log()
     private let layer = AVSampleBufferDisplayLayer()
 
-    var isPlayingQueuedFrames: Bool {
-        engine.queue.sync { engine.getFlag("pause") == true && engine.getFlag("core-idle") == false }
-    }
-
-    var isWaiting: Bool {
-        engine.queue.sync { !engine.pauseRequests.isEmpty }
-    }
-
     init(options: [String: String] = [:]) {
         let log = log
         engine = MPVSession(configuration: .init(
-            additionalOptions: ["ao": "null", "avfoundation-queue-lead-ms": "1000"].merging(options) { _, new in new },
+            additionalOptions: ["ao": "null"].merging(options) { _, new in new },
             automaticallyPlays: false,
             videoOutput: .sampleBuffer
         )) { emission in
@@ -367,7 +328,21 @@ private final class PausableSession {
         }
     }
 
-    /// Plays from the current position for long enough to queue the frames a pause plays first.
+    /// Where a pause stopped, or `nil`. `action` runs before the engine learns that it stopped.
+    func positionOfPause(before action: (Task<Duration?, Never>) -> Void) async throws -> Duration? {
+        let wait = Task { await engine.pauseAndWait() }
+        do {
+            engine.eventDrainSource.suspend()
+            defer { engine.eventDrainSource.resume() }
+            try await eventually("the wait begins", pollInterval: .milliseconds(5)) {
+                engine.queue.sync { !engine.pauseRequests.isEmpty }
+            }
+            action(wait)
+        }
+        return await wait.value
+    }
+
+    /// Plays on from the current position.
     func play() async throws {
         let target = engine.queue.sync { (engine.getDouble("time-pos") ?? 0) + 0.3 }
         engine.play()
@@ -376,13 +351,13 @@ private final class PausableSession {
         }
     }
 
-    /// mpv ignores the time of a start before a pause has taken effect, and logs it.
+    /// mpv logs why it doesn't use a time.
     func expectStartKeepsHostTime() async throws {
         engine.play(atHostTime: DispatchTime.now().uptimeNanoseconds + 200_000_000)
         try await eventually("the start reaches mpv") { flag("pause") == false }
         engine.queue.sync { engine.drainEvents() }
         await engine.synchronizeUpdates()
 
-        #expect(!log.contains("the scheduled pause hadn't stopped yet"))
+        #expect(!log.contains("from now not used"))
     }
 }

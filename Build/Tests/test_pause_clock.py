@@ -25,6 +25,7 @@ class VOPauseClockTests(unittest.TestCase):
             for patch in [
                 "0035-avfoundation-host-queue-lead-and-pause-timebase.patch",
                 "0037-avfoundation-start-at-host-time.patch",
+                "0038-pause-stops-at-once.patch",
             ]:
                 self.run_checked(
                     ["git", "apply", "--include=video/out/vo_pause_clock.h", str(ROOT / "Build/Patches/mpv" / patch)],

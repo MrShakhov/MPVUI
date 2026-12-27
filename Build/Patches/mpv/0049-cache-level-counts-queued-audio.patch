@@ -76,7 +76,7 @@ new file mode 100644
 diff --git a/player/core.h b/player/core.h
 --- a/player/core.h
 +++ b/player/core.h
-@@ -524,6 +524,7 @@ void reinit_audio_chain(struct MPContext *mpctx);
+@@ -516,6 +516,7 @@ void reinit_audio_chain(struct MPContext *mpctx);
  int init_audio_decoder(struct MPContext *mpctx, struct track *track);
  int reinit_audio_filters(struct MPContext *mpctx);
  double playing_audio_pts(struct MPContext *mpctx);
@@ -95,7 +95,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  #include "client.h"
  #include "command.h"
  #include "core.h"
-@@ -918,6 +919,11 @@ static void handle_update_cache(struct MPContext *mpctx)
+@@ -811,6 +812,11 @@ static void handle_update_cache(struct MPContext *mpctx)
  
      mpctx->demux_underrun |= s.underrun;
  
@@ -107,7 +107,7 @@ diff --git a/player/playloop.c b/player/playloop.c
      int cache_buffer = 100;
      bool use_pause_on_low_cache = opts->cache_pause && mpctx->play_dir > 0;
  
-@@ -931,7 +937,7 @@ static void handle_update_cache(struct MPContext *mpctx)
+@@ -824,7 +830,7 @@ static void handle_update_cache(struct MPContext *mpctx)
      }
  
      bool is_low = use_pause_on_low_cache && !s.idle &&
@@ -116,7 +116,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  
      // Enter buffering state only if there actually was an underrun (or if
      // initial caching before playback restart is used).
-@@ -971,7 +977,7 @@ static void handle_update_cache(struct MPContext *mpctx)
+@@ -864,7 +870,7 @@ static void handle_update_cache(struct MPContext *mpctx)
  
      if (mpctx->paused_for_cache) {
          cache_buffer =
@@ -125,7 +125,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          mp_set_timeout(mpctx, 0.2);
      }
  
-@@ -992,15 +998,15 @@ static void handle_update_cache(struct MPContext *mpctx)
+@@ -885,15 +891,15 @@ static void handle_update_cache(struct MPContext *mpctx)
          if ((mpctx->cache_buffer == 100) != (cache_buffer == 100)) {
              if (cache_buffer < 100) {
                  MP_VERBOSE(mpctx, "Enter buffering (buffer went from %d%% -> %d%%) [%fs].\n",
