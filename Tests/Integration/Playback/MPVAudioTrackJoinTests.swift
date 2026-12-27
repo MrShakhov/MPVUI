@@ -114,7 +114,7 @@ struct MPVAudioTrackJoinTests {
         }
         try await eventually("playback", timeout: .seconds(15)) {
             deliver()
-            return session.property("time-pos")?.doubleValue ?? 0 > 9
+            return session.property("time-pos")?.doubleValue ?? 0 > 11
         }
         #expect(session.property("demuxer-cache-duration")?.doubleValue ?? 10 < 3)
 
@@ -125,7 +125,7 @@ struct MPVAudioTrackJoinTests {
                 && abs((session.property("audio-pts")?.doubleValue ?? 0) - (session.property("time-pos")?.doubleValue ?? 10)) < 0.2
         }
         let startedAt = try #require(session.property("time-pos")?.doubleValue)
-        #expect(startedAt < 12, "It waited for something else")
+        #expect(startedAt < 14, "It waited for something else")
     }
 
     /// Track 2 ends at 6 s, track 3 has nothing from there to 12 s.

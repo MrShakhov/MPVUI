@@ -7,7 +7,8 @@ the picture stood still for about as long as the silence had lasted.
 
 While the demuxer reads again what the other tracks have already, take audio
 once cache-pause-wait seconds of it follow the picture. Start it when the
-picture on screen gets there, and time the next frame by what is queued then. A track that goes on after a gap joins the same way.
+picture on screen gets there, and time the next frame by what is queued then.
+A track that goes on after a gap joins the same way.
 
 diff --git a/demux/demux.c b/demux/demux.c
 --- a/demux/demux.c
@@ -55,32 +56,7 @@ diff --git a/player/audio.c b/player/audio.c
  #include "audio_start_lag.h"
  #include "command.h"
  
-@@ -262,6 +263,7 @@ static void ao_chain_reset_state(struct ao_chain *ao_c)
-     ao_c->out_eof = false;
-     ao_c->old_ao_end = 0;
-     ao_c->start_pts_known = false;
-+    ao_c->start_pts_used = false;
-     ao_c->start_pts = MP_NOPTS_VALUE;
-     ao_c->untimed_throttle = false;
-     ao_c->ao_underrun = false;
-@@ -833,12 +835,16 @@ static void ao_process(struct mp_filter *f)
-             // get things done in the correct order.
-             mp_pin_out_unread(f->ppins[0], frame);
-             ao_c->start_pts_known = false;
-+            ao_c->start_pts_used = false;
-             mpctx->audio_status = STATUS_SYNCING;
-             mp_wakeup_core(mpctx);
-             MP_VERBOSE(mpctx, "new audio frame after EOF\n");
-             return;
-         }
- 
-+        if (mpctx->audio_status == STATUS_SYNCING)
-+            ao_c->start_pts_used = true;
-+
-         mpctx->shown_aframes += samples;
-         double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;
-         if (mpctx->video_status != STATUS_EOF)
-@@ -964,6 +970,30 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
+@@ -964,6 +965,30 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
      return true;
  }
  
@@ -111,7 +87,7 @@ diff --git a/player/audio.c b/player/audio.c
  // Look whether audio can be started yet - if audio has to start some time
  // after video.
  // Caller needs to ensure mpctx->restart_complete is OK
-@@ -975,6 +1005,9 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -975,6 +1000,9 @@ void audio_start_ao(struct MPContext *mpctx)
      double pts = MP_NOPTS_VALUE;
      if (!get_sync_pts(mpctx, &pts))
          return;
@@ -121,7 +97,7 @@ diff --git a/player/audio.c b/player/audio.c
      double apts = playing_audio_pts(mpctx);
      ao_c->start_lag = 0;
      if (pts != MP_NOPTS_VALUE && apts != MP_NOPTS_VALUE && pts < apts &&
-@@ -992,7 +1025,10 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -992,7 +1020,10 @@ void audio_start_ao(struct MPContext *mpctx)
          }
          if (!get_internal_paused(mpctx))
              mp_set_timeout(mpctx, diff);
@@ -133,7 +109,7 @@ diff --git a/player/audio.c b/player/audio.c
              MP_VERBOSE(mpctx, "delaying audio start %f vs. %f, diff=%f\n",
                         apts, pts, diff);
              mpctx->logged_async_diff = diff;
-@@ -1003,6 +1039,13 @@ void audio_start_ao(struct MPContext *mpctx)
+@@ -1003,6 +1034,13 @@ void audio_start_ao(struct MPContext *mpctx)
  
  start:
      MP_VERBOSE(mpctx, "starting audio playback\n");
@@ -147,17 +123,11 @@ diff --git a/player/audio.c b/player/audio.c
      ao_c->delaying_audio_start = false;
      ao_start(ao_c->ao);
      if (ao_c->start_held) {
-@@ -1086,6 +1129,14 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+@@ -1086,6 +1124,8 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
              ok = false;
          }
  
-+        // Audio already queued goes on without a gap.
-+        if (ao_c->start_pts_used) {
-+            ok = true;
-+            pts = ao_c->start_pts;
-+        } else if (ok) {
-+            ok = audio_can_join(mpctx, pts);
-+        }
++        ok = ok && audio_can_join(mpctx, pts);
 +
          if (ao_c->start_pts_known != ok || ao_c->start_pts != pts) {
              ao_c->start_pts_known = ok;
@@ -216,15 +186,7 @@ new file mode 100644
 diff --git a/player/core.h b/player/core.h
 --- a/player/core.h
 +++ b/player/core.h
-@@ -203,6 +203,7 @@ struct ao_chain {
- 
-     double start_pts;
-     bool start_pts_known;
-+    bool start_pts_used;    // audio from start_pts on is queued
- 
-     bool delaying_audio_start;
-     // Seconds the started (paused) output waits after the video at the next
-@@ -641,6 +642,7 @@ void reset_playback_state(struct MPContext *mpctx);
+@@ -641,6 +641,7 @@ void reset_playback_state(struct MPContext *mpctx);
  void set_pause_state(struct MPContext *mpctx, bool user_pause);
  void set_pause_state_user(struct MPContext *mpctx, bool user_pause);
  double get_video_pts_on_screen(struct MPContext *mpctx);
