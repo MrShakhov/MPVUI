@@ -11,7 +11,10 @@ import Testing
 struct MPVHostPresentationTests {
 
     /// A user's pause plays the queued frames first. A hold stops at once, with frames queued for the resume.
-    @Test(arguments: ["pause", "playback-hold"])
+    @Test(
+        .enabled(if: HostPresentationScreen.isOn, "Reads what the screen shows, so it needs one that is on and unlocked."),
+        arguments: ["pause", "playback-hold"]
+    )
     func `a subtitle change while playback stands still shows at once`(stop: String) async throws {
         let screen = HostPresentationScreen()
         defer { screen.close() }
@@ -41,12 +44,15 @@ struct MPVHostPresentationTests {
         try await eventually("the picture moves on") { screen.picture != picture }
     }
 
-    /// The cue lasts from 1 s to 4 s, and the frames queued for the resume reach past its start or its end.
+    /// The cue lasts from 1 s to 4 s, and the frames queued for the resume reach past its start or its end. The output
+    /// tells the subtitle layer when to change, which it can do with the screen locked too.
     @Test(arguments: [1.0, 4])
     func `a subtitle changed during a hold keeps its time`(edge: Double) async throws {
         let isStart = edge == 1
         let screen = HostPresentationScreen()
         defer { screen.close() }
+        let tap = VideoRendererTap(screen.subtitles)
+        defer { tap.remove() }
         let session = try screen.session(options: [
             "sid": "2",
             "sub-visibility": isStart ? "no" : "yes",
@@ -55,28 +61,33 @@ struct MPVHostPresentationTests {
         ])
         defer { session.close() }
         try await play(session, until: edge - 0.25, then: "playback-hold")
-        try #require(#require(session.property("time-pos")?.doubleValue) < edge)
+        try await Task.sleep(for: .milliseconds(100))
+        let position = try #require(session.property("time-pos")?.doubleValue)
+        try #require(position < edge)
+        let stopped = tap.clock
 
         if !isStart {
-            #expect(screen.subtitlePixels > 0)
+            let before = tap.frames.count
             try session.command(["set", "sub-visibility", "no"])
-            try await eventually("the subtitle goes", timeout: .seconds(1)) { screen.subtitlePixels <= 0 }
+            try await eventually("the subtitle goes", timeout: .seconds(1)) { tap.frames.count > before }
         }
+        let before = tap.frames.count
         try session.command(["set", "sub-visibility", "yes"])
         try await Task.sleep(for: .milliseconds(300))
-        #expect((screen.subtitlePixels > 0) == !isStart)
-
         try session.command(["set", "playback-hold", "no"])
-        while (screen.subtitlePixels > 0) != isStart {
-            try await Task.sleep(for: .milliseconds(5))
-            try #require(#require(session.property("time-pos")?.doubleValue) < edge + 0.1)
-        }
-        #expect(try #require(session.property("time-pos")?.doubleValue) > edge - 0.1)
+        try await eventually("playback goes on") { session.property("time-pos")?.doubleValue ?? 0 > edge + 0.1 }
+
+        // One for the frame on screen, one for the edge.
+        let frames = tap.frames[before...]
+        try #require(frames.map(\.isDrawn) == [!isStart, isStart], "\(frames)")
+        let times = frames.map { position + $0.time - stopped }
+        #expect(abs(times[0] - position) < 0.001, "\(times)")
+        #expect(abs(times[1] - edge) < 0.02, "\(times)")
     }
 
     /// The only subtitle track, so no other keeps the reading going. Its cues start at 2.5 s and 4 s, the second not
     /// read yet.
-    @Test
+    @Test(.enabled(if: HostPresentationScreen.isOn, "Reads what the screen shows, so it needs one that is on and unlocked."))
     func `a delay changed twice while paused shows the cue of each`() async throws {
         let screen = HostPresentationScreen()
         defer { screen.close() }
@@ -95,7 +106,10 @@ struct MPVHostPresentationTests {
     }
 
     /// Its packets have to be read again, which takes a while over a network.
-    @Test(arguments: ["while paused", "while paused, in the middle of a read", "after a short resume"])
+    @Test(
+        .enabled(if: HostPresentationScreen.isOn, "Reads what the screen shows, so it needs one that is on and unlocked."),
+        arguments: ["while paused", "while paused, in the middle of a read", "after a short resume"]
+    )
     func `an embedded subtitle selected while paused shows once it arrives`(when: String) async throws {
         // Slow enough to be held halfway, and with no other subtitle track, which would keep the reading going.
         let isReading = when.contains("read")
