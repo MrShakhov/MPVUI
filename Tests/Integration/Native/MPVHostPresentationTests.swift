@@ -504,6 +504,90 @@ struct MPVHostPresentationTests {
         }
     }
 
+    /// The film's third track goes on at 12.037 s after a gap, and the first one has sound all along. An output that
+    /// can't start at a host time starts once the picture gets to the sound.
+    @Test(arguments: ["load", "seek"], [("avfoundation", "3"), ("null", "3"), ("avfoundation", "1")])
+    func `a prepared start keeps the frames in time when the sound begins later`(
+        start: String,
+        audio: (output: String, track: String)
+    ) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let session = try screen.session(options: sound.merging([
+            "audio": audio.track,
+            "ao": audio.output,
+            "audio-prepare-paused": "yes",
+            "start": start == "load" ? "11.8" : "13",
+        ]) { $1 })
+        defer { session.close() }
+        try await session.load(TestPaths.testMedia("multitrack-uneven.mkv"))
+        try await Task.sleep(for: .milliseconds(500))
+        if start == "seek" {
+            try session.command(["seek", "11.8", "absolute+exact"])
+            try await Task.sleep(for: .milliseconds(500))
+        }
+
+        AudioStarts.record()
+        defer { AudioStarts.end() }
+        let before = tap.flushes.last ?? 0
+        let ask = VideoRendererTap.now + 0.6
+        try session.command(["set", "unpause-host-time", String(Int64(ask * 1e9))])
+        try session.command(["set", "pause", "no"])
+        // A frame can come again, with its subtitles.
+        var times: [Double] = []
+        try await eventually("frames") {
+            times = tap.frames.dropFirst(before).reduce(into: []) { times, frame in
+                if frame.time - (times.last ?? 0) > 0.001 {
+                    times.append(frame.time)
+                }
+            }
+            return times.count > 15
+        }
+        let gaps = zip(times, times.dropFirst()).map { $1 - $0 }
+        let tolerance = audio.output == "null" ? 0.02 : 0.003
+        #expect(gaps.allSatisfy { abs($0 - 1.0 / 15) < tolerance }, "\(gaps)")
+        #expect(try abs(#require(session.property("total-avsync-change")?.doubleValue)) < tolerance)
+        #expect(try abs(#require(session.property("avsync")?.doubleValue)) < 0.02)
+        if audio.output == "avfoundation" {
+            let late = try #require(AudioStarts.last) - ask
+            #expect(abs(late - (audio.track == "3" ? 0.237 : 0)) < 0.005)
+        }
+    }
+
+    @Test
+    func `a pause before late sound keeps the rest of its wait`() async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let session = try screen.session(options: sound.merging([
+            "audio": "3",
+            "ao": "avfoundation",
+            "audio-prepare-paused": "yes",
+            "start": "11.4",
+        ]) { $1 })
+        defer { session.close() }
+        try await session.load(TestPaths.testMedia("multitrack-uneven.mkv"))
+        try await Task.sleep(for: .milliseconds(500))
+        try session.command(["set", "unpause-host-time", String(Int64((VideoRendererTap.now + 0.4) * 1e9))])
+        try session.command(["set", "pause", "no"])
+        try await Task.sleep(for: .milliseconds(600))
+        try session.command(["set", "pause", "yes"])
+        try await Task.sleep(for: .milliseconds(300))
+        let position = try #require(session.property("time-pos/full")?.doubleValue)
+        #expect(position > 11.45 && position < 11.9)
+
+        AudioStarts.record()
+        defer { AudioStarts.end() }
+        let ask = VideoRendererTap.now + 0.6
+        try session.command(["set", "unpause-host-time", String(Int64(ask * 1e9))])
+        try session.command(["set", "pause", "no"])
+        try await eventually("the sound") { session.property("audio-pts")?.doubleValue ?? 0 > 12.2 }
+        let late = try #require(AudioStarts.last) - ask
+        #expect(abs(late - (12.037 - position)) < 0.07, "\(late) s after the picture, from \(position) s")
+        #expect(try abs(#require(session.property("avsync")?.doubleValue)) < 0.02)
+    }
+
     /// Frames are queued half a second ahead, and the new sound must not take that for the position.
     @Test
     func `an audio change keeps the position with the clock`() async throws {

@@ -1545,6 +1545,14 @@
           "sha256": "7766c7bacbf8e2ff8d24b1425540ebd6c48ed86db7987fae2d686ecaf4217f03"
         },
         {
+          "id": "0063-count-the-gap-before-late-audio",
+          "path": "Build/Patches/mpv/0063-count-the-gap-before-late-audio.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "b4c573719a6b0685ae15081dad4ec1795871fe3381fd9ffb96f6a5a6bac3117f"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
