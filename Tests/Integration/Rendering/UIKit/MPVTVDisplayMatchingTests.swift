@@ -122,6 +122,26 @@ struct MPVTVDisplayMatchingTests {
     }
 
     @Test
+    func `criteria of a surface that left during a switch are released by the end notification`() {
+        let manager = DisplayManager()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        update(coordinator, manager: manager)
+        manager.switching = true
+        NotificationCenter.default.post(name: .AVDisplayManagerModeSwitchStart, object: manager)
+        coordinator.detach()
+
+        #expect(manager.assignments.count == 1)
+        manager.switching = false
+        NotificationCenter.default.post(name: .AVDisplayManagerModeSwitchEnd, object: manager)
+
+        #expect(manager.assignments.count == 2)
+        #expect(manager.preferredDisplayCriteria == nil)
+        NotificationCenter.default.post(name: .AVDisplayManagerModeSwitchEnd, object: manager)
+
+        #expect(manager.assignments.count == 2)
+    }
+
+    @Test
     func `surface handoff retains criteria until the current owner detaches`() {
         let manager = DisplayManager()
         let old = MPVDisplayMatchingCoordinator()

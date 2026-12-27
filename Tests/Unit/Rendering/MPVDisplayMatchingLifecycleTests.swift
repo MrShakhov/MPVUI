@@ -20,10 +20,24 @@ struct MPVDisplayMatchingLifecycleTests {
         var requests: [MPVDisplayMatchingContent?] = []
         var observers: [UUID: @MainActor () -> Void] = [:]
 
+        /// Criteria written during a switch overlap it with another one. tvOS
+        /// then reports one end for two starts, and its flag stays set for good.
+        var switchesOverlapped = false
+
         func notify() {
             for observer in Array(observers.values) {
                 observer()
             }
+        }
+
+        func startSwitch() {
+            switching = true
+            notify()
+        }
+
+        func endSwitch() {
+            switching = switchesOverlapped
+            notify()
         }
     }
 
@@ -278,13 +292,14 @@ struct MPVDisplayMatchingLifecycleTests {
             let coordinator = MPVDisplayMatchingCoordinator()
             coordinator.displayModeSwitchDidChange = { switches.append($0) }
             update(coordinator, endpoint: endpoint)
-            endpoint.switching = true
-            endpoint.notify()
+            endpoint.startSwitch()
         }
+        #expect(switches == [true, false])
+        endpoint.endSwitch()
+
         #expect(endpoint.observers.isEmpty)
         #expect(endpoint.requests.count == 2)
         #expect(endpoint.requests.last == .some(nil))
-        #expect(switches == [true, false])
     }
 
     @Test
@@ -324,13 +339,14 @@ struct MPVDisplayMatchingLifecycleTests {
         var switches: [Bool] = []
         coordinator.displayModeSwitchDidChange = { switches.append($0) }
         update(coordinator, endpoint: endpoint)
-        endpoint.switching = true
-        endpoint.notify()
+        endpoint.startSwitch()
         update(coordinator, endpoint: nil)
 
         #expect(coordinator.content == nil)
         #expect(!coordinator.isDisplayModeSwitchInProgress)
         #expect(switches == [true, false])
+        endpoint.endSwitch()
+
         #expect(endpoint.observers.isEmpty)
         #expect(endpoint.requests.count == 2)
         #expect(endpoint.requests[1] == nil)
@@ -463,6 +479,98 @@ struct MPVDisplayMatchingLifecycleTests {
 
         #expect(endpoint.requests.count == 2)
         #expect(endpoint.requests.last == .some(nil))
+    }
+
+    @Test(arguments: [false, true])
+    func `a surface that leaves during a switch releases its criteria when the switch ends`(deinitializes: Bool) {
+        let endpoint = Endpoint()
+        var coordinator: MPVDisplayMatchingCoordinator? = MPVDisplayMatchingCoordinator()
+        autoreleasepool {
+            update(coordinator!, endpoint: endpoint)
+            endpoint.startSwitch()
+            if !deinitializes { coordinator?.detach() }
+            coordinator = nil
+        }
+        #expect(endpoint.requests.count == 1)
+        endpoint.notify()
+
+        #expect(endpoint.requests.count == 1, "A notification during the switch is not its end.")
+        endpoint.endSwitch()
+
+        #expect(!endpoint.switching)
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
+        #expect(endpoint.observers.isEmpty)
+        endpoint.startSwitch()
+        endpoint.endSwitch()
+
+        #expect(endpoint.requests.count == 2)
+    }
+
+    @Test
+    func `the next surface keeps the mode of one that left during a switch`() async {
+        let endpoint = Endpoint()
+        let old = MPVDisplayMatchingCoordinator()
+        let current = MPVDisplayMatchingCoordinator(settlingInterval: .milliseconds(10))
+        update(old, endpoint: endpoint)
+        endpoint.startSwitch()
+        old.detach()
+        update(current, endpoint: endpoint, fps: nil, state: .loading, isPaused: true)
+
+        #expect(current.isDisplayModeSwitchInProgress)
+        #expect(endpoint.observers.count == 1)
+        endpoint.endSwitch()
+
+        #expect(!current.isDisplayModeSwitchInProgress)
+        update(current, endpoint: endpoint, state: .paused)
+        #expect(await current.prepare(timeout: .seconds(3)) == .noSwitchObserved)
+        #expect(endpoint.requests.count == 1)
+        current.detach()
+
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
+    }
+
+    @Test
+    func `the next surface replaces the mode of one that left during a switch once it ends`() {
+        let endpoint = Endpoint()
+        let old = MPVDisplayMatchingCoordinator()
+        let current = MPVDisplayMatchingCoordinator()
+        defer { current.detach() }
+        update(old, endpoint: endpoint)
+        endpoint.startSwitch()
+        old.detach()
+        update(current, endpoint: endpoint, fps: 60)
+
+        #expect(endpoint.requests.count == 1)
+        endpoint.endSwitch()
+
+        #expect(!endpoint.switching)
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last??.refreshRate == 60)
+    }
+
+    @Test(arguments: [false, true])
+    func `an error or a disabled preference releases the criteria when the switch ends`(fails: Bool) {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        update(coordinator, endpoint: endpoint)
+        endpoint.startSwitch()
+        if fails {
+            update(coordinator, endpoint: endpoint, state: .failed(.playbackFailed(code: -1, message: "Test failure")))
+        } else {
+            endpoint.enabled = false
+            endpoint.notify()
+        }
+
+        #expect(endpoint.requests.count == 1)
+        endpoint.endSwitch()
+
+        #expect(!endpoint.switching)
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
+        #expect(coordinator.content == nil)
     }
 
     @Test
@@ -772,6 +880,7 @@ extension MPVDisplayMatchingLifecycleTests.Target: MPVDisplayMatchingTarget {
     }
 
     func apply(_ content: MPVDisplayMatchingContent?) -> Bool {
+        endpoint.switchesOverlapped = endpoint.switchesOverlapped || endpoint.switching
         endpoint.requests.append(content)
         if content != nil, endpoint.startsSwitchOnApply, !endpoint.rejectsContent {
             endpoint.switching = true
