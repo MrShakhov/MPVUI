@@ -7,6 +7,24 @@ import Testing
 @MainActor
 struct MPVSubtitleSwitchingTests {
 
+    enum CachedChange: CaseIterable {
+
+        case playing
+        case paused
+        case twice
+        case offAndOn
+        case afterSeek
+        case styled
+    }
+
+    private var shortHistory: [String: String] {
+        [
+            "cache-secs": "2",
+            "demuxer-donate-buffer": "no",
+            "demuxer-max-back-bytes": "100000",
+        ]
+    }
+
     @Test(arguments: MPVSubtitleRole.allCases)
     func `subtitle preroll keeps buffered audio and video playable`(role: MPVSubtitleRole) async throws {
         let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
@@ -186,5 +204,186 @@ struct MPVSubtitleSwitchingTests {
         #expect(after.seekingStateTransitions == before.seekingStateTransitions)
         #expect(after.bufferingStateTransitions == before.bufferingStateTransitions)
         #expect(player.lastError == nil)
+    }
+
+    /// Any seek in the file would wait at the gate for good.
+    @Test(arguments: CachedChange.allCases)
+    func `a cached subtitle track shows without reading the file again`(change: CachedChange) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: ["sid": "1"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        if change != .paused {
+            try session.command(["set", "pause", "no"])
+        }
+        if change == .afterSeek {
+            try session.command(["seek", "13", "absolute+exact"])
+            try await eventually("the seek completes") { session.property("time-pos")?.doubleValue ?? 0 > 12.9 }
+        }
+        try session.command(["set", "sid", change == .styled ? "3" : change == .offAndOn ? "no" : "2"])
+        if change == .twice {
+            try await eventually("the second track shows") { text(session).contains("EN track") }
+        }
+        if change == .twice || change == .offAndOn {
+            try session.command(["set", "sid", "1"])
+        }
+
+        let expected = switch change {
+        case .twice, .offAndOn: "long cue"
+        case .afterSeek: "EN track cue 3"
+        case .styled: "日本語の字幕サンプル"
+        case .playing, .paused: "EN track cue 1"
+        }
+        try await eventually("the subtitle that is on screen shows") { text(session).contains(expected) }
+        #expect(stream.isArmed)
+    }
+
+    /// The history starts at about 9 s. The lines before it are over. The seek to 1 s, without subtitles, was 10 s ago.
+    @Test
+    func `a subtitle track is cached although its past lines are not`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: shortHistory)
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try await play(session, to: 11)
+        #expect(try historyStart(session) > 5)
+        stream.arm()
+        try session.command(["set", "sid", "2"])
+        try await eventually("the next line shows") { text(session).contains("EN track cue 3") }
+        #expect(stream.isArmed)
+    }
+
+    /// The long line from 1 to 18 s has left the cache.
+    @Test
+    func `a line that is still on screen is read again when the cache dropped it`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: shortHistory)
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try await play(session, to: 11)
+        #expect(try historyStart(session) > 5)
+        stream.arm()
+        try session.command(["set", "pause", "yes"])
+        try session.command(["set", "sid", "1"])
+        try await eventually("the file is read again") { stream.isBlocked }
+        stream.resume()
+        try await eventually("the line shows") { text(session).contains("long cue") }
+    }
+
+    /// The long line began at 1 s. The seek to 5 s didn't look for it, because no subtitles were selected.
+    @Test
+    func `a line that a seek without subtitles may have missed is read again`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: ["start": "5"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        try session.command(["set", "sid", "1"])
+        try await eventually("the file is read again") { stream.isBlocked }
+        stream.resume()
+        try await eventually("the line shows") { text(session).contains("long cue") }
+    }
+
+    /// The second PGS track. Its packets have no duration.
+    @Test
+    func `a cached picture subtitle shows without reading the file again`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles.mkv"))
+        let session = try await cachingSession(stream, options: ["sid": "2"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        try session.command(["set", "sid", "no"])
+        #expect(try !showsPicture(session))
+        try session.command(["set", "sid", "5"])
+        try await eventually("the picture shows") { try showsPicture(session) }
+        #expect(stream.isArmed)
+    }
+
+    /// It was cleared at 4 s, before the history starts. Nothing follows.
+    @Test
+    func `a picture subtitle that is over needs nothing read again`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles.mkv"))
+        let session = try await cachingSession(stream, options: [
+            "cache-secs": "1",
+            "demuxer-donate-buffer": "no",
+            "demuxer-max-back-bytes": "20000",
+            "sid": "2",
+        ])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try await play(session, to: 7)
+        #expect(try historyStart(session) > 4.5)
+        stream.arm()
+        try session.command(["set", "sid", "5"])
+        try await eventually("playback goes on") { session.property("time-pos")?.doubleValue ?? 0 > 8 }
+        #expect(try !showsPicture(session))
+        #expect(stream.isArmed)
+    }
+
+    private func text(_ session: NativePlaybackSession) -> String {
+        session.property("sub-text")?.stringValue ?? ""
+    }
+
+    private func showsPicture(_ session: NativePlaybackSession) throws -> Bool {
+        let frame = try #require(try session.command(["screenshot-raw", "subtitles", "rgba"])?.mapValue)
+        let stride = try Int(#require(frame["stride"]?.integerValue))
+        guard case let .data(pixels) = frame["data"] else { throw CocoaError(.fileReadCorruptFile) }
+
+        // White in the picture, dark in the film.
+        return pixels[576 * stride + 128 * 4] > 192
+    }
+
+    private func historyStart(_ session: NativePlaybackSession) throws -> Double {
+        let ranges = try #require(session.property("demuxer-cache-state")?.mapValue?["seekable-ranges"]?.arrayValue)
+        return try #require(ranges.last?.mapValue?["start"]?.doubleValue)
+    }
+
+    /// It stays fast: a change of the speed seeks.
+    private func play(_ session: NativePlaybackSession, to position: Double) async throws {
+        try session.command(["set", "speed", "4"])
+        try session.command(["set", "pause", "no"])
+        try await eventually("playback reaches \(position) s", timeout: .seconds(10)) {
+            session.property("time-pos")?.doubleValue ?? 0 > position
+        }
+    }
+
+    /// Paused, with as much read as `cache-secs` allows.
+    private func cachingSession(
+        _ stream: SeekGatedMediaStream,
+        options: [String: String]
+    ) async throws -> NativePlaybackSession {
+        let session = try NativePlaybackSession(options: [
+            "sid": "no",
+            "sub-auto": "no",
+            "cache": "yes",
+            "cache-secs": "60",
+            // A small file would fit in the default one, and reading it again would need no seek.
+            "stream-buffer-size": "4096",
+            "demuxer-cache-other-tracks": "yes",
+            "start": "1",
+        ].merging(options) { $1 })
+        try session.registerStream(
+            protocol: "gated",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SeekGatedMediaStream.open
+        )
+        try await session.load(argument: "gated://media.mkv", named: "the gated file")
+        try await eventually("the cache is filled") {
+            session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+        }
+        return session
     }
 }

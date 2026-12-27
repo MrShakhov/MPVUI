@@ -131,9 +131,9 @@ package extension MPVSession {
             try setInitialOption("demuxer-max-bytes", value: String(configuration.cache.maximumBytes))
             try setInitialOption("demuxer-max-back-bytes", value: String(configuration.cache.maximumBackBytes))
 
-            // An audio track change then goes on from the cache. Android's mpv doesn't have the option.
+            // An audio or subtitle track change then goes on from the cache. Android's mpv doesn't have the option.
             if !usesAndroidOutput {
-                try setInitialOption("demuxer-cache-other-audio", value: "yes")
+                try setInitialOption("demuxer-cache-other-tracks", value: "yes")
             }
 
             try setInitialOption(

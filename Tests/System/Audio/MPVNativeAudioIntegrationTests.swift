@@ -452,7 +452,7 @@ struct MPVNativeAudioIntegrationTests {
             "aid": "1",
             "audio-prepare-paused": "yes",
             "cache-secs": "60",
-            "demuxer-cache-other-audio": "yes",
+            "demuxer-cache-other-tracks": "yes",
             "vid": "1",
         ]) { $1 })
         defer {
