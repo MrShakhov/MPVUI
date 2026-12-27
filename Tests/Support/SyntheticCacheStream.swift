@@ -39,12 +39,15 @@ final class SyntheticCacheStream: @unchecked Sendable {
 
     private let length: Int64
     private let contents: Data?
-    private let deliveryBytesPerSecond: Double?
+    private var deliveryBytesPerSecond: Double?
+    private var rests = false
     private let isSeekable: Bool
     private let lock = NSCondition()
     private var position: Int64 = 0
     private var limit: Int64?
     private var waiting = false
+    /// In seconds, since the last seek or rest.
+    private var delivery = 0.0
 
     /// Whether a read waits for data from the held offset on.
     var isWaiting: Bool {
@@ -75,6 +78,14 @@ final class SyntheticCacheStream: @unchecked Sendable {
         lock.broadcast()
     }
 
+    /// From now on delivers at this rate, and nothing for a second after every two.
+    func deliverUnevenly(bytesPerSecond: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        deliveryBytesPerSecond = bytesPerSecond
+        rests = true
+    }
+
     func release() {
         lock.lock()
         defer { lock.unlock() }
@@ -93,7 +104,13 @@ final class SyntheticCacheStream: @unchecked Sendable {
         let requested = min(count, deliveryBytesPerSecond == nil ? UInt64(Int.max) : 8192)
         let amount = min(min(length, limit ?? length) - position, Int64(requested))
         if let deliveryBytesPerSecond {
-            Thread.sleep(forTimeInterval: Double(amount) / deliveryBytesPerSecond)
+            let time = Double(amount) / deliveryBytesPerSecond
+            delivery += time
+            let isRestDue = rests && delivery >= 2
+            Thread.sleep(forTimeInterval: isRestDue ? time + 1 : time)
+            if isRestDue {
+                delivery = 0
+            }
         }
         if let contents {
             let start = contents.startIndex + Int(position)
@@ -112,6 +129,7 @@ final class SyntheticCacheStream: @unchecked Sendable {
         guard (0 ... length).contains(offset) else { return -1 }
 
         position = offset
+        delivery = 0
         return offset
     }
 }

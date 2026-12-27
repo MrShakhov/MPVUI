@@ -46,12 +46,13 @@ struct MPVAudioTrackJoinTests {
         #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - picture.position) < 0.2)
     }
 
-    /// The source delivers twice what the film takes, so that the new track catches up slowly.
-    @Test
-    func `a new audio track from a slow source starts once it can go on`() async throws {
+    /// The source delivers twice what the film takes, so that the new track catches up slowly. An uneven one, which
+    /// starts to be so with the film cached, rests longer than a track that has only just caught up can bridge.
+    @Test(arguments: [false, true])
+    func `a new audio track from a slow source starts once it can go on`(isUneven: Bool) async throws {
         let stream = try SyntheticCacheStream(
             contents: Data(contentsOf: TestPaths.multitrackMedia),
-            deliveryBytesPerSecond: 42000
+            deliveryBytesPerSecond: isUneven ? nil : 42000
         )
         let session = try NativePlaybackSession(options: [
             "audio": "1",
@@ -70,8 +71,11 @@ struct MPVAudioTrackJoinTests {
         try session.command(["set", "pause", "no"])
         try await eventually("playback", timeout: .seconds(10)) { session.property("time-pos")?.doubleValue ?? 0 > 3 }
 
+        if isUneven {
+            stream.deliverUnevenly(bytesPerSecond: 42000)
+        }
         try session.command(["set", "aid", "2"])
-        let picture = try await session.watchPicture(for: 6)
+        let picture = try await session.watchPicture(for: 7)
         #expect(picture.longestStand < 0.25)
         #expect(abs(picture.drift) < 0.15)
         #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - picture.position) < 0.2)
