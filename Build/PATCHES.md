@@ -30,6 +30,7 @@
 | [0020-unavailable-pixel-aspect-ratio](Patches/mpv/0020-unavailable-pixel-aspect-ratio.patch)                                         | Apple, Android | Omit unavailable pixel aspect ratios so invalid values don't trigger repeated state updates.                                       |
 | [0047-range-join-wakes-the-reader](Patches/mpv/0047-range-join-wakes-the-reader.patch)                                               | Apple          | Wake a reader waiting at the end of a cached range when the next range is joined. With a full cache nothing else would, and playback stood still. |
 | [0048-chapter-after-replaced-seek](Patches/mpv/0048-chapter-after-replaced-seek.patch)                                               | Apple          | Keep the chapter property available after a seek that replaces a chapter seek still waiting to run.                                               |
+| [0049-decoded-dolby-dialnorm](Patches/mpv/0049-decoded-dolby-dialnorm.patch)                                                         | Apple          | Apply dialnorm to decoded AC-3 and E-AC-3, as Dolby's decoders do.                                                                                |
 
 ## FFmpeg
 

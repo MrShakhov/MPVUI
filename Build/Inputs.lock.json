@@ -1453,6 +1453,14 @@
           "sha256": "08e6a74a297254ed136746f30fbfd2f2e17f84f9ac6a31429dc0cea4f21bb823"
         },
         {
+          "id": "0049-decoded-dolby-dialnorm",
+          "path": "Build/Patches/mpv/0049-decoded-dolby-dialnorm.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "8dac607ea50b2e215f068ebd9fedba8e08563a5caaf30f21afd78fb9116a2dd6"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
