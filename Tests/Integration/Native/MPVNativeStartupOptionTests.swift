@@ -41,6 +41,7 @@ struct MPVNativeStartupOptionTests {
         ("playback-hold", "no"),
         ("cache", "auto"),
         ("cache-secs", "10"),
+        ("demuxer-cache-other-audio", "yes"),
         ("cache-pause", "yes"),
         ("cache-pause-initial", "yes"),
         ("cache-pause-wait", "1"),

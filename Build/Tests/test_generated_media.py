@@ -746,6 +746,30 @@ class GeneratedMediaContractTests(unittest.TestCase):
         for language in ("en", "es"):
             self.assertIn("00:00:08,000 --> 00:00:12,000", (self.output / f"baseline.{language}.srt").read_text())
 
+    def test_uneven_audio_tracks_end_early_and_have_a_gap(self):
+        def times(stream):
+            lines = subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    f"a:{stream}",
+                    "-show_entries",
+                    "packet=pts_time",
+                    "-of",
+                    "csv=p=0",
+                    str(self.output / "multitrack-uneven.mkv"),
+                ],
+                text=True,
+            )
+            return [float(line.strip(",")) for line in lines.split()]
+
+        self.assertAlmostEqual(times(0)[-1], 20, delta=0.1)
+        self.assertAlmostEqual(times(1)[-1], 6, delta=0.1)
+        gap = times(2)
+        self.assertEqual([(round(a), round(b)) for a, b in zip(gap, gap[1:]) if b - a > 1], [(6, 12)])
+
     def test_multitrack_tracks_cue_timing_and_chapters(self):
         info = self.probe("multitrack.mkv")
         self.assertEqual(
