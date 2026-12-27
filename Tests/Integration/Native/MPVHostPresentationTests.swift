@@ -352,14 +352,16 @@ struct MPVHostPresentationTests {
         var frames: [VideoRendererTap.Frame] = []
         try await eventually("frames") {
             let new = tap.frames.dropFirst(before)
-            guard let shown = new.lastIndex(where: { ($0.notice ?? 0) < 0.05 }) else { return false }
+            guard let shown = new.lastIndex(where: { $0.time - $0.clock < 0.05 }) else { return false }
 
             frames = Array(new[shown...])
             return frames.count > 8
         }
         // The first frame may come again, with its subtitles.
-        let next = try #require(frames.first { $0.time - frames[0].time > 0.05 }?.due)
-        let wait = next - frames[0].enqueued
+        let next = try #require(frames.first { $0.time - frames[0].time > 0.05 })
+        // It can come just before the clock runs, so a later frame tells when it is due.
+        let last = try #require(frames.last)
+        let wait = try #require(last.due) - (last.time - next.time) - frames[0].enqueued
         #expect((0.24 ..< 0.3).contains(wait), "\(frames)")
         // A subtitle that changes meanwhile doesn't bring a later frame forward.
         #expect(zip(frames, frames.dropFirst()).allSatisfy { $0.time < $1.time }, "\(frames)")
@@ -446,6 +448,31 @@ struct MPVHostPresentationTests {
         #expect(picture.longestStand < 0.2)
         #expect(abs(picture.drift) < 0.1)
         #expect(session.property("audio-codec-name")?.stringValue == "opus")
+        #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - picture.position) < 0.1)
+    }
+
+    /// Frames wait for the resume, and the new sound starts where the clock stands, not after the last of them.
+    @Test(arguments: ["host", "media"], ["pause", "playback-hold"])
+    func `an audio change while playback stands still keeps the position`(presentation: String, stop: String) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let session = try screen.session(options: sound.merging([
+            "audio": "1",
+            "avfoundation-presentation": presentation,
+        ]) { $1 })
+        defer { session.close() }
+        try await play(session, until: 1.5, then: stop)
+
+        let position = session.property("time-pos")?.doubleValue
+        try session.command(["set", "aid", "2"])
+        try await eventually("the new track") { session.property("audio-codec-name")?.stringValue == "opus" }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(session.property("time-pos")?.doubleValue == position)
+
+        try session.command(["set", stop, "no"])
+        let picture = try await session.watchPicture(for: 2)
+        #expect(picture.longestStand < 0.2)
+        #expect(abs(picture.drift) < 0.1)
         #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - picture.position) < 0.1)
     }
 

@@ -12,6 +12,8 @@ final class VideoRendererTap: @unchecked Sendable {
         let time: Double
         /// When the renderer got it, on the host clock.
         let enqueued: Double
+        /// The renderer's clock then.
+        let clock: Double
         /// How long before it is due that was. `nil` while the clock stands.
         let notice: Double?
         /// Whether a subtitle frame has anything in it. `nil` for a picture.
@@ -105,12 +107,13 @@ final class VideoRendererTap: @unchecked Sendable {
 
     private func record(_ frame: CMSampleBuffer) {
         let time = frame.presentationTimeStamp.seconds
-        let notice = renderer.timebase.rate > 0 ? time - renderer.timebase.time.seconds : nil
+        let clock = clock
+        let notice = renderer.timebase.rate > 0 ? time - clock : nil
         let image = CMSampleBufferGetImageBuffer(frame)
         let isDrawn = image.flatMap {
             CVPixelBufferGetPixelFormatType($0) == kCVPixelFormatType_32BGRA ? $0.visiblePixels > 0 : nil
         }
-        recorded.append(Frame(time: time, enqueued: Self.now, notice: notice, isDrawn: isDrawn))
+        recorded.append(Frame(time: time, enqueued: Self.now, clock: clock, notice: notice, isDrawn: isDrawn))
     }
 }
 #endif
