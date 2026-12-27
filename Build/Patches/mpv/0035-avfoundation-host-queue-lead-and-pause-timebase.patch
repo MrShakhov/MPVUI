@@ -31,9 +31,9 @@ picture at the paused time, unless frames queued for after the resume
 already cover it.
 
 It keeps the samples it gave the layer from the one on screen on. That
-tells whether frames wait for the resume, and gives them back when the
-layer loses them: iOS takes them from an app in the background, and mpv
-doesn't send a frame twice.
+tells whether frames wait for the resume, and gives them back after every
+flush that repairs the layer: iOS takes them from an app in the background,
+which fails the layer too, and mpv doesn't send a frame twice.
 
 The core thread stops the timebase the moment it pauses: vo gets an
 optional driver hook, pause_now, called on the pausing thread under the
@@ -386,27 +386,22 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  static void sample_buffer_renderer_flush(AVSampleBufferDisplayLayer *displayLayer,
                                           bool remove_image)
  {
-@@ -690,6 +823,19 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+@@ -690,6 +823,14 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
          sample_buffer_renderer_flush(osdLayer, false);
      }
  
-+    // The app's absence takes the samples from the layer, and those that wait
-+    // for a resume don't come again.
-+    if (requires_flush && status != AVQueuedSampleBufferRenderingStatusFailed &&
-+        p->num_queued)
-+    {
-+        queued_drop_shown(p);
-+        for (int i = 0; i < p->num_queued; i++)
-+            sample_buffer_renderer_enqueue(displayLayer, p->queued[i].buf);
++    // The flush took the samples that wait in the layer, or the app's absence
++    // did before, and the core counts on them: they don't come again.
++    queued_drop_shown(p);
++    for (int i = 0; i < p->num_queued; i++)
++        sample_buffer_renderer_enqueue(displayLayer, p->queued[i].buf);
++    if (p->num_queued)
 +        vo->want_redraw = true; // their OSD
-+    } else {
-+        queued_clear(p);
-+    }
 +
      MP_WARN(vo, "Recovered AVFoundation display layer after %s "
                  "(status=%ld, requiresFlush=%s, ready=%s, "
                  "mediaPts=%.3f, timebase=%.3f, rate=%.3f)\n",
-@@ -967,6 +1113,7 @@ static void update_avfoundation_options(struct vo *vo)
+@@ -967,6 +1108,7 @@ static void update_avfoundation_options(struct vo *vo)
          // Retire queued samples from the previous mode before acknowledging
          // a PiP transition. A paused frame is replaced by the requested redraw.
          sample_buffer_renderer_flush(p->displayLayer, false);
@@ -414,7 +409,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          p->video_statistics.osd_mode = 0;
      }
  
-@@ -1035,7 +1182,8 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+@@ -1035,7 +1177,8 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
      // Paused equal-PTS replacement displays immediately; ignore old deadline.
      // Flush may briefly block readiness. Bound retries so shutdown never
      // waits on async callbacks.
@@ -424,7 +419,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          ? start + MP_TIME_MS_TO_NS(20)
          : present_host_ns > 0
              ? present_host_ns - MP_TIME_MS_TO_NS(4)
-@@ -1049,6 +1197,12 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+@@ -1049,6 +1192,12 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
      }
  
      while (!sample_buffer_renderer_is_ready(p->displayLayer)) {
@@ -437,7 +432,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          if (mp_time_ns() >= give_up) {
              MP_VERBOSE(vo, "Display layer not ready at PTS deadline; dropping frame\n");
              record_deadline_drop(vo);
-@@ -1216,7 +1370,8 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
+@@ -1216,7 +1365,8 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
          return status;
  
      int64_t start = mp_time_ns();
@@ -447,7 +442,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          ? start + MP_TIME_MS_TO_NS(20)
          : p->next_present_host_ns > 0
              ? p->next_present_host_ns - MP_TIME_MS_TO_NS(4)
-@@ -3598,11 +3753,12 @@ static void flip_page(struct vo *vo)
+@@ -3598,11 +3748,12 @@ static void flip_page(struct vo *vo)
      report_presentation_diagnostics(vo);
  
      if (p->next_image) {
@@ -461,7 +456,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
              p->osd_needs_enqueue = should_use_inline_osd_layer(p);
          }
          CMSampleBufferRef osd_buf = NULL;
-@@ -3656,6 +3812,8 @@ static void flip_page(struct vo *vo)
+@@ -3656,6 +3807,8 @@ static void flip_page(struct vo *vo)
              }
  
              bool video_enqueued = enqueue_video_sample(vo, video_buf);
@@ -470,7 +465,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
              // Do not acknowledge a PiP subtitle composition that preserved
              // Dolby Vision pixels deliberately rejected. The host restores
              // inline mode instead of starting PiP with missing subtitles.
-@@ -3710,6 +3868,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -3710,6 +3863,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      if (!frame->current || (frame->repeat && !frame->redraw)) {
          p->next_pts = MP_NOPTS_VALUE;
          p->next_present_host_ns = mp_time_ns();
@@ -479,7 +474,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          p->next_media_pts_valid = false;
          p->next_timebase_rate_valid = false;
          return true;
-@@ -3741,6 +3901,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -3741,6 +3896,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      // Preserve the last scheduled interval for paused redraws and seeks.
      if (frame_duration_ns > 0)
          p->pool_frame_duration_ns = frame_duration_ns;
@@ -488,7 +483,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      return true;
  }
  
-@@ -3808,6 +3970,7 @@ static void uninit(struct vo *vo)
+@@ -3808,6 +3965,7 @@ static void uninit(struct vo *vo)
      report_osd_perf(vo);
  
      mp_image_unrefp(&p->next_image);
@@ -496,7 +491,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      sample_buffer_renderer_flush(p->displayLayer, true);
      clear_osd_display_image(vo);
  
-@@ -3909,10 +4072,25 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -3909,10 +4067,25 @@ static int control(struct vo *vo, uint32_t request, void *data)
          sample_buffer_renderer_flush(p->displayLayer, false);
          clear_osd_display_image(vo);
          if (p->presentation_host && p->timebase) {
@@ -526,7 +521,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          } else if (p->timebase) {
              // Keep clock aligned to held image until next frame anchors it.
              // RESET can follow first post-seek draw; zeroing would strand
-@@ -3924,13 +4102,14 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -3924,13 +4097,14 @@ static int control(struct vo *vo, uint32_t request, void *data)
          vo->want_redraw = true;
          return VO_TRUE;
      case VOCTRL_PAUSE:
@@ -546,7 +541,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      case VOCTRL_REDRAW:
          p->osd_change_id = 0;
          p->osd_cache_valid = false;
-@@ -3982,7 +4161,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -3982,7 +4156,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
          .composite_osd = false,
          .osd_max_height = 1080,
          .pip_composite_osd = true,
@@ -555,7 +550,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          .subtitle_luminance = 203,
          // tvOS has no PiP. Use host timebase to avoid accumulated drift
          // against mpv's audio-slaved schedule (plezy#1776).
-@@ -4000,6 +4179,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4000,6 +4174,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
      .control = control,
      .draw_frame = draw_frame,
      .flip_page = flip_page,

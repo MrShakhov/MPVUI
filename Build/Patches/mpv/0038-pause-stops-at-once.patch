@@ -4,16 +4,18 @@ A VO that presents ahead (scheduled_resume) has a queue lead of frames when a
 pause comes. Sound and picture stop at the press, and those frames stay queued
 for the resume.
 
-- The VO learns of the pause before the AO, and with the core's time.
+- The VO learns of a pause and a resume before the AO, and with the core's time.
   AVFoundation takes about 30 ms to stop, up to 130 ms, and the picture ran on
-  meanwhile: that far ahead of the sound at the resume.
+  meanwhile: that far ahead of the sound at the resume. At a resume, what the
+  AO takes would leave the display less time for the frames that wait.
 - With such a VO time-pos no longer runs ahead of the picture by the frames
   queued: it reads the pause clock. A pause updates it once more, so it says
   where the clock stopped. Coordinated playback computes the next start from
   that. Other VOs show every queued frame at its deadline, paused or not, so
   time-pos stays the last frame queued: after a frame step, the stepped frame.
-- A step back starts from the frame on screen. The clock can stand inside it, and
-  the frame before the clock was then the same frame again.
+- A step by seeking starts from the frame on screen. The clock can stand inside
+  it: a step back then showed the same frame again, and one forward went a frame
+  too far.
 - vo_avfoundation, media mode: the timebase stops and starts at the core's own
   pause and resume times, as in host mode. It used to stop when the VO thread
   got to it, and to start with the next frame, by when frames that waited in
@@ -47,19 +49,21 @@ diff --git a/player/playloop.c b/player/playloop.c
  void set_pause_state(struct MPContext *mpctx, bool user_pause)
  {
      struct MPOpts *opts = mpctx->opts;
-@@ -207,6 +209,11 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+@@ -207,6 +209,13 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
  
          int64_t now = mp_time_ns();
          int64_t start_at = internal_paused ? 0 : take_scheduled_start(mpctx, now);
 +        mp_pause_clock_set(&mpctx->pause_clock, internal_paused,
 +                           start_at ? start_at : now);
-+        // Before the audio, which takes 30 ms and more to stop.
-+        if (mpctx->video_out && internal_paused)
-+            vo_set_paused_at(mpctx->video_out, true, now);
++        // Before the audio: it takes 30 ms and more to stop, and what its start
++        // takes would come out of the notice that waiting frames get.
++        if (mpctx->video_out)
++            vo_set_paused_at(mpctx->video_out, internal_paused,
++                             start_at ? start_at : now);
  
          if (mpctx->ao) {
              bool eof = mpctx->audio_status == STATUS_EOF;
-@@ -239,8 +246,12 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+@@ -239,8 +248,9 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
                  ao_set_paused_at(mpctx->ao, internal_paused, eof, ao_at);
          }
  
@@ -68,28 +72,26 @@ diff --git a/player/playloop.c b/player/playloop.c
 +        // The last update came with the last frame queued.
 +        if (internal_paused)
 +            handle_playback_time(mpctx);
-+
-+        if (mpctx->video_out && !internal_paused)
-+            vo_set_paused_at(mpctx->video_out, false, start_at);
  
          mpctx->osd_function = 0;
          mpctx->osd_force_update = true;
-@@ -347,10 +358,20 @@ void reset_playback_state(struct MPContext *mpctx)
+@@ -347,10 +357,21 @@ void reset_playback_state(struct MPContext *mpctx)
  static double calculate_framestep_pts(MPContext *mpctx, double current_time,
                                        int step_frames)
  {
 -    // Crude guess at the pts. Use current_time if step_frames is -1.
-+    if (step_frames == -1) {
-+        // The frame before this time gets shown (hrseek_backstep): the start
-+        // of the one on screen. A pause can stop the clock inside it, with
-+        // later ones waiting.
-+        for (int n = 0; n < mpctx->num_past_frames; n++) {
-+            double pts = mpctx->past_frames[n].pts * mpctx->play_dir;
-+            if ((current_time - pts) * mpctx->play_dir > -1e-6)
-+                return pts;
++    // Steps count from the start of the frame on screen. A pause can stop the
++    // clock inside it, with later ones waiting.
++    for (int n = 0; n < mpctx->num_past_frames; n++) {
++        double pts = mpctx->past_frames[n].pts * mpctx->play_dir;
++        if ((current_time - pts) * mpctx->play_dir > -1e-6) {
++            current_time = pts;
++            break;
 +        }
-+        return current_time;
 +    }
++    // The frame before this time gets shown (hrseek_backstep).
++    if (step_frames == -1)
++        return current_time;
 +    // Crude guess at the pts.
      int previous_frame = mpctx->num_past_frames - 1;
 -    int offset = step_frames == -1 ? 0 : step_frames;
@@ -278,7 +280,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  }
  
  // Host mode: points the layer's timebase at the core's pause clock (stopped
-@@ -4159,8 +4170,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4154,8 +4165,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
          if (!paused)
              flush_pending_reset(vo);
          if (!p->presentation_host)

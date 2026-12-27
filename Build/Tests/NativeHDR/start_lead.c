@@ -6,7 +6,7 @@
 #define MS INT64_C(1000000)
 
 int main(void) {
-    const int64_t frame = 41708333, lead = 250 * MS, notice = 2 * frame;
+    const int64_t frame = 41708333, lead = 250 * MS, notice = MP_START_NOTICE_NS;
 
     // Nothing waits in the VO: the first new frame gets the whole lead, whatever the frame rate.
     assert(mp_start_delay(lead, notice, 0) == lead);
