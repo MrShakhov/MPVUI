@@ -32,8 +32,8 @@ struct MPVDisplayMatchingState {
         hasVideoFrame: Bool = false,
         isPreparing: Bool = false
     ) -> Action {
-        // The criteria never change during a mode switch, not even to release
-        // them. See `MPVDisplayMatchingCoordinator.release(_:matchingState:)`.
+        // The criteria never change during a reported mode switch, not even to
+        // release them. See `MPVDisplayMatchingCoordinator.release(_:matchingState:)`.
         guard !modeSwitchInProgress else {
             return .keep
         }

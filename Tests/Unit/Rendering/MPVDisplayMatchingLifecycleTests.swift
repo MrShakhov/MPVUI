@@ -550,6 +550,26 @@ struct MPVDisplayMatchingLifecycleTests {
         #expect(endpoint.requests.last??.refreshRate == 60)
     }
 
+    @Test
+    func `the next surface doesn't take a mode it took over for its own item's`() {
+        let endpoint = Endpoint()
+        let old = MPVDisplayMatchingCoordinator()
+        let current = MPVDisplayMatchingCoordinator()
+        defer { current.detach() }
+        update(old, endpoint: endpoint)
+        endpoint.startSwitch()
+        old.detach()
+        // Both players count this generation as their first.
+        update(current, endpoint: endpoint, fps: nil, state: .loading)
+        endpoint.endSwitch()
+
+        #expect(endpoint.requests.count == 1)
+        update(current, endpoint: endpoint, fps: nil, hasVideoFrame: true)
+
+        #expect(endpoint.requests.count == 2)
+        #expect(endpoint.requests.last == .some(nil))
+    }
+
     @Test(arguments: [false, true])
     func `an error or a disabled preference releases the criteria when the switch ends`(fails: Bool) {
         let endpoint = Endpoint()
