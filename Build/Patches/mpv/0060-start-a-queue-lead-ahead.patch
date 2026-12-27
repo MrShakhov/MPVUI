@@ -189,7 +189,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          } else {
              (void)get_relative_time(mpctx); // ignore time that passed during pause
              // Without audio to follow, the next frame waits for the start.
-@@ -919,12 +976,9 @@ static void handle_update_subtitles(struct MPContext *mpctx)
+@@ -929,12 +986,9 @@ static void handle_update_subtitles(struct MPContext *mpctx)
          struct track *track = mpctx->tracks[n];
          if (track->type == STREAM_SUB && !track->demuxer_ready) {
              bool read = update_subtitles(mpctx, mpctx->playback_pts);
@@ -205,7 +205,7 @@ diff --git a/player/playloop.c b/player/playloop.c
              break;
          }
      }
-@@ -1257,7 +1311,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1267,7 +1321,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
  
      handle_update_cache(mpctx);
  
@@ -215,7 +215,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          mpctx->video_status = STATUS_PLAYING;
          get_relative_time(mpctx);
          mp_wakeup_core(mpctx);
-@@ -1273,9 +1328,26 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1283,9 +1338,26 @@ static void handle_playback_restart(struct MPContext *mpctx)
              execute_queued_seek(mpctx);
              return;
          }
@@ -243,7 +243,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  
      if (!mpctx->restart_complete) {
          mpctx->hrseek_active = false;
-@@ -1322,6 +1394,11 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1332,6 +1404,11 @@ static void handle_playback_restart(struct MPContext *mpctx)
              mpctx->audio_status == STATUS_EOF)
              mpctx->seek = (struct seek_params){0};
      }

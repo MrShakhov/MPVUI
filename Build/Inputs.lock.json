@@ -1350,7 +1350,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "20b2e8af61a1283d55af141215f479a599a2addb27ec7f8dc7b277d9b77f761b"
+          "sha256": "f6eec6c6e296de63a14c1c1357fa63a5cf336390a61fa1e61890a6d2ca307da3"
         },
         {
           "id": "0039-avfoundation-copy-buffer-attachments",
@@ -1382,7 +1382,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "e69906025ab9406af0dc97f72cd7d525d7f9719522ec1bfab22db18c24006af8"
+          "sha256": "95c557752b02447115889f3256618e97aa7dd72b749420c975f15d726c3d191e"
         },
         {
           "id": "0043-disc-seek-keeps-its-data",
@@ -1422,7 +1422,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "6ffd0354810efdc67d12ac02d3e48c230f9795b1b8bc4f97ba03a8530ade2883"
+          "sha256": "ffe2d35c7b1723c0f3b4603be8354a27e64f436a5aec15d5f50f034c2434b67c"
         },
         {
           "id": "0048-range-join-wakes-the-reader",
@@ -1438,7 +1438,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "9ebc2b4185263683089c75f20c9be4f951d60a6c3fcbea900e7f6b12982a41f4"
+          "sha256": "f6327dd5bb159c7545d3fe666fe66d6331c555ed54220ee462b3259bd328d88b"
         },
         {
           "id": "0050-avfoundation-renderer-failure",
@@ -1478,7 +1478,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "a7cf3e51c773731719147183a777b9fd172feff7aebbadc4f7524b0221c4aa16"
+          "sha256": "12b5ee149e119e5871661c54ba48142e86abcdbefc6757e95f38910549141b3e"
         },
         {
           "id": "0055-avfoundation-queued-osd-redraw",
@@ -1494,7 +1494,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "6b627a50315605fdc2103f112525974daa781fff288fceb0658b89c30d3dbc3f"
+          "sha256": "267aef0d4566a394793bb8359bc9099f4cda6574a4136b03f717f7ef41bb639b"
         },
         {
           "id": "0057-new-output-keeps-host-start",
@@ -1526,7 +1526,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "c31702ffcff9ca3a32a6960a635b7343b6ef660f81d441775905cd5e68f5b915"
+          "sha256": "81729abd1973ed9935efb7a9aa0aa7c2dc8d7b7dd27d96d0b973347a5fae2900"
         },
         {
           "id": "0061-cache-other-audio-tracks",

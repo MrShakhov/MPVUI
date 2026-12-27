@@ -458,6 +458,28 @@ struct MPVHostPresentationTests {
         #expect((0.17 ..< 0.25).contains(positions[5] - positions[0]), "\(steps)")
     }
 
+    /// The clock mostly stops inside a frame, so the step starts from the frame, not from the clock.
+    @Test(arguments: ["host", "media"])
+    func `a step back after a pause shows the frame before`(presentation: String) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let session = try screen.session(options: ["avfoundation-presentation": presentation])
+        defer { session.close() }
+
+        // One of these pauses at the start of a frame would hide the fault, all three wouldn't.
+        for until in [1.0, 2.0, 3.0] {
+            try await play(session, film(), until: until, then: "pause")
+            let paused = try #require(session.property("time-pos")?.doubleValue)
+            let shown = (paused * 24 + 0.001).rounded(.down)
+            for step in [1.0, 2.0] {
+                try session.command(["frame-back-step"])
+                try await eventually("step \(step) back from \(paused)") {
+                    abs((session.property("time-pos")?.doubleValue ?? 0) - (shown - step) / 24) < 0.002
+                }
+            }
+        }
+    }
+
     private func film() throws -> URL {
         try TestPaths.testMedia("audio-dts-multitrack.mkv")
     }

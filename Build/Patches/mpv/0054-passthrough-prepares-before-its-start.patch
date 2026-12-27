@@ -759,7 +759,7 @@ diff --git a/player/playloop.c b/player/playloop.c
      mpctx->paused_for_cache = false;
      mpctx->cache_buffer = 100;
      mpctx->cache_update_pts = MP_NOPTS_VALUE;
-@@ -1272,23 +1271,6 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1282,23 +1281,6 @@ static void handle_playback_restart(struct MPContext *mpctx)
          audio_start_ao(mpctx);
      }
  

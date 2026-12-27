@@ -778,7 +778,7 @@ diff --git a/player/core.h b/player/core.h
 diff --git a/player/playloop.c b/player/playloop.c
 --- a/player/playloop.c
 +++ b/player/playloop.c
-@@ -1444,8 +1444,21 @@ void idle_loop(struct MPContext *mpctx)
+@@ -1454,8 +1454,21 @@ void idle_loop(struct MPContext *mpctx)
  {
      // ================= idle loop (STOP state) =========================
      bool need_reinit = true;

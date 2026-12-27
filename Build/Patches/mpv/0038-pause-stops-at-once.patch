@@ -12,6 +12,8 @@ for the resume.
   where the clock stopped. Coordinated playback computes the next start from
   that. Other VOs show every queued frame at its deadline, paused or not, so
   time-pos stays the last frame queued: after a frame step, the stepped frame.
+- A step back starts from the frame on screen. The clock can stand inside it, and
+  the frame before the clock was then the same frame again.
 - vo_avfoundation, media mode: the timebase stops and starts at the core's own
   pause and resume times, as in host mode. It used to stop when the VO thread
   got to it, and to start with the next frame, by when frames that waited in
@@ -72,7 +74,31 @@ diff --git a/player/playloop.c b/player/playloop.c
  
          mpctx->osd_function = 0;
          mpctx->osd_force_update = true;
-@@ -1199,6 +1210,13 @@ static void handle_playback_time(struct MPContext *mpctx)
+@@ -347,10 +358,20 @@ void reset_playback_state(struct MPContext *mpctx)
+ static double calculate_framestep_pts(MPContext *mpctx, double current_time,
+                                       int step_frames)
+ {
+-    // Crude guess at the pts. Use current_time if step_frames is -1.
++    if (step_frames == -1) {
++        // The frame before this time gets shown (hrseek_backstep): the start
++        // of the one on screen. A pause can stop the clock inside it, with
++        // later ones waiting.
++        for (int n = 0; n < mpctx->num_past_frames; n++) {
++            double pts = mpctx->past_frames[n].pts * mpctx->play_dir;
++            if ((current_time - pts) * mpctx->play_dir > -1e-6)
++                return pts;
++        }
++        return current_time;
++    }
++    // Crude guess at the pts.
+     int previous_frame = mpctx->num_past_frames - 1;
+-    int offset = step_frames == -1 ? 0 : step_frames;
+-    double pts = mpctx->past_frames[previous_frame].approx_duration * offset;
++    double pts = mpctx->past_frames[previous_frame].approx_duration * step_frames;
+     return current_time + pts;
+ }
+ 
+@@ -1199,6 +1220,13 @@ static void handle_playback_time(struct MPContext *mpctx)
          mpctx->video_status < STATUS_EOF)
      {
          mpctx->playback_pts = mpctx->video_pts;

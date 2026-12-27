@@ -50,7 +50,7 @@ diff --git a/player/core.h b/player/core.h
 diff --git a/player/playloop.c b/player/playloop.c
 --- a/player/playloop.c
 +++ b/player/playloop.c
-@@ -918,7 +918,13 @@ static void handle_update_subtitles(struct MPContext *mpctx)
+@@ -928,7 +928,13 @@ static void handle_update_subtitles(struct MPContext *mpctx)
      for (int n = 0; n < mpctx->num_tracks; n++) {
          struct track *track = mpctx->tracks[n];
          if (track->type == STREAM_SUB && !track->demuxer_ready) {
