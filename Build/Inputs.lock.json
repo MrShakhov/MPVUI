@@ -1326,7 +1326,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "ab4622090af3783faa88c676eff05b2d999c6afd359127459622d425f1144a3c"
+          "sha256": "cb5d1a54a74e61c7cf9cace73a59285d555a6156a0ee27bf9f7e74c9dbd50c89"
         },
         {
           "id": "0036-avfoundation-paused-reset-keeps-picture",
@@ -1526,7 +1526,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "425d80d3ce547d3864389e00c9e13acd3e65f711e0a1c62275b7feb1494ad0a4"
+          "sha256": "6070bff475202c22e251dfb180eb1795c9a3d24a4c1f2dc88ff94873955690d7"
         },
         {
           "id": "0061-cache-other-audio-tracks",

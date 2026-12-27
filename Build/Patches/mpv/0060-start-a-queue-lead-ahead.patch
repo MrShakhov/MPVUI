@@ -5,15 +5,13 @@ a refresh. When playback started or resumed at once, the first frames were due
 sooner than that after they were handed over, and 2-5 of them never showed. A
 start at a given host time, told 200 ms ahead or more, loses none.
 
-Give every start such a time (start_lead.h): the one at which the first frame
-the VO doesn't have yet is due a queue lead after the ask, as every later frame
-is. The frames that a pause left in the VO shorten the wait. They still need a
-notice (MP_START_NOTICE_NS), so a resume takes that long. Passthrough audio gets
-as much time as without such frames. The start goes the way of
-unpause-host-time, so video and audio start together. This covers each unpause
-(the user's, after buffering, after playback-hold) and each playback restart (a
-load, a seek while playing, the next file), which now holds playback from its
-first frame until its start is set.
+Give every start such a time: a queue lead after the ask. A frame that comes
+new then has at least a queue lead, and so do the frames that a pause left with
+the display. How short a notice those can do with isn't known. The start goes
+the way of unpause-host-time, so video and audio start together. This covers
+each unpause (the user's, after buffering, after playback-hold) and each
+playback restart (a load, a seek while playing, the next file), which now holds
+playback from its first frame until its start is set.
 
 Exceptions: a start with unpause-host-time keeps its time, a frame step shows
 its frame at once, and so does a VO that doesn't hand frames over ahead of
@@ -79,13 +77,11 @@ diff --git a/player/core.h b/player/core.h
      // How much video timing has been changed to make it match the audio
      // timeline. Used for status line information only.
      double total_avsync_change;
-@@ -433,6 +436,12 @@ typedef struct MPContext {
+@@ -433,6 +436,10 @@ typedef struct MPContext {
      struct mp_pause_clock pause_clock;
      // Pause clock time at which the frame of video_pts is shown, or 0.
      int64_t video_pts_clock_ns;
-+    // How long it is shown, or -1.
-+    int64_t video_duration_ns;
-+    // Playback restarts: paused until the start is scheduled (start_lead.h).
++    // Playback restarts: paused until the start is scheduled.
 +    bool start_hold;
 +    // The host time given for the last unpause (mp_time_ns()), or 0.
 +    int64_t given_start_ns;
@@ -95,23 +91,7 @@ diff --git a/player/core.h b/player/core.h
 diff --git a/player/playloop.c b/player/playloop.c
 --- a/player/playloop.c
 +++ b/player/playloop.c
-@@ -29,6 +29,7 @@
- #include "mpv_talloc.h"
- #include "screenshot.h"
- 
-+#include "audio/format.h"
- #include "audio/out/ao.h"
- #include "common/common.h"
- #include "common/encode.h"
-@@ -49,6 +50,7 @@
- #include "sub/dec_sub.h"
- #include "sub/osd.h"
- #include "video/out/vo.h"
-+#include "start_lead.h"
- 
- // Wait until mp_wakeup_core() is called, since the last time
- // mp_wait_events() was called.
-@@ -159,7 +161,7 @@ void update_core_idle_state(struct MPContext *mpctx)
+@@ -159,7 +159,7 @@ void update_core_idle_state(struct MPContext *mpctx)
  bool get_internal_paused(struct MPContext *mpctx)
  {
      return mpctx->opts->pause || mpctx->opts->playback_hold ||
@@ -120,12 +100,12 @@ diff --git a/player/playloop.c b/player/playloop.c
  }
  
  // The host time unpause-host-time asks this unpause to start at, as
-@@ -196,6 +198,58 @@ static int64_t take_scheduled_start(struct MPContext *mpctx, int64_t now)
+@@ -196,6 +196,47 @@ static int64_t take_scheduled_start(struct MPContext *mpctx, int64_t now)
      return at;
  }
  
-+// Whether the VO needs its frames ahead of time (start_lead.h). A frame step
-+// shows its frame at once.
++// Whether the VO needs its frames ahead of time. A frame step shows its frame
++// at once.
 +static bool video_starts_with_lead(struct MPContext *mpctx)
 +{
 +    return mpctx->vo_chain && !mpctx->vo_chain->is_sparse && mpctx->video_out &&
@@ -135,7 +115,10 @@ diff --git a/player/playloop.c b/player/playloop.c
 +
 +// The time (mp_time_ns()) of a start that gives none, or 0 to start now: every
 +// unpause (the user's, after buffering, after playback-hold) and every
-+// playback restart (handle_playback_restart()) comes through here.
++// playback restart (handle_playback_restart()) comes through here. It is a
++// queue lead later: the display takes each frame well before it shows it, so
++// the ones that a pause left with it need to know of the start as early as a
++// new frame has to come.
 +static int64_t start_with_lead(struct MPContext *mpctx, int64_t now)
 +{
 +    // Playback that hasn't restarted yet gets its start then.
@@ -150,23 +133,9 @@ diff --git a/player/playloop.c b/player/playloop.c
 +        return 0;
 +    }
 +
-+    int64_t duration = MPMAX(mpctx->video_duration_ns, 0);
-+    int64_t clock = mp_pause_clock_time(&mpctx->pause_clock, now);
-+    int64_t due = mpctx->video_pts_clock_ns + duration;
-+    if (mpctx->ao) {
-+        int rate, format;
-+        struct mp_chmap channels;
-+        ao_get_format(mpctx->ao, &rate, &format, &channels);
-+        // How little time passthrough needs to start isn't known: it gets as
-+        // much as without frames that wait.
-+        if (af_fmt_is_spdif(format))
-+            due = MPMIN(due, clock + duration);
-+    }
-+    int64_t at = now + mp_start_delay(vo_get_queue_lead(mpctx->video_out),
-+                                      MP_START_NOTICE_NS, due - clock);
-+    MP_VERBOSE(mpctx, "starting in %.1f ms, the next frame in %.1f ms\n",
-+               (at - now) / 1e6, (at - now + due - clock) / 1e6);
-+    return at > now ? at : 0;
++    int64_t lead = vo_get_queue_lead(mpctx->video_out);
++    MP_VERBOSE(mpctx, "starting in %.1f ms\n", lead / 1e6);
++    return lead ? now + lead : 0;
 +}
 +
 +// The next frame waits for a start that is still ahead.
@@ -179,7 +148,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  // The value passed here is the new value for mpctx->opts->pause
  static void handle_playback_time(struct MPContext *mpctx);
  
-@@ -210,7 +264,15 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+@@ -210,7 +251,15 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
          mpctx->paused = internal_paused;
  
          int64_t now = mp_time_ns();
@@ -196,7 +165,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          mp_pause_clock_set(&mpctx->pause_clock, internal_paused,
                             start_at ? start_at : now);
          // Before the audio: it takes 30 ms and more to stop, and what its start
-@@ -261,12 +323,12 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+@@ -261,12 +310,12 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
  
          if (internal_paused) {
              mpctx->step_frames = 0;
@@ -211,7 +180,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          }
      }
  
-@@ -929,12 +991,9 @@ static void handle_update_subtitles(struct MPContext *mpctx)
+@@ -929,12 +978,9 @@ static void handle_update_subtitles(struct MPContext *mpctx)
          struct track *track = mpctx->tracks[n];
          if (track->type == STREAM_SUB && !track->demuxer_ready) {
              bool read = update_subtitles(mpctx, mpctx->playback_pts);
@@ -227,7 +196,7 @@ diff --git a/player/playloop.c b/player/playloop.c
              break;
          }
      }
-@@ -1267,7 +1326,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1267,7 +1313,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
  
      handle_update_cache(mpctx);
  
@@ -237,7 +206,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          mpctx->video_status = STATUS_PLAYING;
          get_relative_time(mpctx);
          mp_wakeup_core(mpctx);
-@@ -1283,9 +1343,26 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1283,9 +1330,26 @@ static void handle_playback_restart(struct MPContext *mpctx)
              execute_queued_seek(mpctx);
              return;
          }
@@ -265,7 +234,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  
      if (!mpctx->restart_complete) {
          mpctx->hrseek_active = false;
-@@ -1332,6 +1409,11 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1332,6 +1396,11 @@ static void handle_playback_restart(struct MPContext *mpctx)
              mpctx->audio_status == STATUS_EOF)
              mpctx->seek = (struct seek_params){0};
      }
@@ -277,55 +246,6 @@ diff --git a/player/playloop.c b/player/playloop.c
  }
  
  static void handle_eof(struct MPContext *mpctx)
-diff --git a/player/start_lead.h b/player/start_lead.h
-new file mode 100644
---- /dev/null
-+++ b/player/start_lead.h
-@@ -0,0 +1,44 @@
-+/*
-+ * This file is part of mpv.
-+ *
-+ * mpv is free software; you can redistribute it and/or
-+ * modify it under the terms of the GNU Lesser General Public
-+ * License as published by the Free Software Foundation; either
-+ * version 2.1 of the License, or (at your option) any later version.
-+ *
-+ * mpv is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU Lesser General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU Lesser General Public
-+ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+
-+#ifndef MP_START_LEAD_H
-+#define MP_START_LEAD_H
-+
-+#include <stdint.h>
-+
-+// A VO that presents frames on the pause clock (vo->scheduled_resume) hands
-+// each one over a queue lead before it is due, because the display takes it
-+// well before it shows it. So a start with no time of its own waits until the
-+// first frame the VO doesn't have yet is due a lead later. The frames it got
-+// before a pause shorten that, down to the notice they need themselves.
-+
-+// How long before the first of the frames that wait is due the display has to
-+// know of the start. A time and not a number of frames, because the display's
-+// need is one: 88 ms on an Apple TV at 24 Hz, the only rate measured so far.
-+// AVFoundation doesn't report it.
-+#define MP_START_NOTICE_NS INT64_C(88000000)
-+
-+// How long after it was asked for a start takes effect (all in ns), with the
-+// first frame the VO doesn't have due `ahead` after the stopped clock.
-+static inline int64_t mp_start_delay(int64_t lead, int64_t notice, int64_t ahead)
-+{
-+    int64_t delay = lead - (ahead > 0 ? ahead : 0);
-+    int64_t least = notice < lead ? notice : lead;
-+    return delay > least ? delay : least;
-+}
-+
-+#endif
 diff --git a/player/sub.c b/player/sub.c
 --- a/player/sub.c
 +++ b/player/sub.c
@@ -343,25 +263,14 @@ diff --git a/player/sub.c b/player/sub.c
 diff --git a/player/video.c b/player/video.c
 --- a/player/video.c
 +++ b/player/video.c
-@@ -112,8 +112,10 @@ void reset_video_state(struct MPContext *mpctx)
+@@ -112,6 +112,7 @@ void reset_video_state(struct MPContext *mpctx)
  
      mpctx->delay = 0;
      mpctx->time_frame = 0;
 +    mpctx->time_frame_start_ns = 0;
      mpctx->video_pts = MP_NOPTS_VALUE;
      mpctx->video_pts_clock_ns = 0;
-+    mpctx->video_duration_ns = -1;
      mpctx->last_frame_duration = 0;
-     mpctx->num_past_frames = 0;
-     mpctx->total_avsync_change = 0;
-@@ -1298,6 +1300,7 @@ void write_video(struct MPContext *mpctx)
- 
-     schedule_frame(mpctx, frame);
-     frame->playback_rate = mpctx->video_speed;
-+    mpctx->video_duration_ns = frame->duration;
- 
-     mpctx->osd_force_update = true;
-     update_osd_msg(mpctx);
 diff --git a/video/out/vo.c b/video/out/vo.c
 --- a/video/out/vo.c
 +++ b/video/out/vo.c

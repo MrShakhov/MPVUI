@@ -1186,34 +1186,6 @@ struct MPVNativeAudioIntegrationTests {
         try await expectSoundWithPicture(audio, from: 8)
         #expect(!audio.logs.contains(/missed|started again|falling back/), "\(audio.logs)")
     }
-
-    /// The frames that wait in the renderer need less time than the player that passthrough starts.
-    @Test(arguments: [true, false])
-    func `a resume leaves passthrough the time of any other start`(isPassthrough: Bool) async throws {
-        let screen = HostPresentationScreen()
-        defer { screen.close() }
-        var options = try atmos(hasPicture: true).merging(screen.options) { $1 }
-        if !isPassthrough {
-            options["audio-spdif"] = ""
-        }
-        let audio = try Session(options: options)
-        defer { audio.close() }
-        try await audio.load(atmosFile(hasPicture: true))
-        try await audio.wait("playback") { audio.number("audio-pts") > 1 }
-
-        try audio.set("pause", "yes")
-        try await Task.sleep(for: .milliseconds(500))
-        audio.drainEvents()
-        audio.logs = ""
-        let position = audio.number("time-pos")
-        try audio.set("pause", "no")
-        try await audio.wait("playback goes on") { audio.number("time-pos") > position + 0.5 }
-
-        let delay = try #require(audio.logs.firstMatch(of: /starting in ([0-9.]+) ms/), "\(audio.logs)")
-        let expected = isPassthrough ? 205.0 ..< 212 : 80 ..< 100
-        #expect(try expected.contains(#require(Double(delay.1))), "\(delay.0)")
-        #expect(!audio.logs.contains(/missed|started again|falling back/), "\(audio.logs)")
-    }
     #endif
 
     /// Audio that changes its format at 4 s, for beside a video.

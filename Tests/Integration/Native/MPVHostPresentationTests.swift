@@ -199,11 +199,10 @@ struct MPVHostPresentationTests {
         #expect(offsets.allSatisfy { abs($0 - offsets[0]) < 0.004 }, "\(offsets)")
     }
 
-    /// The display takes a frame well before it shows it. One the renderer gets later than that never shows, and
-    /// those that wait there need to know of the start 88 ms ahead. With a whole lead of them that makes it 0.34 s for
-    /// the first new one.
+    /// The display takes a frame well before it shows it, and the frames that wait there need to know of the start as
+    /// early.
     @Test(arguments: ["host", "media"], ["pause", "playback-hold"])
-    func `a resume starts once the display had its notice and the first new frame is due a queue lead later`(
+    func `a resume starts a queue lead later`(
         presentation: String,
         stop: String
     ) async throws {
@@ -222,9 +221,7 @@ struct MPVHostPresentationTests {
         try await eventually("frames") { tap.frames.count >= before + 8 }
 
         let start = VideoRendererTap.now - (tap.clock - stopped) - asked
-        #expect((0.075 ..< 0.1).contains(start), "\(start)")
-        let due = try #require(tap.frames[before].due) - asked
-        #expect((0.24 ..< 0.38).contains(due), "\(due)")
+        #expect((0.245 ..< 0.27).contains(start), "\(start)")
     }
 
     /// The time that the sound takes to start mustn't come out of the notice that the display gets.
@@ -252,10 +249,10 @@ struct MPVHostPresentationTests {
         try await eventually("the start") { tap.isRunning && tap.clock > stopped + 0.1 }
         let start = VideoRendererTap.now - (tap.clock - stopped)
         let notice = try await start - told.value
-        #expect(notice > 0.07, "\(notice)")
+        #expect(notice > 0.23, "\(notice)")
     }
 
-    /// Pauses in milliseconds, each with as long a wait before the next one, except that the first two follow at once.
+    /// Pauses in milliseconds. The next one comes soon after the start, except that the first two follow at once.
     @Test(arguments: ["host", "media"], [
         ([0, 0, 300], false),
         ([0, 0, 300], true),
@@ -285,10 +282,10 @@ struct MPVHostPresentationTests {
             let next = tap.frames.first { $0.time > stopped + 0.001 }
             try session.command(["set", "pause", "no"])
             if pause > 0 {
-                try await Task.sleep(for: .milliseconds(max(pause, 150)))
+                try await Task.sleep(for: .milliseconds(320))
                 let start = VideoRendererTap.now - (tap.clock - stopped)
                 let notice = try start - resumed + #require(next).time - stopped
-                #expect(notice > 0.08, "\(notice) s after a pause of \(pause) ms")
+                #expect(notice > 0.24, "\(notice) s after a pause of \(pause) ms")
             }
         }
         try await eventually("frames") { tap.frames.count >= before + 24 }
@@ -358,7 +355,7 @@ struct MPVHostPresentationTests {
 
     /// Pressed right before a seek, Play has a wait of its own that the seek drops.
     @Test(arguments: ["load", "seek", "Play and seek", "next file"])
-    func `a restart shows its first frame at once and the next one a queue lead later`(start: String) async throws {
+    func `a restart shows its first frame at once and starts a queue lead later`(start: String) async throws {
         let screen = HostPresentationScreen()
         defer { screen.close() }
         let tap = VideoRendererTap(screen.video)
@@ -398,11 +395,11 @@ struct MPVHostPresentationTests {
         // It can come just before the clock runs, so a later frame tells when it is due.
         let last = try #require(frames.last)
         let wait = try #require(last.due) - (last.time - next.time) - frames[0].enqueued
-        #expect((0.24 ..< 0.3).contains(wait), "\(frames)")
+        #expect((0.28 ..< 0.34).contains(wait), "\(frames)")
         // The position starts a frame before that. A next frame that comes early runs it ahead.
         let position = try #require(session.property("time-pos")?.doubleValue) - (start.contains("seek") ? 5 : 0)
         let started = VideoRendererTap.now - position - frames[0].enqueued
-        #expect(started > 0.15, "\(started)")
+        #expect(started > 0.2, "\(started)")
         // A subtitle that changes meanwhile doesn't bring a later frame forward.
         #expect(zip(frames, frames.dropFirst()).allSatisfy { $0.time <= $1.time }, "\(frames)")
     }
@@ -581,7 +578,9 @@ struct MPVHostPresentationTests {
             for count in [1.0, 2.0] {
                 try session.command(step < 0 ? ["frame-back-step"] : ["frame-step", "1", "seek"])
                 try await eventually("step \(count) from \(paused)") {
-                    abs((session.property("time-pos")?.doubleValue ?? 0) - (shown + count * step) / 24) < 0.002
+                    // A step during another one's seek is ignored, and the position is the seek's target by then.
+                    session.property("seeking")?.boolValue == false
+                        && abs((session.property("time-pos")?.doubleValue ?? 0) - (shown + count * step) / 24) < 0.002
                 }
             }
         }

@@ -337,8 +337,8 @@ public final class MPVPlayer {
 
     /// Starts or resumes playback.
     ///
-    /// With sample-buffer output, picture and sound start together about 0.2 s later, or 0.1 s after
-    /// a pause, so that the display shows the first frames too. ``state`` is `playing` and ``position`` stands meanwhile.
+    /// With sample-buffer output, picture and sound start together 0.25 s later, so that the
+    /// display shows the first frames too. ``state`` is `playing` and ``position`` stands meanwhile.
     public func play() {
         if isUsingExternalPlayback {
             storedExternalPlayback?.setPlaying(true)

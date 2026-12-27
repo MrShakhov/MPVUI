@@ -37,7 +37,7 @@ Display matching is tvOS-only. When unavailable, native HDR presentation continu
 
 ### Playback starts
 
-The display takes each frame well before it shows it, and mpv hands sample-buffer frames over a queue lead (250 ms) ahead for that. With sample-buffer video a start waits as long: after a load, a seek, or the next item, the first new frame is due 250 ms after playback may start, and the sound starts with it. A pause stops sound and picture at once and keeps the frames already handed over, so `play()` after it waits for two frames only, or longer when fewer than 250 ms of them are there. With Atmos passthrough it waits for the 250 ms, less one frame. Until the start the state is already `playing`, and the position and the picture stand still. A start at a host time keeps that time, a frame step shows its frame at once, and Metal output starts at once. So does passthrough from a source too slow to have enough of it ready for a later start.
+The display takes each frame well before it shows it, and mpv hands sample-buffer frames over a queue lead (250 ms) ahead for that. With sample-buffer video every start waits as long, and picture and sound start together: after `play()`, buffering, a load, a seek, or the next item. A pause stops sound and picture at once and keeps the frames already handed over. Until the start the state is already `playing`, and the position and the picture stand still. A start at a host time keeps that time, a frame step shows its frame at once, and Metal output starts at once. So does passthrough from a source too slow to have enough of it ready for a later start.
 
 ### Coordinated playback
 

@@ -5,7 +5,9 @@ The renderer behind the display layer on tvOS needs a sample about 121 ms
 before its target refresh (Apple TV 4K, 23.976 Hz). The 128 ms queue lead
 left ~7 ms of margin, so mpv's per-frame wake-up jitter decided at each
 start or seek whether frames made their refresh: a repeat, then a drop,
-every few seconds. The default queue-lead-ms goes to 250.
+every few seconds. The default queue-lead-ms goes to 250. A later measurement
+explains the need: the display's latency, 88 ms at 24, 50 and 60 Hz, and one
+refresh. No public API tells the latency.
 
 In host presentation samples carry mpv's host-time deadlines and the
 layers' timebase runs on the host clock. Frames are queued up to the
@@ -541,16 +543,20 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      case VOCTRL_REDRAW:
          p->osd_change_id = 0;
          p->osd_cache_valid = false;
-@@ -3982,7 +4156,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -3982,7 +4156,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
          .composite_osd = false,
          .osd_max_height = 1080,
          .pip_composite_osd = true,
 -        .queue_lead_ms = 128,
++        // A frame is on time only if the layer has it a display latency and one
++        // refresh ahead. An Apple TV has 88 ms of latency, so up to 130 ms at
++        // 24 Hz, and about 20 ms go by on the way to the layer. No public API
++        // tells the latency, so this can't be worked out for each display.
 +        .queue_lead_ms = 250,
          .subtitle_luminance = 203,
          // tvOS has no PiP. Use host timebase to avoid accumulated drift
          // against mpv's audio-slaved schedule (plezy#1776).
-@@ -4000,6 +4174,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4000,6 +4178,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
      .control = control,
      .draw_frame = draw_frame,
      .flip_page = flip_page,
