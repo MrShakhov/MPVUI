@@ -42,10 +42,10 @@ final class SyntheticCacheStream: @unchecked Sendable {
         contents = nil
     }
 
-    init(contents: Data) {
+    init(contents: Data, deliveryBytesPerSecond: Double? = nil) {
         self.contents = contents
         length = Int64(contents.count)
-        deliveryBytesPerSecond = nil
+        self.deliveryBytesPerSecond = deliveryBytesPerSecond
     }
 
     private func read(_ buffer: UnsafeMutablePointer<CChar>, count: UInt64) -> Int64 {

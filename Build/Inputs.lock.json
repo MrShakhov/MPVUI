@@ -1437,6 +1437,14 @@
           "sha256": "1d04c5172e9a6e851108e11f074a4dfd882dbb586e83234d2030122907412a89"
         },
         {
+          "id": "0047-range-join-wakes-the-reader",
+          "path": "Build/Patches/mpv/0047-range-join-wakes-the-reader.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "dd2d9dfdf77a9c5ac2f66bc885b422c4fe1749bd1552a95019278b864c5f30ca"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

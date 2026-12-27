@@ -296,4 +296,37 @@ struct MPVBufferingPolicyTests {
             #expect(engine.getFlag("cache-pause-initial") == fileLocal)
         }
     }
+
+    /// The audio reader takes all of a new cached range and waits for more. A video packet then joins the
+    /// range to a later one that fills the cache, so nothing else is read that would wake the reader.
+    @Test
+    func `playback goes on from one cached range into the next with a full cache`() async throws {
+        let stream = try SyntheticCacheStream(contents: Data(contentsOf: TestPaths.baselineMedia), deliveryBytesPerSecond: 400_000)
+        let session = try NativePlaybackSession(options: [
+            "audio": "auto",
+            "audio-buffer": "2",
+            "cache": "yes",
+            "cache-secs": "3",
+            "start": "4",
+        ])
+        defer {
+            session.close()
+            withExtendedLifetime(stream) {}
+        }
+        try session.registerStream(
+            protocol: "joinedranges",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SyntheticCacheStream.open
+        )
+        try await session.load(#require(URL(string: "joinedranges://video")))
+        try await eventually("the cache is full from 4 s on") {
+            session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+        }
+
+        try session.command(["seek", "2.5", "absolute+exact"])
+        try session.command(["set", "pause", "no"])
+        try await eventually("playback goes past the join") {
+            (session.property("time-pos")?.doubleValue ?? 0) > 4.8
+        }
+    }
 }
