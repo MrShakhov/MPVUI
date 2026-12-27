@@ -29,6 +29,7 @@
 | [0019-avfoundation-buffer-reuse-and-subtitle-compositing](Patches/mpv/0019-avfoundation-buffer-reuse-and-subtitle-compositing.patch) | Apple          | Reuse frame buffers and color metadata, and reduce work when composing native subtitles.                                           |
 | [0020-unavailable-pixel-aspect-ratio](Patches/mpv/0020-unavailable-pixel-aspect-ratio.patch)                                         | Apple, Android | Omit unavailable pixel aspect ratios so invalid values don't trigger repeated state updates.                                       |
 | [0047-range-join-wakes-the-reader](Patches/mpv/0047-range-join-wakes-the-reader.patch)                                               | Apple          | Wake a reader waiting at the end of a cached range when the next range is joined. With a full cache nothing else would, and playback stood still. |
+| [0048-chapter-after-replaced-seek](Patches/mpv/0048-chapter-after-replaced-seek.patch)                                               | Apple          | Keep the chapter property available after a seek that replaces a chapter seek still waiting to run.                                               |
 
 ## FFmpeg
 
