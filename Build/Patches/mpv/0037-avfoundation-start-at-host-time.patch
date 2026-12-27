@@ -1777,7 +1777,7 @@ diff --git a/video/out/vo.h b/video/out/vo.h
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -697,6 +697,12 @@ static void apply_host_pause_clock(struct vo *vo, const struct mp_pause_clock *c
+@@ -719,6 +719,12 @@ static void apply_host_pause_clock(struct vo *vo, const struct mp_pause_clock *c
      }
      p->host_clock = *c;
  
@@ -1790,7 +1790,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      int64_t value = mp_pause_clock_time(c, c->changed_ns);
      OSStatus err = CMTimebaseSetRateAndAnchorTime(
          p->timebase, c->paused ? 0.0 : 1.0, cm_time_from_ns(value),
-@@ -3345,6 +3351,11 @@ static int preinit(struct vo *vo)
+@@ -3379,6 +3385,11 @@ static int preinit(struct vo *vo)
          return -1;
      }
      p->presentation_host = p->opts->presentation == AVF_PRESENTATION_HOST;

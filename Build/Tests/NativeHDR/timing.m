@@ -6,11 +6,14 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 
 #define MP_TIME_US_TO_NS(t) ((int64_t)((t) * 1000LL))
 #define MP_TIME_MS_TO_NS(t) ((int64_t)((t) * 1000000LL))
 #define MP_TIME_S_TO_NS(t) ((int64_t)((t) * 1000000000LL))
 #define MPCLAMP(x, lo, hi) fmin(fmax(x, lo), hi)
+#define MPMAX(a, b) ((a) > (b) ? (a) : (b))
+#define MP_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define MP_NOPTS_VALUE (-1e20)
 #define MP_VERBOSE(...) ((void)0)
 #define MP_WARN(...) assert(!"CoreMedia timebase operation failed")
@@ -34,7 +37,7 @@ struct priv {
     struct mp_image *next_image;
     double next_pts;
     CMTimebaseRef timebase;
-    int64_t next_present_host_ns, next_media_pts_ns, last_media_pts_ns, next_start_ns;
+    int64_t next_present_host_ns, next_media_pts_ns, last_media_pts_ns;
     bool next_media_pts_valid, last_media_pts_valid;
     double next_timebase_rate;
     bool next_timebase_rate_valid, next_is_redraw, next_queued_before_pause;
@@ -44,11 +47,17 @@ struct priv {
     int diag_rate_update_count, diag_anchor_count;
     int64_t pool_frame_duration_ns;
     int64_t next_sample_pts_ns;
-    bool presentation_host, host_replace_paused, host_redraw_osd;
+    bool presentation_host, host_replace_paused, redraw_osd_only;
+    struct queued_sample {
+        int64_t sample_pts_ns;
+        double pts;
+        CMSampleBufferRef buf;
+    } queued[64];
+    int num_queued;
     bool reset_flush_pending;
     void *displayLayer;
     struct mp_pause_clock host_clock;
-    _Atomic uint64_t host_now_paused_seq;
+    _Atomic uint64_t now_paused_seq;
     int64_t not_ready_drop_count, last_not_ready_drop_ns, diag_wait_count, diag_wait_total_ns;
 };
 struct vo {
@@ -62,13 +71,6 @@ static int64_t mp_time_ns(void) {
 // Image ownership is unrelated to timing. The test retains all synthetic frames.
 static void mp_image_unrefp(struct mp_image **image) { *image = NULL; }
 static struct mp_image *mp_image_new_ref(struct mp_image *image) { return image; }
-// Host presentation isn't exercised here (presentation_host stays false).
-static void prepare_host_sample_time(struct vo *vo, struct vo_frame *frame) {
-    (void)vo;
-    (void)frame;
-    assert(!"host presentation");
-}
-
 // A layer that stays full, as it does while its timebase stands still.
 static int dropped;
 static bool sample_buffer_renderer_is_ready(void *layer) { (void)layer; return false; }
@@ -100,6 +102,14 @@ static void present(struct vo *vo, double pts, double rate, bool redraw) {
     assert(fabs(CMTimeGetSeconds(scheduled) - pts) < 0.02);
     mp_image_unrefp(&vo->priv->next_image);
 }
+
+// A sample in the layer, `ahead` seconds after its timebase.
+static void queue_ahead(struct priv *p, double ahead) {
+    int64_t now = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
+    queued_add(p, now + MP_TIME_S_TO_NS(ahead), 0, (CMSampleBufferRef)(void *)CFSTR("sample"));
+}
+
+static double timebase_seconds(struct priv *p) { return CMTimeGetSeconds(CMTimebaseGetTime(p->timebase)); }
 
 int main(void) {
     struct priv p = {0};
@@ -146,6 +156,19 @@ int main(void) {
     assert(fabs(CMTimeGetSeconds(CMTimebaseGetTime(p.timebase)) - 4.291) < 0.001);
     mp_image_unrefp(&p.next_image);
     p.playback_paused = false;
+
+    // With frames waiting in the layer it changes the OSD only: they stay, and so
+    // does the picture.
+    for (int playing = 0; playing < 2; playing++) {
+        p.playback_paused = !playing;
+        queue_ahead(&p, 0.2);
+        assert(draw_frame(&vo, &paused_overlay));
+        assert(p.redraw_osd_only && !p.next_image);
+        queued_drop(&p, p.num_queued);
+        assert(draw_frame(&vo, &paused_overlay));
+        assert(!p.redraw_osd_only && p.next_image == &shown);
+        mp_image_unrefp(&p.next_image);
+    }
 
     // Seek resets must not delay the first frame's new rate or infer speed from
     // the timestamp discontinuity. The same applies to irregular frame cadence.
@@ -202,8 +225,16 @@ int main(void) {
         assert(!dropped);
         mp_image_unrefp(&p.next_image);
     }
-    // A stepped frame, a frame queued while paused and the first one after a
-    // seek are what the pause is to show.
+    // So does a stepped frame while others wait before it.
+    in_flight.still = true;
+    queue_ahead(&p, 0.2);
+    assert(draw_frame(&vo, &in_flight));
+    assert(!replaces_paused_picture(&p));
+    mp_image_unrefp(&p.next_image);
+    queued_drop(&p, p.num_queued);
+    in_flight.still = false;
+    // With none, a stepped frame, a frame queued while paused and the first one
+    // after a seek are what the pause is to show.
     struct vo_frame shown_frames[] = {in_flight, in_flight, in_flight};
     shown_frames[0].still = true;
     mp_pause_clock_set(&shown_frames[1].pause_clock, true, mp_time_ns());
@@ -218,9 +249,40 @@ int main(void) {
     }
     p.playback_paused = false;
 
-    // A frame queued just before a pause that doesn't wait for it (a display
-    // switch) reaches a full layer whose timebase stands still. It plays after
-    // the pause, so it is kept, even past the deadline it had.
+    // The media timebase stops and starts when the core did, however late the VO
+    // thread gets to it. A pause before a start that is still ahead leaves it.
+    reset_media_timing(&p);
+    p.host_clock = (struct mp_pause_clock){0};
+    present(&vo, 50, 1, false);
+    struct mp_pause_clock core = {0};
+    double pressed = timebase_seconds(&p);
+    queue_ahead(&p, -0.02);
+    queue_ahead(&p, 0.04);
+    mp_pause_clock_set(&core, true, mp_time_ns());
+    atomic_store(&p.now_paused_seq, core.seq);
+    mp_sleep_ns(MP_TIME_MS_TO_NS(60));
+    queued_drop_shown(&p); // the one on screen at the pause stays
+    set_media_timebase_paused(&vo, &core);
+    assert(p.playback_paused && fabs(timebase_seconds(&p) - pressed) < 0.02);
+    queued_drop_shown(&p);
+    assert(p.num_queued == 2);
+    queued_drop(&p, p.num_queued);
+    mp_pause_clock_set(&core, false, mp_time_ns() + MP_TIME_MS_TO_NS(80));
+    set_media_timebase_paused(&vo, &core);
+    assert(fabs(timebase_seconds(&p) - pressed + 0.08) < 0.02);
+    struct mp_pause_clock again = core;
+    mp_pause_clock_set(&again, true, mp_time_ns());
+    set_media_timebase_paused(&vo, &again);
+    assert(fabs(timebase_seconds(&p) - pressed) < 0.02);
+    mp_pause_clock_set(&again, false, mp_time_ns());
+    mp_sleep_ns(MP_TIME_MS_TO_NS(60));
+    set_media_timebase_paused(&vo, &again);
+    assert(fabs(timebase_seconds(&p) - pressed - 0.06) < 0.02);
+    assert(!p.playback_paused && CMTimebaseGetRate(p.timebase) == 1);
+
+    // A frame queued just before a pause reaches a full layer whose timebase
+    // stands still. It plays after the pause, so it is kept, even past the
+    // deadline it had.
     p.presentation_host = true;
     mp_pause_clock_set(&p.host_clock, true, mp_time_ns());
     for (int late = 0; late < 2; late++) {
@@ -230,19 +292,24 @@ int main(void) {
     }
     assert(!dropped);
     mp_pause_clock_set(&p.host_clock, false, mp_time_ns());
-    // Before a start the layer doesn't drain either, and the frame carries when that is.
-    struct vo_frame starting = {.pts = mp_time_ns()};
-    mp_pause_clock_set(&starting.pause_clock, true, mp_time_ns());
-    mp_pause_clock_set(&starting.pause_clock, false, mp_time_ns() + MP_TIME_S_TO_NS(5));
-    assert(draw_frame(&vo, &starting));
+    // Before a start the layer doesn't drain either.
+    mp_pause_clock_set(&p.host_clock, true, mp_time_ns());
+    mp_pause_clock_set(&p.host_clock, false, mp_time_ns() + MP_TIME_S_TO_NS(5));
     assert(wait_until_ready_for_more_media_data(&vo, mp_time_ns() - MP_TIME_MS_TO_NS(1)));
     assert(!dropped);
-    p.next_start_ns = mp_time_ns();
+    p.host_clock = (struct mp_pause_clock){0};
+    // A pause ends the wait for room, before the VO thread has it.
+    p.presentation_host = false;
+    atomic_store(&p.now_paused_seq, 1);
+    int64_t waited = mp_time_ns();
+    assert(wait_until_ready_for_more_media_data(&vo, waited + MP_TIME_MS_TO_NS(100)));
+    assert(mp_time_ns() - waited < MP_TIME_MS_TO_NS(50) && !dropped);
+    atomic_store(&p.now_paused_seq, 0);
     // While playing, a frame the layer doesn't take by its deadline is dropped.
     assert(!wait_until_ready_for_more_media_data(&vo, mp_time_ns() + MP_TIME_MS_TO_NS(20)));
     assert(dropped == 1);
 
     CFRelease(p.timebase);
-    puts("Presentation timing: first-frame speed changes, paused and playing redraws, seek, irregular cadence, empty frames on the pause clock, redraws during a paused reset and frames queued across a pause or before a start passed");
+    puts("Presentation timing: first-frame speed changes, paused and playing redraws, seek, irregular cadence, empty frames on the pause clock, redraws during a paused reset or with frames waiting, the timebase across pauses and frames queued across a pause or before a start passed");
     return 0;
 }

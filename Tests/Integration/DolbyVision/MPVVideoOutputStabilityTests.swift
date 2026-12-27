@@ -160,7 +160,6 @@ struct MPVVideoOutputStabilityTests {
         let position = player.position
 
         #expect(!player.isPaused)
-        // Longer than the output's queue lead: a hold that plays the queued frames first shows by now.
         try await Task.sleep(for: .milliseconds(400))
 
         #expect(abs((player.position - position).seconds) < 0.05)
@@ -200,7 +199,6 @@ struct MPVVideoOutputStabilityTests {
         }
 
         if afterUserPause {
-            // The user's pause is still playing the frames queued when the switch starts.
             player.pause()
         }
 

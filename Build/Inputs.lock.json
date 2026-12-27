@@ -1326,7 +1326,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "ccbf98411fb804bea38b9b32d34361180b57152b600c669443f0c16460dde866"
+          "sha256": "8967d776f2531fc7115fe08896807dd88da5addb82faf04e380a420aa01c3bc1"
         },
         {
           "id": "0036-avfoundation-paused-reset-keeps-picture",
@@ -1334,7 +1334,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "4dc8f531b3d271e0f5d1486a1c058bec69575df972dcfc1407b2acaedf345ca6"
+          "sha256": "cf3744a39d866fca4a734bbcbcecf4b346bac4fa4143b953a89628d0d6821d32"
         },
         {
           "id": "0037-avfoundation-start-at-host-time",
@@ -1342,15 +1342,15 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "3ccc79062a2b4d7c2471ef083287347e1870b7ab606c695c8c165bbeca6599bf"
+          "sha256": "1f5b1c59e1fa8ff1fdee0b344482836b2cb5d5fbf40cf9c6b3c3c939e934b752"
         },
         {
-          "id": "0038-pause-stops-on-shown-frame",
-          "path": "Build/Patches/mpv/0038-pause-stops-on-shown-frame.patch",
+          "id": "0038-pause-stops-at-once",
+          "path": "Build/Patches/mpv/0038-pause-stops-at-once.patch",
           "platforms": [
             "apple"
           ],
-          "sha256": "c63d0583a00fb94f042d5a846454bab71460f7a0e1989b046cffbb0691cdbfee"
+          "sha256": "ac4e10643e46cf6879b408a71c68626413d75d92db7ef37c106269a2b57fa9da"
         },
         {
           "id": "0039-avfoundation-copy-buffer-attachments",
@@ -1358,7 +1358,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "c48de22d05ff7c66693a3bbde5fcd38fd0e9ada2e5db5bfd2754502078ff38ed"
+          "sha256": "e3d41ff19e4482ed7ef1956d4525f3e6d3ddec83e8720878065dbad4b7ef7d66"
         },
         {
           "id": "0040-playback-hold",
@@ -1366,7 +1366,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "207f62ebfecc59f89a3bc0e226f3353bef0429260fe40e571fb4e8de61effbd3"
+          "sha256": "0bedddadebd37f4be34624cb05add121db12adbc628963daa25abea47c79f6c9"
         },
         {
           "id": "0041-demux-end-refresh-on-seek",
@@ -1374,7 +1374,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "c5dfc9f8ebfd8743d5eee7ab805017a70c18faf0dd5ea28115cf4958a105843f"
+          "sha256": "85c398c972289ec72f90c2538c3757fc1dfd9a0356c77fbf268979a9dfdc1982"
         },
         {
           "id": "0042-chapter-after-replaced-seek",
@@ -1382,7 +1382,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "26e1d322fe190f188dd90faf86db7870dcb7d98b2a24b2e2afde8dc05556e02d"
+          "sha256": "95c557752b02447115889f3256618e97aa7dd72b749420c975f15d726c3d191e"
         },
         {
           "id": "0043-disc-seek-keeps-its-data",
@@ -1390,7 +1390,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "1b071a8b8c006804312ee4b0ee85f696468e263ede14470cac06f7668cad2aed"
+          "sha256": "27d8808e7e0f4731ada000d58c1b3624ae888bcd30a2808d6bd04d5ad3e50590"
         },
         {
           "id": "0044-avfoundation-resume-with-a-full-layer",
@@ -1398,15 +1398,15 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "64def4d9c9077be28f33c6bd71423365b566ede21e4a476a1f0515a060480c34"
-          },
-          {
+          "sha256": "0a7ba98eb02510186dc5a8b2de05cb64c4235fec00e62dff0dca711da2092acc"
+        },
+        {
           "id": "0045-declared-transfer-function",
           "path": "Build/Patches/mpv/0045-declared-transfer-function.patch",
           "platforms": [
             "apple"
           ],
-          "sha256": "94bd3751456f6c111af1bc31c9cfbde546892d7b06d04761db38a5c2144f824b"
+          "sha256": "30d89c396c18fe1592c698b88e70d69c9a328264f809ec286f923cf99b7981ff"
         },
         {
           "id": "0046-paused-audio-has-not-ended",
@@ -1422,7 +1422,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "42b134885cd99a504e144ad6dc239d6f518cda4aa108699bc77485ccf09c6cc1"
+          "sha256": "ffe2d35c7b1723c0f3b4603be8354a27e64f436a5aec15d5f50f034c2434b67c"
         },
         {
           "id": "0048-range-join-wakes-the-reader",
@@ -1438,7 +1438,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "0d15d580551529ef6c0000cbecb78e3c954e755541961b3100faa10490672d7a"
+          "sha256": "f6327dd5bb159c7545d3fe666fe66d6331c555ed54220ee462b3259bd328d88b"
         },
         {
           "id": "0050-avfoundation-renderer-failure",
@@ -1446,7 +1446,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "44e338e640ce9af3499b2ea8ed35abfd7a251c16cc2ad2c5ba6d92b06bc16648"
+          "sha256": "5f8b30c7e19aa299a76f395d5f594ad16f9fdcaf905d664a4849c80deb136ec1"
         },
         {
           "id": "0051-decoded-dolby-dialnorm",
@@ -1478,7 +1478,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "6e2429cf38c9286b456accb244fe0d4e71f833656b881a1c1f62d680370dc7a0"
+          "sha256": "12b5ee149e119e5871661c54ba48142e86abcdbefc6757e95f38910549141b3e"
         },
         {
           "id": "0055-avfoundation-queued-osd-redraw",
@@ -1486,7 +1486,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "86f0820dc4bf117e43c2966917a7180fed4f81bd21b23a2434417c8183e2c5af"
+          "sha256": "134945d55372ba3eb20fd22522761c2cb03fe9ab2e69cf87346b00dc3015261f"
         },
         {
           "id": "0056-paused-subtitles-that-arrive-late",
@@ -1494,7 +1494,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "3327aff2640ff3be98a1c4b6c38a47850ece69020b3cf172c5016c9fbba49679"
+          "sha256": "267aef0d4566a394793bb8359bc9099f4cda6574a4136b03f717f7ef41bb639b"
         },
         {
           "id": "0057-new-output-keeps-host-start",
@@ -1510,7 +1510,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "ae42a8aaf5368cd1bded618854dc218d419932a3fe101cfb7ac4a7d6b0c6b256"
+          "sha256": "607ed8316e5221203e78924ef73d588e28cc75b66d7debf2005292078031c440"
         },
         {
           "id": "0059-pcm-credit-across-pauses",
@@ -1518,7 +1518,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "0acc6a8e4be8e206b332c32245f76d1372f6253909ada7e550cf14f9f683f9da"
+          "sha256": "fd06591d5a3ab3981ecac329e0fc65da55f4a08f147a6ef3761f6459602f7408"
         },
         {
           "id": "0060-start-a-queue-lead-ahead",
@@ -1526,7 +1526,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "e7e8ac349220962c5c9cbcf6d91154d98c5f7ec740246eac0e48b3e330695d1a"
+          "sha256": "c4f9fcb22b6c63c01338c9dbcb174861a4e6c7ab2fbb390d3bd3a8d0d685a687"
         },
         {
           "id": "0061-cache-other-audio-tracks",
@@ -1542,7 +1542,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "3ffb3270a1bd420be42965d7a0eb6179f03d249534bac4475b687667761f1c41"
+          "sha256": "7766c7bacbf8e2ff8d24b1425540ebd6c48ed86db7987fae2d686ecaf4217f03"
         },
         {
           "id": "0064-cache-other-subtitles",

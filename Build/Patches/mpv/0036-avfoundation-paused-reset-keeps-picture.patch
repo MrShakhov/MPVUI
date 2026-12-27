@@ -19,7 +19,7 @@ stretched over the layer.
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -188,6 +188,14 @@ static double avf_servo_rate(int64_t error_ns, double nominal_rate,
+@@ -189,6 +189,14 @@ static double avf_servo_rate(int64_t error_ns, double nominal_rate,
      bool osd_needs_enqueue;
      bool osd_cache_valid;
      bool osd_clear_pending;
@@ -34,7 +34,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  
      // Track dirty rect per IOSurface; recycled pool buffers retain pixels,
      // with this code as sole writer. Clear touched rows only. CFRetain pins
-@@ -1234,8 +1242,6 @@ static void report_presentation_diagnostics(struct vo *vo)
+@@ -1268,8 +1276,6 @@ static void report_presentation_diagnostics(struct vo *vo)
      p->diag_drift_peak_ns = 0;
  }
  
@@ -43,7 +43,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  static AVBufferRef *create_videotoolbox_device_ref(struct vo *vo)
  {
      AVBufferRef *device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VIDEOTOOLBOX);
-@@ -2577,20 +2583,24 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
+@@ -2611,20 +2617,24 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
                          (!inline_osd || !p->osd_needs_enqueue)))
          return NULL;
  
@@ -77,7 +77,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  
      CMSampleBufferRef buf = create_osd_image_sample(vo, pixbuf, media_pts_ns);
      CVPixelBufferRelease(pixbuf);
-@@ -2603,19 +2613,25 @@ static void clear_osd_display_image(struct vo *vo)
+@@ -2637,19 +2647,25 @@ static void clear_osd_display_image(struct vo *vo)
      if (!p->osdLayer)
          return;
  
@@ -115,7 +115,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  }
  
  static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
-@@ -3317,6 +3333,8 @@ static int preinit(struct vo *vo)
+@@ -3351,6 +3367,8 @@ static int preinit(struct vo *vo)
          }
          p->osdLayer = [osd retain];
          p->osd_clear_pending = true;
@@ -124,7 +124,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      }
      if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault,
              CMClockGetHostTimeClock(), &p->timebase) != noErr || !p->timebase) {
-@@ -3719,7 +3737,9 @@ static void flip_page(struct vo *vo)
+@@ -3753,7 +3771,9 @@ static void flip_page(struct vo *vo)
      report_presentation_diagnostics(vo);
  
      if (p->next_image) {
@@ -135,7 +135,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
              // Retire future samples before readiness check: rate-zero queue
              // cannot drain. Replace equal-PTS image without blanking.
              sample_buffer_renderer_flush(p->displayLayer, false);
-@@ -3764,6 +3784,7 @@ static void flip_page(struct vo *vo)
+@@ -3799,6 +3819,7 @@ static void flip_page(struct vo *vo)
                  if (osd_enqueued) {
                      p->osd_needs_enqueue = false;
                      p->osd_clear_pending = false;
@@ -143,16 +143,16 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
                      // Lead from OSD/video enqueue to intended presentation,
                      // same clock.
                      int64_t lead = p->next_present_host_ns - mp_time_ns();
-@@ -3777,6 +3798,8 @@ static void flip_page(struct vo *vo)
+@@ -3812,6 +3833,8 @@ static void flip_page(struct vo *vo)
              }
  
              bool video_enqueued = enqueue_video_sample(vo, video_buf);
 +            if (video_enqueued)
 +                p->reset_flush_pending = false;
-             if (video_enqueued && p->presentation_host) {
-                 if (p->host_replace_paused)
-                     host_clear_enqueued(p);
-@@ -3833,7 +3856,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+             if (video_enqueued && p->presentation_host)
+                 queued_add(p, p->next_sample_pts_ns, p->next_pts, video_buf);
+             // Do not acknowledge a PiP subtitle composition that preserved
+@@ -3865,7 +3888,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
  
      mp_image_unrefp(&p->next_image);
  
@@ -165,15 +165,15 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          p->next_pts = MP_NOPTS_VALUE;
          p->next_present_host_ns = mp_time_ns();
          p->next_sample_pts_ns = mp_pause_clock_time(&frame->pause_clock, mp_time_ns());
-@@ -3938,6 +3965,7 @@ static void uninit(struct vo *vo)
+@@ -3970,6 +3997,7 @@ static void uninit(struct vo *vo)
      report_osd_perf(vo);
  
      mp_image_unrefp(&p->next_image);
 +    p->reset_flush_pending = false;
+     queued_clear(p);
      sample_buffer_renderer_flush(p->displayLayer, true);
      clear_osd_display_image(vo);
- 
-@@ -4036,8 +4064,21 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4069,8 +4097,21 @@ static int control(struct vo *vo, uint32_t request, void *data)
          reset_media_timing(p);
          p->playback_paused = was_paused;
          p->timebase_paused = was_paused;
@@ -184,9 +184,9 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 +        // image on screen when its time was past the stopped timebase (the
 +        // layer shows frames ahead of it), and the layer stayed empty until
 +        // the seek's frame: a black flash. A pause the core made after this
-+        // reset was sent counts (host_pause_pending()).
++        // reset was sent counts (pause_pending()).
 +        bool paused_now = p->presentation_host
-+            ? p->host_clock.paused || host_pause_pending(p) : was_paused;
++            ? p->host_clock.paused || pause_pending(p) : was_paused;
 +        if (paused_now) {
 +            p->reset_flush_pending = true;
 +        } else {
@@ -197,7 +197,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          if (p->presentation_host && p->timebase) {
              // The timebase keeps following the pause clock: moving it here
              // would race the asynchronous flush and briefly show flushed
-@@ -4071,6 +4112,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4104,6 +4145,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
      case VOCTRL_PAUSE:
      case VOCTRL_RESUME: {
          bool paused = request == VOCTRL_PAUSE;

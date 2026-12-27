@@ -169,7 +169,7 @@ diff --git a/player/audio.c b/player/audio.c
 diff --git a/player/core.h b/player/core.h
 --- a/player/core.h
 +++ b/player/core.h
-@@ -185,6 +185,9 @@ struct ao_chain {
+@@ -184,6 +184,9 @@ struct ao_chain {
      struct MPContext *mpctx;
  
      bool spdif_passthrough, spdif_failed;

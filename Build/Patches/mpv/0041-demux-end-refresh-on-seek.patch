@@ -10,7 +10,7 @@ next keyframe. switch_current_range() already resets it.
 diff --git a/demux/demux.c b/demux/demux.c
 --- a/demux/demux.c
 +++ b/demux/demux.c
-@@ -3795,6 +3795,11 @@
+@@ -3795,6 +3795,11 @@ static void switch_to_fresh_cache_range(struct demux_internal *in)
  {
      if (!in->seekable_cache && in->current_range) {
          clear_cached_range(in, in->current_range);
