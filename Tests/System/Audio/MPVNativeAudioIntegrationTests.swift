@@ -442,6 +442,48 @@ struct MPVNativeAudioIntegrationTests {
         #expect(try abs(#require(Double(offset.1))) < 20)
     }
 
+    /// A group pauses and starts again soon after someone changed the language.
+    @Test
+    func `a start at a host time soon after an audio change keeps that time`() async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let stream = try SyntheticCacheStream(contents: Data(contentsOf: TestPaths.multitrackMedia))
+        let audio = try streamed(stream, options: screen.options.merging([
+            "aid": "1",
+            "audio-prepare-paused": "yes",
+            "cache-secs": "60",
+            "demuxer-cache-other-audio": "yes",
+            "vid": "1",
+        ]) { $1 })
+        defer {
+            stream.release()
+            withExtendedLifetime(stream) { audio.close() }
+        }
+        try audio.command(["loadfile", "testaudio://media.mkv"])
+        try audio.set("pause", "no")
+        try await audio.wait("playback from the cache") {
+            audio.number("audio-pts") > 1 && audio.node("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+        }
+        // Nothing can be read again.
+        stream.hold(at: 0)
+
+        try audio.set("aid", "2")
+        try await Task.sleep(for: .milliseconds(300))
+        try audio.set("pause", "yes")
+        try await Task.sleep(for: .milliseconds(500))
+        let position = audio.number("time-pos")
+        audio.logs = ""
+        let clock = ContinuousClock()
+        let start = clock.now + .milliseconds(400)
+        try audio.set("unpause-host-time", "\(DispatchTime.now().uptimeNanoseconds + 400_000_000)")
+        try audio.set("pause", "no")
+        try await audio.wait("the start") { audio.number("audio-pts") > position + 1 }
+        let expected = position + (clock.now - start) / .seconds(1)
+        #expect(abs(audio.number("time-pos") - expected) < 0.1, "\(audio.logs)")
+        #expect(abs(audio.number("audio-pts") - expected) < 0.1, "\(audio.logs)")
+        #expect(!audio.logs.contains("not used"), "\(audio.logs)")
+    }
+
     /// The wait that is left isn't sound that is still to play.
     @Test(arguments: ["ao-reload", "seek 2 absolute+exact"])
     func `a pause before a start at a host time keeps the position`(change: String) async throws {
