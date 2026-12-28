@@ -191,16 +191,24 @@ struct MPVAudioTrackSwitchingTests {
         #expect(stream.isArmed, "The file is read again")
     }
 
-    /// The later part has track 2 only from about 14 s on, and the earlier one ends at about 11 s.
+    /// The later part has track 2 only from about 14 s on, and the earlier one ends at about 11 s. Only the picture plays: a
+    /// change back to track 1 would shorten the later part.
     @Test
     func `joined parts of the cache leave no gap in an audio track`() async throws {
         let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
-        let session = try await cachingSession(stream, options: ["demuxer-cache-other-tracks": "no", "start": "10"])
+        let session = try await cachingSession(stream, options: [
+            "audio": "no",
+            "demuxer-cache-other-tracks": "no",
+            "start": "10",
+        ])
         defer {
             stream.resume()
             withExtendedLifetime(stream) { session.close() }
         }
         try session.command(["seek", "15", "absolute+exact"])
+        try await eventually("the seek completes") {
+            session.property("seeking")?.boolValue == false && session.property("time-pos")?.doubleValue ?? 0 > 14.9
+        }
         try session.command(["set", "demuxer-cache-other-tracks", "yes"])
         stream.arm()
         try session.command(["set", "aid", "2"])
@@ -209,7 +217,7 @@ struct MPVAudioTrackSwitchingTests {
         try await eventually("the file is cached up to its end again") {
             session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
         }
-        try session.command(["set", "aid", "1"])
+        try session.command(["set", "aid", "no"])
         try await joinCachedParts(session, from: 5)
 
         stream.arm()
@@ -560,6 +568,10 @@ struct MPVAudioTrackSwitchingTests {
 
     /// Seeks to before what is cached, and reads on until both parts are one.
     private func joinCachedParts(_ session: NativePlaybackSession, from position: Double) async throws {
+        func seeks() -> Int64 {
+            session.property("demuxer-cache-state")?.mapValue?["debug-low-level-seeks"]?.integerValue ?? 0
+        }
+        let before = seeks()
         try session.command(["seek", "\(position)", "absolute+exact"])
         try await eventually("the parts of the cache are joined") {
             let state = session.property("demuxer-cache-state")?.mapValue
@@ -568,6 +580,8 @@ struct MPVAudioTrackSwitchingTests {
                 && state?["idle"]?.boolValue == true
                 && ranges?.count == 1
                 && ranges?.first?.mapValue?["start"]?.doubleValue ?? 100 <= position
+                // Only a join seeks once more, to the end of the later part. Otherwise that part is dropped and read again.
+                && seeks() == before + 2
         }
     }
 
