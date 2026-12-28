@@ -45,6 +45,7 @@ final class SeekGatedMediaStream: @unchecked Sendable {
     private var gateNextSeek = false
     private var blocked = false
     private var cancelled = false
+    private var ended = false
 
     var isBlocked: Bool {
         condition.lock()
@@ -57,6 +58,13 @@ final class SeekGatedMediaStream: @unchecked Sendable {
         condition.lock()
         defer { condition.unlock() }
         return gateNextSeek
+    }
+
+    /// Whether the file has been read to its end, so that going anywhere else needs a seek.
+    var isAtEnd: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return ended
     }
 
     init(_ url: URL) throws {
@@ -110,6 +118,7 @@ final class SeekGatedMediaStream: @unchecked Sendable {
 
         do {
             try file.seek(toOffset: UInt64(offset))
+            ended = false
             return offset
         } catch { return -1 }
     }
@@ -121,6 +130,7 @@ final class SeekGatedMediaStream: @unchecked Sendable {
 
         do {
             let data = try file.read(upToCount: Int(min(count, UInt64(Int.max)))) ?? Data()
+            ended = data.isEmpty
             data.copyBytes(to: UnsafeMutableRawBufferPointer(start: buffer, count: data.count))
             return Int64(data.count)
         } catch { return -1 }

@@ -1,0 +1,97 @@
+Subject: [PATCH] player: go on asking for subtitles
+
+A subtitle track turned on during a paused seek, or just before a pause, could
+stay off the picture until playback resumed. In a player that was paused all
+along it could also happen where a line starts.
+
+demuxer_ready said that the packets for the picture on screen have been read,
+so that the playloop needn't ask for them. Nothing tells that for sure: there
+may be no time yet to read up to, the player may still be playing, and a packet
+of another stream with a later time can come before the subtitle in the file.
+If the flag was set too early, nothing looked at the packets that came later.
+
+The playloop already asked on each iteration as long as some subtitle track had
+never been turned on, which hid this in most files. Do that always, and drop the
+flag.
+
+--
+diff --git a/player/core.h b/player/core.h
+index 4abd23c..3c6ea22 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -134,8 +134,6 @@ struct track {
+     char *external_filename;
+     bool auto_loaded;
+ 
+-    bool demuxer_ready; // if more packets should be read (subtitles only)
+-
+     struct demuxer *demuxer;
+     // Invariant: !stream || stream->demuxer == demuxer
+     struct sh_stream *stream;
+diff --git a/player/playloop.c b/player/playloop.c
+index d761dae..36e92c6 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -976,16 +976,14 @@ static void handle_update_subtitles(struct MPContext *mpctx)
+         return;
+     }
+ 
+-    for (int n = 0; n < mpctx->num_tracks; n++) {
+-        struct track *track = mpctx->tracks[n];
+-        if (track->type == STREAM_SUB && !track->demuxer_ready) {
+-            bool read = update_subtitles(mpctx, mpctx->playback_pts);
+-            if (read && mpctx->subs_late && mpctx->video_out)
+-                vo_redraw(mpctx->video_out);
+-            mpctx->subs_late = !read;
+-            break;
+-        }
+-    }
++    // Until a seek has finished, the first picture asks for its own.
++    if (mpctx->playback_pts == MP_NOPTS_VALUE)
++        return;
++
++    bool read = update_subtitles(mpctx, mpctx->playback_pts);
++    if (read && mpctx->subs_late && mpctx->video_out)
++        vo_redraw(mpctx->video_out);
++    mpctx->subs_late = !read;
+ }
+ 
+ static void handle_cursor_autohide(struct MPContext *mpctx)
+diff --git a/player/sub.c b/player/sub.c
+index 529e909..f67ffe9 100644
+--- a/player/sub.c
++++ b/player/sub.c
+@@ -128,7 +128,7 @@ static bool update_subtitle(struct MPContext *mpctx, double video_pts,
+     sub_read_packets(dec_sub, video_pts, mpctx->paused, &packets_read, &sub_updated);
+     // They came during a pause: the last frames were drawn without them, and no
+     // other follows.
+-    if (sub_updated && !track->demuxer_ready && mpctx->paused)
++    if (sub_updated && mpctx->paused)
+         mpctx->subs_late = true;
+ 
+     // Paused seeks and track switches can decode cues after PLAYBACK_RESTART.
+@@ -242,15 +242,17 @@ void reinit_sub(struct MPContext *mpctx, struct track *track)
+     osd_set_sub(mpctx->osd, order, track->d_sub);
+ 
+     // When paused we have to wait for packets to be available.
+-    // Retry on a timeout until we get a packet. If still not successful,
+-    // then queue it for later in the playloop (but this will have a delay).
++    // Retry on a timeout until we get a packet. The playloop goes on asking for
++    // them in any case (but this will have a delay): nothing tells for sure that
++    // a subtitle that belongs here isn't still to come.
+     if (mpctx->playback_initialized) {
+-        track->demuxer_ready = false;
++        // Until a seek has finished, the first picture asks for its own.
++        bool ready = mpctx->playback_pts == MP_NOPTS_VALUE;
+         int64_t end = mp_time_ns() + MP_TIME_MS_TO_NS(50);
+-        while (!track->demuxer_ready && mp_time_ns() < end)
+-            track->demuxer_ready = update_subtitles(mpctx, mpctx->playback_pts) ||
+-                                  !mpctx->paused;
+-        if (!track->demuxer_ready)
++        while (!ready && mp_time_ns() < end)
++            ready = update_subtitles(mpctx, mpctx->playback_pts) ||
++                    !mpctx->paused;
++        if (!ready)
+             mp_wakeup_core(mpctx);
+ 
+     }

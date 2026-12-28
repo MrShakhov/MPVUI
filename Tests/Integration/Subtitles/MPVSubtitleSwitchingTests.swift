@@ -49,6 +49,14 @@ struct MPVSubtitleSwitchingTests {
         }
     }
 
+    /// When subtitles are turned on whose lines are read later, with the player paused by then.
+    enum LateLines: CaseIterable {
+
+        case duringPausedSeek
+        case beforePause
+        case secondBeforePause
+    }
+
     private var shortHistory: [String: String] {
         [
             "cache-secs": "2",
@@ -407,6 +415,77 @@ struct MPVSubtitleSwitchingTests {
         try await eventually("the seek completes") { abs((session.property("time-pos")?.doubleValue ?? 0) - 18.5) < 0.2 }
         try session.command(["set", "sid", "1"])
         try await eventually("the line shows") { text(session).contains("talk 17") }
+    }
+
+    /// The lines start right at the position, and in the file they come after a packet with a later time.
+    @Test
+    func `every change shows its line in a paused player`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: ["demuxer-cache-other-tracks": "no"])
+        defer { withExtendedLifetime(stream) { session.close() } }
+        for change in 1 ... 10 {
+            for sid in ["1", "3", "2"] {
+                try session.command(["set", "sid", sid])
+                try await eventually("the line of track \(sid) shows, change \(change)") { !text(session).isEmpty }
+            }
+        }
+    }
+
+    @Test(arguments: LateLines.allCases)
+    func `lines that are read once the player is paused show`(when: LateLines) async throws {
+        let sound = try SeekGatedMediaStream(TestPaths.testMedia("audio-ac3-5.1.mka"))
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: ["demuxer-seekable-cache": "no"])
+        defer {
+            sound.resume()
+            stream.resume()
+            withExtendedLifetime((sound, stream)) { session.close() }
+        }
+        // mpv asks for lines anyway as long as a track was never turned on.
+        for sid in ["1", "3", "2"] {
+            try session.command(["set", "sid", sid])
+            try await eventually("a line of track \(sid) shows") { !text(session).isEmpty }
+        }
+        let property = when == .secondBeforePause ? "secondary-sid" : "sid"
+        if property == "sid" {
+            try session.command(["set", "sid", "no"])
+        }
+
+        if when == .duringPausedSeek {
+            // Playback restarts only with the sound, which comes from a file of its own.
+            try session.registerStream(
+                protocol: "sound",
+                userData: Unmanaged.passUnretained(sound).toOpaque(),
+                open: SeekGatedMediaStream.open
+            )
+            try session.command(["seek", "9", "absolute+exact"])
+            try session.command(["audio-add", "sound://media.mka"])
+            try await eventually("the sound is ready") {
+                session.property("seeking")?.boolValue == false && sound.isAtEnd
+            }
+            sound.arm()
+            try session.command(["seek", "5.5", "absolute+exact"])
+            try await eventually("the sound waits") { sound.isBlocked }
+            try await Task.sleep(for: .milliseconds(200))
+        } else {
+            try session.command(["set", "pause", "no"])
+            try await eventually("playback") { session.property("time-pos")?.doubleValue ?? 0 > 1.5 }
+        }
+
+        stream.arm()
+        try session.command(["set", property, "1"])
+        try await eventually("the lines are read again") { stream.isBlocked }
+        try session.command(["set", "pause", "yes"])
+        try await Task.sleep(for: .milliseconds(200))
+        #expect((session.property("seeking")?.boolValue == true) == (when == .duringPausedSeek))
+        sound.resume()
+        try await eventually("playback has restarted") { session.property("seeking")?.boolValue == false }
+        stream.resume()
+
+        try await eventually("the line shows") {
+            session.property(when == .secondBeforePause ? "secondary-sub-text" : "sub-text")?.stringValue?.contains("long cue") == true
+        }
+        #expect(session.property("pause")?.boolValue == true)
     }
 
     /// The index says that no line of the track began before 25 s and is still on screen.
