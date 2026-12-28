@@ -380,6 +380,7 @@ package extension MPVSession {
         if handle != nil {
             didWriteProperty(property)
             recordPlaybackPolicyMutation(name)
+            confirmPauses()
         }
 
         if ["volume", "mute", "speed"].contains(property) {

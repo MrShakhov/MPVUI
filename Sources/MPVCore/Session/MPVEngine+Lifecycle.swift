@@ -235,6 +235,7 @@ package extension MPVSession {
         }
         diagnosticsTimer?.cancel()
         diagnosticsTimer = nil
+        cancelPauses()
         // Retire an unsent wait before capturing the position for a replacement client.
         if preservePlayback {
             seeks.cancelWaiter()

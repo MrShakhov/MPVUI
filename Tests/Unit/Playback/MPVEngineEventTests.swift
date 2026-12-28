@@ -543,6 +543,33 @@ struct MPVEngineEventTests {
         #expect(logs == [MPVLogMessage(prefix: "mpv", level: .info, message: "")])
     }
 
+    @Test(arguments: ["seek", "end of file", "overflow"])
+    func `events that end a pause's wait complete it without a position`(event: String) async {
+        let engine = MPVSession(configuration: .init()) { _ in }
+
+        let position = await withCheckedContinuation { continuation in
+            engine.queue.async {
+                engine.playbackRequestIsActive = true
+                engine.lastPosition = .seconds(9)
+                engine.pauseRequests.append(.init(cancellation: .init(), continuation: continuation))
+
+                var native = mpv_event()
+                native.event_id = switch event {
+                case "seek": MPV_EVENT_SEEK
+                case "end of file": MPV_EVENT_END_FILE
+                default: MPV_EVENT_QUEUE_OVERFLOW
+                }
+                engine.handleEvent(native)
+
+                // A request the event left alone would hang the test.
+                engine.pauseRequests.forEach { $0.continuation.resume(returning: .seconds(9)) }
+                engine.pauseRequests.removeAll()
+            }
+        }
+
+        #expect(position == nil)
+    }
+
     @Test
     func `unavailable pause and timestamp properties preserve the last known values`() {
         let engine = MPVSession(configuration: .init()) { _ in }

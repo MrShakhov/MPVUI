@@ -93,6 +93,7 @@ package enum MPVOptionOwnership {
         "target-peak",
         "target-prim",
         "target-trc",
+        "unpause-host-time",
         "vo",
         "volume",
         "wid",

@@ -74,7 +74,15 @@ public final class MPVSession: @unchecked Sendable {
     package var fileLocalPlaybackPolicyOverrides: Set<String> = []
     package var isLoading = false
     package var isFileLoaded = false
-    package var isPaused = false
+    /// A wait for a pause ends once playback is meant to go on.
+    package var isPaused = false {
+        didSet {
+            if !isPaused {
+                cancelPauses()
+            }
+        }
+    }
+
     package var isSeeking = false
     package var isPausedForCache = false
     package var isWaitingForAudioOutput = false
@@ -110,6 +118,10 @@ public final class MPVSession: @unchecked Sendable {
     package var isTextSubtitleInterceptionEnabled = false
     package var nextNativeCommandID: UInt64 = 1
     package var subtitleQueries: [UInt64: SubtitleQuery] = [:]
+
+    // MARK: - Pausing
+
+    package var pauseRequests: [PauseRequest] = []
 
     // MARK: - Picture in picture
 

@@ -115,6 +115,7 @@ package extension MPVSession {
                 return
             }
 
+            self.cancelPauses()
             self.cancelSubtitleQueries()
             self.cancelExternalTrackRequests()
             self.resetPlaylistExpansion()
@@ -225,12 +226,40 @@ package extension MPVSession {
         }
     }
 
-    /// Waits for mpv to pause before another player takes over audio playback.
-    func pauseAndWait() async {
+    /// Unpauses so that output starts at a host clock time, in nanoseconds of
+    /// `CMClockGetHostTimeClock()`. mpv starts at once instead, with a warning in its log,
+    /// when that time has passed or its outputs can't.
+    func play(atHostTime hostNanoseconds: UInt64) {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+
+            // mpv keeps the time for its next unpause, so without one to come it would start a later play.
+            if self.isFileLoaded, !self.didReachEnd, self.getFlag("pause") == true {
+                let status = self.setPropertyImmediately("unpause-host-time", to: String(hostNanoseconds))
+
+                if status < 0 {
+                    self.publishCommandError(status, context: "Set unpause-host-time")
+                }
+            }
+
+            self.setPlayingImmediately(true)
+        }
+    }
+
+    /// The audio position heard now (mpv's `audio-pts`, which counts the output's delay), with
+    /// the host clock time it was read at in nanoseconds. `nil` while no audio plays.
+    func audioPositionReading() async -> (position: Duration, hostNanoseconds: UInt64)? {
         await withCheckedContinuation { continuation in
             queue.async { [weak self] in
-                self?.setPlayingImmediately(false)
-                continuation.resume()
+                guard let self,
+                      self.isFileLoaded,
+                      let position = self.getDouble("audio-pts").flatMap(Duration.init(mpvSeconds:))
+                else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                continuation.resume(returning: (position, DispatchTime.now().uptimeNanoseconds))
             }
         }
     }

@@ -89,6 +89,8 @@ public final class MPVPlayer {
 
     /// Whether plain text subtitles are intercepted for app presentation.
     public private(set) var isTextSubtitleInterceptionEnabled = false
+    @ObservationIgnored
+    private(set) var engine: MPVSession?
     private var hasPlaybackFrame = false
     @ObservationIgnored
     private var tracksByType: [MPVTrackType: [MPVMediaTrack]] = [:]
@@ -120,8 +122,6 @@ public final class MPVPlayer {
     @ObservationIgnored
     private var requestedVideoFeatures: Set<MPVVideoFeature> = []
 
-    @ObservationIgnored
-    private var engine: MPVSession?
     @ObservationIgnored
     private var activeRenderSurfaceToken: UUID?
     private var playbackGeneration: UInt64 = 0
@@ -461,6 +461,9 @@ public final class MPVPlayer {
     }
 
     /// Starts or resumes playback.
+    ///
+    /// With sample-buffer output, picture and sound start together once the display has its first
+    /// frames. ``state`` is `playing` and ``position`` stands meanwhile.
     public func play() {
         if isUsingExternalPlayback {
             storedExternalPlayback?.setPlaying(true)
@@ -468,6 +471,60 @@ public final class MPVPlayer {
         }
 
         engine?.play()
+    }
+
+    /// Starts playback so that output begins at a host clock time, in nanoseconds of
+    /// `CMClockGetHostTimeClock()`, where the outputs support it (sample-buffer video, and audio
+    /// through AVFoundation), otherwise at once.
+    ///
+    /// Call it on a paused player that is ready to play. A time that has passed, or that is more
+    /// than 10 seconds ahead, starts at once. Leave the outputs a few tenths of a second.
+    public func play(atHostTime hostNanoseconds: UInt64) {
+        if isUsingExternalPlayback {
+            storedExternalPlayback?.setPlaying(true)
+            return
+        }
+
+        engine?.play(atHostTime: hostNanoseconds)
+    }
+
+    /// The audio position heard now, with the host clock time it was read at, in nanoseconds of
+    /// `CMClockGetHostTimeClock()`. `nil` with external playback or while no audio plays.
+    public func audioPositionReading() async -> (position: Duration, hostNanoseconds: UInt64)? {
+        guard !isUsingExternalPlayback else { return nil }
+
+        return await engine?.audioPositionReading()
+    }
+
+    /// Pauses playback and returns where it stops. A seek that hasn't finished can still move it.
+    /// Use ``pauseAndWait()`` to rule that out. `nil` with external playback or when no file plays.
+    public func pauseReadingPosition() async -> Duration? {
+        if isUsingExternalPlayback {
+            storedExternalPlayback?.setPlaying(false)
+            return nil
+        }
+
+        return await engine?.pauseReadingPosition()
+    }
+
+    /// Pauses playback, waits until it has stopped, and returns where.
+    ///
+    /// Returns `nil` when playing, seeking, stopping, loading other media, or canceling the task
+    /// ends the wait, when an earlier seek hasn't finished, with external playback, or when no file
+    /// plays. A speed change, a `video-aspect-override` change, a frame step, or a change of the
+    /// audio route can end the wait too, because mpv seeks or steps for it. Playback stays paused
+    /// in all these cases except after playing: `nil` means the position is unknown, not that the
+    /// pause failed.
+    public func pauseAndWait() async -> Duration? {
+        if isUsingExternalPlayback {
+            storedExternalPlayback?.setPlaying(false)
+            return nil
+        }
+
+        let generation = playbackGeneration
+        let position = await engine?.pauseAndWait()
+
+        return generation == playbackGeneration ? position : nil
     }
 
     /// Pauses playback.
@@ -1078,7 +1135,8 @@ extension MPVPlayer {
         storedPictureInPicture?.stop()
         storedPictureInPicture?.refreshPlaybackState()
         textSubtitleSnapshots.clear()
-        await engine?.pauseAndWait()
+        // mpv has paused once it answers, so another player can take over the audio.
+        _ = await engine?.pauseReadingPosition()
     }
 
     func externalPlaybackOptions() async -> MPVMediaPackagingOptions {
