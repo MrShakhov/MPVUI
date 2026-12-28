@@ -28,6 +28,7 @@ class AudioStartLagTests(unittest.TestCase):
                     "apply",
                     "--include=player/audio_start_lag.h",
                     str(ROOT / "Build/Patches/mpv/0037-avfoundation-start-at-host-time.patch"),
+                    str(ROOT / "Build/Patches/mpv/0063-count-the-gap-before-late-audio.patch"),
                 ],
                 cwd=work,
                 env=env,
@@ -49,7 +50,7 @@ class AudioStartLagTests(unittest.TestCase):
                 ],
             )
             result = self.run_checked([str(binary)])
-            self.assertIn("lag, prepare decision, scheduled start and unscheduled lag passed", result.stdout)
+            self.assertIn("lag, prepare decision, scheduled start, rest at a pause and unscheduled lag passed", result.stdout)
 
 
 if __name__ == "__main__":

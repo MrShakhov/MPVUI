@@ -125,16 +125,11 @@ struct MPVPlaybackControlTests {
         let player = fixture.player
 
         let clock = try #require(player.sampleBufferDisplayLayer.controlTimebase)
-        #if os(tvOS)
-        let pausedClockRate = 1.0
-        #else
-        let pausedClockRate = 0.0
-        #endif
 
         player.togglePlayback()
         try await eventually("toggle resumes clock") { player.state == .playing && CMTimebaseGetRate(clock) > 0 }
         player.togglePlayback()
-        try await eventually("toggle pauses playback") { player.isPaused && CMTimebaseGetRate(clock) == pausedClockRate }
+        try await eventually("toggle pauses playback") { player.isPaused && CMTimebaseGetRate(clock) == 0 }
 
         #expect(player.lastError == nil)
         #expect(await player.lifecycleDiagnostics().loadCommands == 1)
@@ -187,10 +182,8 @@ struct MPVPlaybackControlTests {
         let clock = try #require(player.sampleBufferDisplayLayer.controlTimebase)
         #if os(tvOS)
         let playingClockRate = 1.0
-        let pausedClockRate = 1.0
         #else
         let playingClockRate = 1.5
-        let pausedClockRate = 0.0
         #endif
         player.setPlaybackRate(1.5)
         player.play()
@@ -198,7 +191,7 @@ struct MPVPlaybackControlTests {
             player.state == .playing && abs(CMTimebaseGetRate(clock) - playingClockRate) < 0.01
         }
         player.pause()
-        try await eventually("rate change remains paused") { player.isPaused && CMTimebaseGetRate(clock) == pausedClockRate }
+        try await eventually("rate change remains paused") { player.isPaused && CMTimebaseGetRate(clock) == 0 }
 
         #expect(player.playbackRate == 1.5)
         player.play()
