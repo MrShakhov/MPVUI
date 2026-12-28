@@ -377,14 +377,14 @@ struct MPVSubtitleSwitchingTests {
     @Test
     func `a seek to the start misses no subtitle`() async throws {
         let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long-unlisted.mkv"))
-        let session = try await cachingSession(stream, options: ["start": "25"])
+        let session = try await cachingSession(stream, options: ["cache-secs": "10", "start": "25"])
         defer {
             stream.resume()
             withExtendedLifetime(stream) { session.close() }
         }
         try session.command(["seek", "0", "absolute+exact"])
         try session.command(["set", "pause", "no"])
-        try await eventually("playback starts over and all is cached") {
+        try await eventually("playback starts over and the cache is filled") {
             1.2 ... 3.5 ~= session.property("time-pos")?.doubleValue ?? 0
                 && session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
         }
@@ -394,29 +394,41 @@ struct MPVSubtitleSwitchingTests {
         #expect(stream.isArmed)
     }
 
-    /// No line began in the last second of that part. The other one is apart from it, or they are joined.
-    @Test(arguments: [31, 13])
-    func `a subtitle track stays cached in a part of the cache that is played again`(other: Int) async throws {
+    /// No line began in the last second of that part.
+    @Test
+    func `a subtitle track stays cached in a part of the cache that is played again`() async throws {
         let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long.mkv"))
         let session = try await cachingSession(stream, options: ["cache-secs": "10"])
         defer {
             stream.resume()
             withExtendedLifetime(stream) { session.close() }
         }
-        for position in [Double(other), 5.5] {
-            try session.command(["seek", "\(position)", "absolute+exact"])
-            try await eventually("the cache is filled from \(position) s on") {
-                abs((session.property("time-pos")?.doubleValue ?? 0) - position) < 0.2
-                    && session.property("demuxer-cache-time")?.doubleValue ?? 0 > position + 9
-                    && session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
-            }
-        }
-        let ranges = session.property("demuxer-cache-state")?.mapValue?["seekable-ranges"]?.arrayValue ?? []
-        #expect((ranges.count == 1) == (other == 13), "\(ranges)")
+        #expect(try await cachedParts(session, from: [31, 5.5]) == 2)
         stream.arm()
         try session.command(["set", "sid", "1"])
         try await eventually("the line shows") { text(session).contains("talk 5") }
         #expect(stream.isArmed)
+    }
+
+    /// The part from 16 s on had the line from 17 to 45 s. The part from 24 s on, which it reached, didn't.
+    @Test(arguments: [18.5, 27.5])
+    func `a line shows after two parts of the cache were joined`(position: Double) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long.mkv"))
+        let session = try await cachingSession(stream, options: ["cache-secs": "10", "start": "24.5"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        #expect(try await cachedParts(session, from: [16.5]) == 1)
+        stream.arm()
+        try session.command(["seek", "\(position)", "absolute+exact"])
+        try await eventually("the seek completes") {
+            abs((session.property("time-pos")?.doubleValue ?? 0) - position) < 0.2
+        }
+        #expect(stream.isArmed)
+        stream.resume()
+        try session.command(["set", "sid", "2"])
+        try await eventually("the line shows") { text(session).contains("long line") }
     }
 
     /// The lines that were cached before it were dropped. They are over.
@@ -509,6 +521,19 @@ struct MPVSubtitleSwitchingTests {
         try await eventually("playback reaches \(position) s", timeout: .seconds(10)) {
             session.property("time-pos")?.doubleValue ?? 0 > position
         }
+    }
+
+    /// Seeks to each position and fills the cache there. Returns how many parts the cache has then.
+    private func cachedParts(_ session: NativePlaybackSession, from positions: [Double]) async throws -> Int {
+        for position in positions {
+            try session.command(["seek", "\(position)", "absolute+exact"])
+            try await eventually("the cache is filled from \(position) s on") {
+                abs((session.property("time-pos")?.doubleValue ?? 0) - position) < 0.2
+                    && session.property("demuxer-cache-time")?.doubleValue ?? 0 > position + 9
+                    && session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+            }
+        }
+        return session.property("demuxer-cache-state")?.mapValue?["seekable-ranges"]?.arrayValue?.count ?? 0
     }
 
     /// Paused, with as much read as `cache-secs` allows.
