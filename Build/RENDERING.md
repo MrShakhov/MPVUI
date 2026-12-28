@@ -31,7 +31,7 @@ On tvOS, the active video surface sends frame-rate and color hints through [`AVD
 
 Dolby Vision hints require a validated decoder session and per-frame RPU metadata. They describe the effective output profile, including Profile 8.1 after opt-in Profile 7 conversion. Source tags or a conversion request alone are insufficient. Metal supplies HDR and SDR hints. Disabling HDR removes HDR and Dolby Vision hints.
 
-Matching distinguishes fractional rates such as 23.976 from 24 fps. Hints remain stable through seeks and buffering. Display switches suspend the media clock.
+Matching distinguishes fractional rates such as 23.976 from 24 fps. Hints remain stable through seeks and buffering. Display switches suspend the media clock. Hints never change during a switch the display reports, which would leave it reported for good. A switch is reported some milliseconds after the hint that causes it, and a hint that changes in between can still do that. A surface that leaves meanwhile clears them once the switch ends, unless the next one takes them over.
 
 An attached surface keeps its display mode when playback stops or ends. The next item can reuse that mode or request a new one directly once its format is known. Removing the surface, disabling matching, loading audio-only content, or encountering a playback error restores default criteria.
 

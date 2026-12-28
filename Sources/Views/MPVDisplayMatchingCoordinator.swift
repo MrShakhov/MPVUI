@@ -31,6 +31,11 @@ struct MPVDisplayMatchingState {
         hasNoVideo: Bool = false,
         isPreparing: Bool = false
     ) -> Action {
+        // The criteria never change during a reported mode switch, not even to
+        // release them. See `MPVDisplayMatchingCoordinator.release(_:matchingState:)`.
+        guard !modeSwitchInProgress else {
+            return .keep
+        }
         guard isActive, matchingEnabled, playbackState.error == nil else {
             return clear()
         }
@@ -42,10 +47,9 @@ struct MPVDisplayMatchingState {
             return .keep
         }
 
-        // The display can be blank for seconds. Do not restart a mode switch,
-        // or momentarily restore the UI mode for seeks or next-item loading.
-        guard !modeSwitchInProgress,
-              isPreparing || playbackState != .loading,
+        // The display can be blank for seconds. Do not momentarily restore
+        // the UI mode for seeks or next-item loading.
+        guard isPreparing || playbackState != .loading,
               playbackState != .seeking,
               isPreparing || playbackState != .buffering
         else {
@@ -159,7 +163,15 @@ final class MPVDisplayMatchingCoordinator {
         }
     }
 
+    /// Criteria whose surface left during a mode switch.
+    private struct PendingRelease {
+
+        let matchingState: MPVDisplayMatchingState
+        let cancelObservation: @MainActor () -> Void
+    }
+
     private static var owners: [ObjectIdentifier: Owner] = [:]
+    private static var pendingReleases: [ObjectIdentifier: PendingRelease] = [:]
     private(set) var modeSwitch: ModeSwitch = .idle {
         didSet { displayModeSwitchDidChange?(modeSwitch) }
     }
@@ -192,12 +204,18 @@ final class MPVDisplayMatchingCoordinator {
 
     nonisolated deinit {
         switchCheck?.cancel()
-        performMainActorCleanup { [_target, ownershipID, cancelObservation, modeSwitch, displayModeSwitchDidChange] in
+        performMainActorCleanup { [
+            _target,
+            ownershipID,
+            cancelObservation,
+            matchingState,
+            modeSwitch,
+            displayModeSwitchDidChange
+        ] in
             // Weak references are already nil during deinit. A stable ownership
             // token also prevents deferred cleanup from clearing a successor.
             if let target = _target.wrappedValue, Self.owners[target.identity]?.id == ownershipID {
-                Self.owners.removeValue(forKey: target.identity)
-                target.apply(nil)
+                Self.release(target, matchingState: matchingState)
             }
             cancelObservation?()
             if modeSwitch != .idle {
@@ -205,6 +223,33 @@ final class MPVDisplayMatchingCoordinator {
             }
             _target.release()
         }
+    }
+
+    /// Clears the criteria of a surface that leaves, or lets the next surface
+    /// of the window take them over if the display still switches its mode.
+    ///
+    /// New criteria during a switch make tvOS start another one before it has
+    /// reported the end of the first. `AVDisplayManager` then gets one end for
+    /// two starts and says that a switch is in progress for good.
+    private static func release(_ target: any MPVDisplayMatchingTarget, matchingState: MPVDisplayMatchingState) {
+        let key = target.identity
+        owners.removeValue(forKey: key)
+
+        guard target.isModeSwitchInProgress else {
+            target.apply(nil)
+            return
+        }
+
+        // The observation keeps the target, and with it the key's identity.
+        let cancelObservation = target.observeChanges {
+            guard !target.isModeSwitchInProgress,
+                  let pending = pendingReleases.removeValue(forKey: key)
+            else { return }
+
+            pending.cancelObservation()
+            target.apply(nil)
+        }
+        pendingReleases[key] = PendingRelease(matchingState: matchingState, cancelObservation: cancelObservation)
     }
 
     func update(
@@ -245,8 +290,7 @@ final class MPVDisplayMatchingCoordinator {
     func detach() {
         finishPreparation(.cancelled)
         if let target, Self.owners[target.identity]?.value === self {
-            Self.owners.removeValue(forKey: target.identity)
-            target.apply(nil)
+            Self.release(target, matchingState: matchingState)
         }
 
         releaseObservations()
@@ -328,6 +372,10 @@ final class MPVDisplayMatchingCoordinator {
             matchingState.ownershipDidChange()
             previous.matchingState = MPVDisplayMatchingState()
             previous.setModeSwitchInProgress(false)
+        } else if let pending = Self.pendingReleases.removeValue(forKey: key) {
+            pending.cancelObservation()
+            matchingState = pending.matchingState
+            matchingState.ownershipDidChange()
         }
 
         self.target = target
