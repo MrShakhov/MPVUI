@@ -409,6 +409,75 @@ struct MPVSubtitleSwitchingTests {
         try await eventually("the line shows") { text(session).contains("talk 17") }
     }
 
+    /// The later part ends at about 40 s, and its last line began at 37 s. After the join the file is read on from 38 s
+    /// or later, so the first line to come is a new one.
+    @Test(arguments: [true, false])
+    func `the first line after two joined parts shows`(staysSelected: Bool) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long-unlisted.mkv"))
+        let session = try await cachingSession(stream, options: [
+            "cache-secs": "10",
+            // A selected track would make the demuxer read from 1 s earlier, where the last line comes once more.
+            "demuxer-mkv-subtitle-preroll-secs": "0",
+            "start": "29.6",
+            "sid": staysSelected ? "1" : "no",
+        ])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        let end = try #require(session.property("demuxer-cache-time")?.doubleValue)
+        #expect(end > 39 && end < 41)
+        #expect(try await cachedParts(session, from: [22.5, 33.5]) == 1)
+        try session.command(["seek", "42.5", "absolute+exact"])
+        try await eventually("the seek completes") { abs((session.property("time-pos")?.doubleValue ?? 0) - 42.5) < 0.2 }
+        try session.command(["set", "sid", "1"])
+        try await eventually("the line shows") { text(session).contains("talk 41") }
+    }
+
+    /// The track is read again from about 9.5 s on, and only gets to 13 s before a seek leaves that part.
+    @Test
+    func `a track that was only read halfway is read again`() async throws {
+        let contents = try Data(contentsOf: TestPaths.testMedia("subtitles-long-unlisted.mkv"))
+        let line = try #require(contents.range(of: Data("talk 13".utf8))).lowerBound
+        let stream = try SyntheticCacheStream(contents: contents)
+        let session = try NativePlaybackSession(options: [
+            "sid": "no",
+            "sub-auto": "no",
+            "cache": "yes",
+            "cache-secs": "10",
+            "stream-buffer-size": "4096",
+            "demuxer-cache-other-tracks": "yes",
+            "start": "20.5",
+        ])
+        defer {
+            stream.release()
+            session.close()
+            withExtendedLifetime(stream) {}
+        }
+        try session.registerStream(
+            protocol: "held",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SyntheticCacheStream.open
+        )
+        try await session.load(argument: "held://media.mkv", named: "the held file")
+        try await eventually("the cache is filled") {
+            session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+        }
+
+        stream.hold(at: Int64(line))
+        try session.command(["set", "sid", "1"])
+        try await eventually("the track is read up to 13 s") { stream.isWaiting }
+        try session.command(["seek", "40.5", "absolute+exact"])
+        try await eventually("the seek starts") { session.property("seeking")?.boolValue == true }
+        try await Task.sleep(for: .milliseconds(200))
+        stream.release()
+        #expect(try await cachedParts(session, from: [40.5, 27.5]) == 2)
+
+        try session.command(["set", "sid", "no"])
+        try session.command(["set", "sid", "1"])
+        try await eventually("the line shows") { text(session).contains("talk 25") }
+    }
+
     /// The index says that no line of the track began before 25 s and is still on screen.
     @Test
     func `a seek without subtitles that missed none needs nothing read again`() async throws {

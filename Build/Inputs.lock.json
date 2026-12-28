@@ -1550,7 +1550,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "7ec1803b94999d161952fd3a710ecd4ed59aba045a6ddc8e69228a860df153b0"
+          "sha256": "eca2f051de208bbcc23b90c7f567da45c9200fe62e67d17d8773d329ed1a58d2"
         },
         {
           "id": "0068-join-other-audio-tracks",
@@ -1558,7 +1558,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "abf2bd5c19417427b46a1cc7787c27b20f92b00affce40f6b9e7aff81661f14a"
+          "sha256": "91cdad6efce3a114d2f141bedac5a6cf1739041c2566a13e2f6cbc0930b8ed9a"
         },
         {
           "id": "0012-display-untimed-bitmap-subtitles",
