@@ -1569,6 +1569,14 @@
           "sha256": "bd0a377e1ac31dd3ed5180462329c0230ad3101de774e5cc001c4ef3275cf6a2"
         },
         {
+          "id": "0070-join-without-missing-subtitles",
+          "path": "Build/Patches/mpv/0070-join-without-missing-subtitles.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "08739c3134a475a598f62f422aeac2287eb1e5dcc661480c29efae52721bc95f"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

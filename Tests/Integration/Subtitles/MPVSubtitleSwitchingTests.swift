@@ -488,6 +488,34 @@ struct MPVSubtitleSwitchingTests {
         #expect(session.property("pause")?.boolValue == true)
     }
 
+    /// The later part was read with another track on, so it doesn't have this one's line at 19 s.
+    @Test
+    func `a line shows after two parts of the cache have met`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: [
+            "demuxer-cache-other-tracks": "no",
+            "sid": "2",
+            "start": "10",
+        ])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        try session.command(["seek", "5", "absolute+exact"])
+        try await eventually("the earlier part is read") { stream.isBlocked }
+        try session.command(["set", "sid", "1"])
+        stream.resume()
+        try await eventually("the rest of the file is cached") {
+            let state = session.property("demuxer-cache-state")?.mapValue
+            return session.property("seeking")?.boolValue == false && state?["idle"]?.boolValue == true
+                && state?["seekable-ranges"]?.arrayValue?.count == 1
+        }
+
+        try session.command(["seek", "19.5", "absolute+exact"])
+        try await eventually("the line shows") { text(session).contains("last cue") }
+    }
+
     /// The index says that no line of the track began before 25 s and is still on screen.
     @Test
     func `a seek without subtitles that missed none needs nothing read again`() async throws {
