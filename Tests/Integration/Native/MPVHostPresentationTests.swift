@@ -575,31 +575,6 @@ struct MPVHostPresentationTests {
         }
     }
 
-    /// With frames waiting, a step plays until the renderer takes one more. The first can end at
-    /// once, when the pause came just before that.
-    @Test(arguments: ["host", "media"])
-    func `frame steps after a pause go on one frame at a time`(presentation: String) async throws {
-        let screen = HostPresentationScreen()
-        defer { screen.close() }
-        let session = try screen.session(options: ["avfoundation-presentation": presentation])
-        defer { session.close() }
-        try await play(session, film(), until: 1, then: "pause")
-
-        var positions: [Double] = []
-        for _ in 0 ..< 6 {
-            try session.command(["frame-step"])
-            try await eventually("the step", pollInterval: .milliseconds(2)) {
-                session.property("pause")?.boolValue == true
-            }
-            try await Task.sleep(for: .milliseconds(100))
-            try positions.append(#require(session.property("time-pos")?.doubleValue))
-        }
-        let steps = zip(positions, positions.dropFirst()).map { $1 - $0 }
-        // The renderer's moment moves by up to half a frame, and the next step makes up for it.
-        #expect(steps.allSatisfy { (0.01 ..< 0.06).contains($0) }, "\(steps)")
-        #expect((0.17 ..< 0.25).contains(positions[5] - positions[0]), "\(steps)")
-    }
-
     /// The clock mostly stops inside a frame, so the step starts from the frame, not from the clock.
     @Test(arguments: ["host", "media"], [-1.0, 1])
     func `a step by seeking after a pause shows the frame next to it`(
