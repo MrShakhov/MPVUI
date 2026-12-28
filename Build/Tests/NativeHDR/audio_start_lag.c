@@ -42,6 +42,18 @@ static void start_at(void) {
     assert(mp_audio_start_at(0, now, 0) == 0);
 }
 
+static void rest(void) {
+    int64_t now = 1000 * MS;
+    // Paused 150 ms into a gap of 600.
+    assert(fabs(mp_audio_start_rest(1450 * MS, 850 * MS, now) - 0.45) < 1e-9);
+    // Before the video has started: all of it.
+    assert(fabs(mp_audio_start_rest(1850 * MS, 1250 * MS, now) - 0.6) < 1e-9);
+    // A video that started at once.
+    assert(fabs(mp_audio_start_rest(1450 * MS, 0, now) - 0.45) < 1e-9);
+    // The audio plays already.
+    assert(mp_audio_start_rest(900 * MS, 300 * MS, now) == 0);
+}
+
 static void lag_start(void) {
     // No lag: the output unpauses with the video.
     assert(mp_audio_lag_start(0, false) == MP_AUDIO_LAG_NONE);
@@ -57,7 +69,8 @@ int main(void) {
     lag();
     prepares();
     start_at();
+    rest();
     lag_start();
-    printf("lag, prepare decision, scheduled start and unscheduled lag passed\n");
+    printf("lag, prepare decision, scheduled start, rest at a pause and unscheduled lag passed\n");
     return 0;
 }
