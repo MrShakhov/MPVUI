@@ -393,6 +393,7 @@ struct MPVDisplayMatchingLifecycleTests {
         #expect(coordinator.content == nil)
     }
 
+    @Test
     func `failed platform translation clears the hint and permits retry`() {
         let endpoint = Endpoint()
         let coordinator = MPVDisplayMatchingCoordinator()
