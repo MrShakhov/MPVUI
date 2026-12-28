@@ -12,10 +12,10 @@ the demuxer hasn't come to where the later one starts. It isn't waited for:
 the track goes on with the later part, as before.
 
 diff --git a/demux/demux.c b/demux/demux.c
-index 1acdd46..da0c9a8 100644
+index ee2cf53..f649d04 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
-@@ -1841,6 +1841,83 @@ static void add_index_entry(struct demux_queue *queue, struct demux_packet *dp,
+@@ -1844,6 +1844,83 @@ static void add_index_entry(struct demux_queue *queue, struct demux_packet *dp,
      };
  }
  
@@ -99,7 +99,7 @@ index 1acdd46..da0c9a8 100644
  // Prepare for appending q2, from a range that starts at start, to q1. For kept
  // streams and all subtitles.
  static void join_queues(struct demux_stream *ds, struct demux_queue *q1,
-@@ -1848,8 +1925,9 @@ static void join_queues(struct demux_stream *ds, struct demux_queue *q1,
+@@ -1851,8 +1928,9 @@ static void join_queues(struct demux_stream *ds, struct demux_queue *q1,
  {
      // Subtitles are sparse, so whether they overlap says nothing.
      bool goes_on = ds->selected ||
@@ -111,7 +111,7 @@ index 1acdd46..da0c9a8 100644
      // q1 has what the seek to q2 missed, but maybe not what q2 lost later.
      bool complete = goes_on && q1->complete && q2->complete;
      double missing_until = !goes_on ? q2->missing_until : q2->complete ?
-@@ -1924,67 +2002,8 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1927,67 +2005,8 @@ static void attempt_range_joining(struct demux_internal *in)
          if (ds->kept)
              continue;
  
