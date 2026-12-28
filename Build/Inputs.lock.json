@@ -1569,6 +1569,14 @@
           "sha256": "0c3068996bf73bbad3ebc35de2e4d1ee4282197680c218b7ad18275dcacc0d05"
         },
         {
+          "id": "0069-ask-for-unread-subtitles",
+          "path": "Build/Patches/mpv/0069-ask-for-unread-subtitles.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "23a060f0a827acb31cfb27080589ed1b49b081f547fd0e229ef5dfbb37308070"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

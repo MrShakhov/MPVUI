@@ -45,6 +45,10 @@ final class NativePlaybackSession {
         mpv_terminate_destroy(handle)
     }
 
+    func withHandle<Result>(_ body: (OpaquePointer) throws -> Result) rethrows -> Result {
+        try body(handle)
+    }
+
     func registerStream(
         protocol name: String,
         userData: UnsafeMutableRawPointer,

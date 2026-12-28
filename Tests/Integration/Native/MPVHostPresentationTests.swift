@@ -117,7 +117,7 @@ struct MPVHostPresentationTests {
     /// Its packets have to be read again, which takes a while over a network.
     @Test(
         .enabled(if: HostPresentationScreen.isOn, "Reads what the screen shows, so it needs one that is on and unlocked."),
-        arguments: ["while paused", "while paused, in the middle of a read", "after a short resume"]
+        arguments: ["while paused", "while paused, in the middle of a read", "after a short resume", "just before a pause"]
     )
     func `an embedded subtitle selected while paused shows once it arrives`(when: String) async throws {
         // Slow enough to be held halfway, and with no other subtitle track, which would keep the reading going.
@@ -133,6 +133,7 @@ struct MPVHostPresentationTests {
             "sid": "no",
             "start": "1.5",
             "cache": "yes",
+            "demuxer-cache-other-tracks": "no",
             "stream-buffer-size": "4096",
         ])
         defer {
@@ -148,6 +149,15 @@ struct MPVHostPresentationTests {
         try await session.load(#require(URL(string: "testvideo://stream")))
         try await eventually("a picture") { screen.picture != nil }
 
+        if when.contains("before") {
+            // A track that was never turned on would keep the reading going too.
+            for sid in ["1", "3", "2", "no"] {
+                try session.command(["set", "sid", sid])
+                try await eventually("track \(sid)") { (screen.subtitlePixels > 0) == (sid != "no") }
+            }
+            try session.command(["set", "pause", "no"])
+            try await eventually("playback") { session.property("time-pos")?.doubleValue ?? 0 > 1.52 }
+        }
         stream.hold(at: 0)
         if isReading {
             try await eventually("the demuxer waits for data") { stream.isWaiting }
@@ -157,8 +167,8 @@ struct MPVHostPresentationTests {
         if when.contains("resume") {
             try session.command(["set", "pause", "no"])
             try await Task.sleep(for: .milliseconds(150))
-            try session.command(["set", "pause", "yes"])
         }
+        try session.command(["set", "pause", "yes"])
         try await Task.sleep(for: .milliseconds(200))
         #expect(screen.subtitlePixels <= 0)
 

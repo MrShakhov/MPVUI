@@ -49,6 +49,14 @@ struct MPVSubtitleSwitchingTests {
         }
     }
 
+    /// When subtitles are turned on whose lines are read later, with the player paused by then.
+    enum LateLines: CaseIterable {
+
+        case duringPausedSeek
+        case beforePause
+        case secondBeforePause
+    }
+
     private var shortHistory: [String: String] {
         [
             "cache-secs": "2",
@@ -407,6 +415,258 @@ struct MPVSubtitleSwitchingTests {
         try await eventually("the seek completes") { abs((session.property("time-pos")?.doubleValue ?? 0) - 18.5) < 0.2 }
         try session.command(["set", "sid", "1"])
         try await eventually("the line shows") { text(session).contains("talk 17") }
+    }
+
+    /// In the file the line at 1 s comes after packets of the picture with a later time, which say nothing about it.
+    @Test
+    func `a line shows that comes after later pictures in the file`() async throws {
+        let contents = try Data(contentsOf: TestPaths.multitrackMedia)
+        let line = try #require(contents.range(of: Data("EN track cue 1".utf8))).lowerBound
+        let stream = try SyntheticCacheStream(contents: contents)
+        let session = try NativePlaybackSession(options: [
+            "sid": "no",
+            "start": "1",
+            "cache": "yes",
+            "demuxer-seekable-cache": "no",
+            // Lines of the other tracks would come just before this one, with its time.
+            "demuxer-cache-other-tracks": "no",
+            "stream-buffer-size": "4096",
+        ])
+        defer {
+            stream.release()
+            session.close()
+            withExtendedLifetime(stream) {}
+        }
+        try session.registerStream(
+            protocol: "held",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SyntheticCacheStream.open
+        )
+        try await session.load(argument: "held://media.mkv", named: "the held file")
+        // mpv asks for lines anyway as long as a track was never turned on.
+        for sid in ["1", "3", "2", "no"] {
+            try session.command(["set", "sid", sid])
+            try await eventually("track \(sid)") { text(session).isEmpty == (sid == "no") }
+        }
+        try await eventually("the file is read") { session.property("demuxer-cache-idle")?.boolValue == true }
+
+        stream.hold(at: Int64(line))
+        try session.command(["set", "sid", "2"])
+        try await eventually("the file is read up to the line") { stream.isWaiting }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(text(session).isEmpty)
+        stream.release()
+        try await eventually("the line shows") { text(session).contains("EN track cue 1") }
+    }
+
+    /// There is no playback time then.
+    @Test
+    func `subtitles show over an image without sound`() async throws {
+        let session = try NativePlaybackSession(options: ["vo": "libmpv", "sub-auto": "no"])
+        defer { session.close() }
+        let screen = try SoftwareScreen(session)
+        defer { screen.close() }
+        try session.command(["loadfile", TestPaths.testMedia("image-webp-still.webp").path])
+        try await eventually("the image shows") {
+            screen.drawings > 0 && session.property("time-pos")?.doubleValue == 0
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        let image = screen.picture
+
+        try session.command(["sub-add", "memory://1\n00:00:00,000 --> 00:01:00,000\nThe line\n", "select"])
+        try await eventually("the line shows") { screen.picture != image }
+        try session.command(["set", "sid", "no"])
+        try await eventually("the line goes") { screen.picture == image }
+        try session.command(["set", "sid", "1"])
+        try await eventually("the line shows again") { screen.picture != image }
+    }
+
+    /// mpv counts a line with an effect as updated each time it is asked for.
+    @Test
+    func `a line with an effect isn't drawn again and again while paused`() async throws {
+        let session = try NativePlaybackSession(options: ["vo": "libmpv", "sid": "no", "sub-auto": "no", "start": "2"])
+        defer { session.close() }
+        let screen = try SoftwareScreen(session)
+        defer { screen.close() }
+        try session.command(["loadfile", TestPaths.multitrackMedia.path])
+        try await eventually("the picture shows") {
+            session.property("seeking")?.boolValue == false && screen.drawings > 0
+        }
+        let picture = screen.picture
+        try session.command(["sub-add", "memory://" + """
+        [Script Info]
+        ScriptType: v4.00+
+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,fx,The line
+        """, "select"])
+        try await eventually("the line shows") { screen.picture != picture }
+        try await Task.sleep(for: .milliseconds(200))
+
+        let before = screen.drawings
+        for round in 1 ... 20 {
+            try session.command(["set", "user-data/round", String(round)])
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(screen.drawings - before <= 1)
+    }
+
+    /// The picture has ended, and none follows that would show the line.
+    @Test
+    func `a line that comes at the end of the file shows`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try NativePlaybackSession(options: [
+            "vo": "libmpv",
+            "sid": "no",
+            "sub-auto": "no",
+            "start": "19.2",
+            "end": "19.5",
+            "cache": "yes",
+            "demuxer-seekable-cache": "no",
+            "stream-buffer-size": "4096",
+        ])
+        let screen = try SoftwareScreen(session)
+        defer {
+            stream.resume()
+            screen.close()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try session.registerStream(
+            protocol: "gated",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SeekGatedMediaStream.open
+        )
+        try session.command(["loadfile", "gated://media.mkv"])
+        try await eventually("the picture shows") {
+            session.property("seeking")?.boolValue == false && screen.drawings > 0
+        }
+        try session.command(["set", "pause", "no"])
+        try await eventually("the end") {
+            session.property("eof-reached")?.boolValue == true
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        let picture = screen.picture
+
+        stream.arm()
+        try session.command(["set", "sid", "1"])
+        try await eventually("the lines are read again") { stream.isBlocked }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(screen.picture == picture)
+        stream.resume()
+        try await eventually("the line shows") { screen.picture != picture }
+    }
+
+    /// Playback restarts only with the sound, but the picture is there before it.
+    @Test
+    func `a line doesn't wait for the sound of a paused seek`() async throws {
+        let sound = try SeekGatedMediaStream(TestPaths.testMedia("audio-ac3-5.1.mka"))
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try NativePlaybackSession(options: [
+            "vo": "libmpv",
+            "sid": "no",
+            "start": "9",
+            "cache": "yes",
+            "demuxer-seekable-cache": "no",
+            "stream-buffer-size": "4096",
+        ])
+        let screen = try SoftwareScreen(session)
+        defer {
+            sound.resume()
+            stream.resume()
+            screen.close()
+            withExtendedLifetime((sound, stream)) { session.close() }
+        }
+        for (name, source) in [("sound", sound), ("gated", stream)] {
+            try session.registerStream(
+                protocol: name,
+                userData: Unmanaged.passUnretained(source).toOpaque(),
+                open: SeekGatedMediaStream.open
+            )
+        }
+        try session.command(["loadfile", "gated://media.mkv"])
+        try await eventually("the picture shows") {
+            session.property("seeking")?.boolValue == false && screen.drawings > 0
+        }
+        // mpv asks for lines anyway as long as a track was never turned on.
+        for sid in ["1", "3", "2", "no"] {
+            try session.command(["set", "sid", sid])
+            try await eventually("track \(sid)") { text(session).isEmpty == (sid == "no") }
+        }
+        try session.command(["audio-add", "sound://media.mka"])
+        try await eventually("the sound is ready") {
+            session.property("seeking")?.boolValue == false && sound.isAtEnd
+        }
+
+        let old = screen.picture
+        sound.arm()
+        try session.command(["seek", "5.5", "absolute+exact"])
+        try await eventually("the new picture shows while the sound waits") { screen.picture != old && sound.isBlocked }
+        try await Task.sleep(for: .milliseconds(200))
+        let picture = screen.picture
+        stream.arm()
+        try session.command(["set", "sid", "1"])
+        try await eventually("the lines are read again") { stream.isBlocked }
+        stream.resume()
+        try await eventually("the line shows") { screen.picture != picture }
+        #expect(sound.isBlocked)
+    }
+
+    @Test(arguments: LateLines.allCases)
+    func `lines that are read once the player is paused show`(when: LateLines) async throws {
+        let sound = try SeekGatedMediaStream(TestPaths.testMedia("audio-ac3-5.1.mka"))
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: ["demuxer-seekable-cache": "no"])
+        defer {
+            sound.resume()
+            stream.resume()
+            withExtendedLifetime((sound, stream)) { session.close() }
+        }
+        // mpv asks for lines anyway as long as a track was never turned on.
+        for sid in ["1", "3", "2"] {
+            try session.command(["set", "sid", sid])
+            try await eventually("a line of track \(sid) shows") { !text(session).isEmpty }
+        }
+        let property = when == .secondBeforePause ? "secondary-sid" : "sid"
+        if property == "sid" {
+            try session.command(["set", "sid", "no"])
+        }
+
+        if when == .duringPausedSeek {
+            // Playback restarts only with the sound, which comes from a file of its own.
+            try session.registerStream(
+                protocol: "sound",
+                userData: Unmanaged.passUnretained(sound).toOpaque(),
+                open: SeekGatedMediaStream.open
+            )
+            try session.command(["seek", "9", "absolute+exact"])
+            try session.command(["audio-add", "sound://media.mka"])
+            try await eventually("the sound is ready") {
+                session.property("seeking")?.boolValue == false && sound.isAtEnd
+            }
+            sound.arm()
+            try session.command(["seek", "5.5", "absolute+exact"])
+            try await eventually("the sound waits") { sound.isBlocked }
+            try await Task.sleep(for: .milliseconds(200))
+        } else {
+            try session.command(["set", "pause", "no"])
+            try await eventually("playback") { session.property("time-pos")?.doubleValue ?? 0 > 1.5 }
+        }
+
+        stream.arm()
+        try session.command(["set", property, "1"])
+        try await eventually("the lines are read again") { stream.isBlocked }
+        try session.command(["set", "pause", "yes"])
+        try await Task.sleep(for: .milliseconds(200))
+        #expect((session.property("seeking")?.boolValue == true) == (when == .duringPausedSeek))
+        sound.resume()
+        try await eventually("playback has restarted") { session.property("seeking")?.boolValue == false }
+        stream.resume()
+
+        try await eventually("the line shows") {
+            session.property(when == .secondBeforePause ? "secondary-sub-text" : "sub-text")?.stringValue?.contains("long cue") == true
+        }
+        #expect(session.property("pause")?.boolValue == true)
     }
 
     /// The later part ends at about 40 s, and its last line began at 37 s. After the join the file is read on from 38 s
