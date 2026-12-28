@@ -1553,6 +1553,14 @@
           "sha256": "b4c573719a6b0685ae15081dad4ec1795871fe3381fd9ffb96f6a5a6bac3117f"
         },
         {
+          "id": "0064-cache-other-subtitles",
+          "path": "Build/Patches/mpv/0064-cache-other-subtitles.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "b32f8d1901af91785e17156f3eb0d0c2c80effe87efa5c0f52b63e5a81f4abff"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

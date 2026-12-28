@@ -165,18 +165,19 @@ struct MPVAudioTrackSwitchingTests {
         }
     }
 
-    /// Subtitles still read the file again. Packets that are cached already must not be queued twice,
+    /// The picture wasn't read, so the file is read again. Packets that are cached already must not be queued twice,
     /// whether the track was selected at that time (1) or only cached (2).
     @Test(arguments: ["1", "2"])
-    func `audio changes while subtitles read the file again leave no packets twice`(played: String) async throws {
+    func `audio changes while the file is read again leave no packets twice`(played: String) async throws {
         let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
         let session = try await cachingSession(stream, options: ["gapless-audio": "no", "start": "17"])
         defer {
             stream.resume()
             withExtendedLifetime(stream) { session.close() }
         }
+        try session.command(["set", "vid", "no"])
         stream.arm()
-        try session.command(["set", "sid", "1"])
+        try session.command(["set", "vid", "1"])
         try await eventually("the file is read again") { stream.isBlocked }
         for track in ["2", "1", "2"] {
             try session.command(["set", "aid", track])
@@ -193,8 +194,8 @@ struct MPVAudioTrackSwitchingTests {
         }
     }
 
-    /// Track 2 has come to about 2 s when subtitles read the file again from 4 s on, 11 s before the picture. What it misses
-    /// in between must not count as cached.
+    /// Track 2 has come to about 2 s when the picture is read again from 14 s on. What it misses in between must not count as
+    /// cached.
     @Test
     func `a change before the last one caught up leaves no gap in the cache`() async throws {
         let stream = try SyntheticCacheStream(contents: Data(contentsOf: TestPaths.multitrackMedia))
@@ -206,7 +207,7 @@ struct MPVAudioTrackSwitchingTests {
             "cache-pause": "no",
             "cache-secs": "60",
             // Nothing is kept until the first change.
-            "demuxer-cache-other-audio": "no",
+            "demuxer-cache-other-tracks": "no",
             "pause": "yes",
         ])
         defer {
@@ -223,15 +224,16 @@ struct MPVAudioTrackSwitchingTests {
         }
         try await session.load(argument: "held://media.mkv", named: "the held file")
         try await eventually("the file is cached up to its end") { isCachedToTheEnd() }
-        try session.command(["set", "demuxer-cache-other-audio", "yes"])
+        try session.command(["set", "demuxer-cache-other-tracks", "yes"])
 
         stream.hold(at: 40000)
         try session.command(["set", "aid", "2"])
         try await eventually("track 2 is read up to the held offset") { stream.isWaiting }
-        try session.command(["set", "aid", "no"])
+        try session.command(["set", "aid", "1"])
         try session.command(["seek", "15", "absolute+exact"])
         try await eventually("the picture is far past it") { session.property("time-pos")?.doubleValue ?? 0 > 14.9 }
-        try session.command(["set", "sid", "1"])
+        try session.command(["set", "vid", "no"])
+        try session.command(["set", "vid", "1"])
         stream.release()
         try await eventually("the file is cached up to its end again") { isCachedToTheEnd() }
 
@@ -515,7 +517,7 @@ struct MPVAudioTrackSwitchingTests {
             "sub-auto": "no",
             "cache": "yes",
             "cache-secs": "60",
-            "demuxer-cache-other-audio": "yes",
+            "demuxer-cache-other-tracks": "yes",
             "start": "1",
         ].merging(options) { $1 })
         try session.registerStream(
