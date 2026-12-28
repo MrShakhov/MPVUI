@@ -1013,11 +1013,11 @@
       },
       "tools": {
         "gitMinimum": "2.39.0",
-        "glslc": "shaderc v2026.4 unknown hash, 2026-09-11\nspirv-tools v2026.4 v2022.4-1347-gef96ed76\nglslang 11.1.0-1566-ge1b562a8\n\nTarget: SPIR-V 1.0",
+        "glslc": "shaderc v2026.5-rc1 unknown hash, 2026-12-03\nspirv-tools v2026.5 v2022.4-1469-gbae21b0e\nglslang 11.1.0-1690-gd1af4663\n\nTarget: SPIR-V 1.0",
         "make": "GNU Make 3.81",
         "meson": "1.12.0",
         "nasm": "NASM version 3.02",
-        "ninja": "1.13.2",
+        "ninja": "1.13.2.git.kitware.jobserver-pipe-1",
         "pkg-config": "3.0.6",
         "zip": "This is Zip 3.0 (July 5th 2008), by Info-ZIP, with modifications by Apple Inc."
       },
