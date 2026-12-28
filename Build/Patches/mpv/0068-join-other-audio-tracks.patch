@@ -12,27 +12,31 @@ the demuxer hasn't come to where the later one starts. It isn't waited for:
 the track goes on with the later part, as before.
 
 diff --git a/demux/demux.c b/demux/demux.c
-index 1acdd46..cf6a536 100644
+index 1acdd46..da0c9a8 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
-@@ -1841,6 +1841,80 @@ static void add_index_entry(struct demux_queue *queue, struct demux_packet *dp,
+@@ -1841,6 +1841,83 @@ static void add_index_entry(struct demux_queue *queue, struct demux_packet *dp,
      };
  }
  
 +// Find where q2, from a later range, goes on after the end of q1, and drop the
 +// packets that q1 has too. Return false, with nothing dropped, if they can't be
 +// joined.
-+// Both have every packet from their first to their last one. So if q2 has the
-+// last packet of q1, nothing is missing in between. If it doesn't, the demuxer
-+// hasn't come to where q2 starts, and what is in between isn't known.
++// Both have every packet from their first to their last one. (A kept TrueHD
++// track can miss a few right after a seek, see a_skip_to_keyframe in
++// demux_mkv.c, but two ranges meet further on.) So if q2 has the last packet of
++// q1, nothing is missing in between. If it doesn't, the demuxer hasn't come to
++// where q2 starts, and what is in between isn't known.
 +static bool drop_overlap(struct demux_stream *ds, struct demux_queue *q1,
 +                         struct demux_queue *q2)
 +{
 +    struct demux_internal *in = ds->in;
 +    int n = ds->index;
++    // Without a stream nobody plays, the ranges are joined all the same.
++    int level = ds->kept ? MSGL_V : MSGL_WARN;
 +
 +    if (!ds->global_correct_pos && !ds->global_correct_dts) {
-+        MP_WARN(in, "stream %d: ranges unjoinable\n", n);
++        MP_MSG(in, level, "stream %d: ranges unjoinable\n", n);
 +        return false;
 +    }
 +
@@ -58,7 +62,7 @@ index 1acdd46..cf6a536 100644
 +            if (dp->dts != end->dts || dp->pos != end->pos ||
 +                dp->pts != end->pts)
 +            {
-+                MP_WARN(in, "stream %d: non-repeatable demuxer behavior\n", n);
++                MP_MSG(in, level, "stream %d: non-repeatable demuxer behavior\n", n);
 +                return false;
 +            }
 +            join_point_found = true;
@@ -78,8 +82,7 @@ index 1acdd46..cf6a536 100644
 +
 +    // For enabled non-sparse streams, always require an overlap packet.
 +    if ((ds->eager || ds->kept) && !join_point_found) {
-+        MP_MSG(in, ds->kept ? MSGL_V : MSGL_WARN,
-+               "stream %d: no join point found\n", n);
++        MP_MSG(in, level, "stream %d: no join point found\n", n);
 +        return false;
 +    }
 +
@@ -96,7 +99,7 @@ index 1acdd46..cf6a536 100644
  // Prepare for appending q2, from a range that starts at start, to q1. For kept
  // streams and all subtitles.
  static void join_queues(struct demux_stream *ds, struct demux_queue *q1,
-@@ -1848,8 +1922,9 @@ static void join_queues(struct demux_stream *ds, struct demux_queue *q1,
+@@ -1848,8 +1925,9 @@ static void join_queues(struct demux_stream *ds, struct demux_queue *q1,
  {
      // Subtitles are sparse, so whether they overlap says nothing.
      bool goes_on = ds->selected ||
@@ -108,7 +111,7 @@ index 1acdd46..cf6a536 100644
      // q1 has what the seek to q2 missed, but maybe not what q2 lost later.
      bool complete = goes_on && q1->complete && q2->complete;
      double missing_until = !goes_on ? q2->missing_until : q2->complete ?
-@@ -1924,67 +1999,8 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1924,67 +2002,8 @@ static void attempt_range_joining(struct demux_internal *in)
          if (ds->kept)
              continue;
  
