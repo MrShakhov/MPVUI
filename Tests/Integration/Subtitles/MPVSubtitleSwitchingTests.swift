@@ -379,6 +379,36 @@ struct MPVSubtitleSwitchingTests {
         }
     }
 
+    /// The largest track is dropped, so the parts of the cache from 16 and 5 s on are read without it. Then it's kept again.
+    @Test
+    func `a part of the cache read without a track misses its lines`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long.mkv"))
+        let session = try await cachingSession(stream, options: [
+            "cache-secs": "5",
+            "demuxer-donate-buffer": "no",
+            "demuxer-max-back-bytes": "1",
+            "start": "36",
+        ])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try session.command(["set", "demuxer-max-back-bytes", "50000000"])
+        for position in [16.5, 5] {
+            try session.command(["seek", "\(position)", "absolute+exact"])
+            try await eventually("the cache is filled from \(position) s on") {
+                abs((session.property("time-pos")?.doubleValue ?? 0) - position) < 0.2
+                    && session.property("demuxer-cache-time")?.doubleValue ?? 0 > position + 4
+                    && session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+            }
+        }
+        try session.command(["set", "sid", "2"])
+        try session.command(["seek", "18.5", "absolute+exact"])
+        try await eventually("the seek completes") { abs((session.property("time-pos")?.doubleValue ?? 0) - 18.5) < 0.2 }
+        try session.command(["set", "sid", "1"])
+        try await eventually("the line shows") { text(session).contains("talk 17") }
+    }
+
     /// The index says that no line of the track began before 25 s and is still on screen.
     @Test
     func `a seek without subtitles that missed none needs nothing read again`() async throws {
