@@ -51,8 +51,8 @@ extension MPVSession {
             #endif
 
             options += [
-                // This output builds and enqueues the sample in flip_page.
-                // Its queue lead already schedules that work before presentation.
+                // This output builds and enqueues the sample in flip_page,
+                // ahead of presentation as far as the layer has room.
                 // A separate mpv pre-draw wait blocks the VO thread during close.
                 ("video-timing-offset", "0"),
                 ("avfoundation-presentation", presentationMode),
@@ -89,7 +89,7 @@ extension MPVAudioConfiguration {
         [
             "ao-avfoundation-spatial-audio": spatialization.mpvValue,
             "ao-avfoundation-manage-audio-session": audioSession == .automatic ? "yes" : "no",
-            "audio-spdif": dolbyDecoding == .automatic ? "ac3,eac3" : "",
+            "audio-spdif": dolbyDecoding == .automatic ? "eac3-joc" : "",
         ]
     }
 }

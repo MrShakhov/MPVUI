@@ -91,6 +91,7 @@ GROUPS = {
             "audio-eac3-4k-video.mkv",
             "audio-eac3-256k-5.1.mka",
             "audio-eac3-768k-5.1.mka",
+            "audio-eac3-atmos-flag.mka",
             "audio-ac3-dialnorm-15.mka",
             "audio-ac3-dialnorm-31.mka",
             "audio-eac3-dialnorm-15.mka",

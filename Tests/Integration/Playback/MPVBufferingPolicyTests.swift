@@ -329,4 +329,73 @@ struct MPVBufferingPolicyTests {
             (session.property("time-pos")?.doubleValue ?? 0) > 4.8
         }
     }
+
+    /// The output's queue takes audio from the demuxer long before it is heard. That audio still plays
+    /// next, so it counts toward the time that must be buffered before a start.
+    @Test
+    func `audio waiting in the output counts as buffered`() async throws {
+        let stream = SyntheticCacheStream(length: 192_000 * 60)
+        stream.hold(at: 192_000 * 43 / 2)
+        let session = try rawAudioSession(stream, options: ["audio-buffer": "1.2", "start": "20"])
+        defer {
+            stream.release()
+            session.close()
+            withExtendedLifetime(stream) {}
+        }
+        try session.command(["loadfile", "heldaudio://audio"])
+
+        // 1.5 s have arrived. The output takes 1.2 s of them and leaves the demuxer 0.3 s.
+        try await eventually("playback starts from what has arrived") {
+            (session.property("time-pos")?.doubleValue ?? 0) > 20.3
+        }
+        #expect(stream.isWaiting)
+    }
+
+    /// After an underrun an output that can't tell when it has enough waits for a full queue, here 2 s.
+    /// What it holds doesn't play before that, so playback can't go on from it either.
+    @Test
+    func `buffering after a stall ends when the output starts again`() async throws {
+        // Delivered at one and a half times the playback speed: a full queue takes over a second.
+        let stream = SyntheticCacheStream(length: 192_000 * 60, deliveryBytesPerSecond: 192_000 * 1.5)
+        stream.hold(at: 192_000 * 4)
+        let session = try rawAudioSession(stream, options: ["audio-buffer": "2"])
+        defer {
+            stream.release()
+            session.close()
+            withExtendedLifetime(stream) {}
+        }
+        try session.command(["loadfile", "heldaudio://audio"])
+        try await eventually("audio runs dry", timeout: .seconds(15)) {
+            session.property("paused-for-cache")?.boolValue == true && (session.property("time-pos")?.doubleValue ?? 0) > 3
+        }
+        #expect(stream.isWaiting)
+        try await Task.sleep(for: .milliseconds(300))
+        let stopped = try #require(session.property("time-pos")?.doubleValue)
+
+        stream.release()
+        try await eventually("buffering ends") { session.property("paused-for-cache")?.boolValue == false }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(try #require(session.property("time-pos")?.doubleValue) > stopped + 0.1)
+    }
+
+    /// Plays 192,000 bytes a second of silence from `heldaudio://`, with a second of buffering before every start.
+    private func rawAudioSession(_ stream: SyntheticCacheStream, options: [String: String]) throws -> NativePlaybackSession {
+        let session = try NativePlaybackSession(options: [
+            "audio": "auto",
+            "cache": "yes",
+            "cache-pause-initial": "yes",
+            "cache-pause-wait": "1",
+            "demuxer": "rawaudio",
+            "demuxer-rawaudio-channels": "stereo",
+            "demuxer-rawaudio-format": "s16le",
+            "demuxer-rawaudio-rate": "48000",
+            "pause": "no",
+        ].merging(options) { _, new in new })
+        try session.registerStream(
+            protocol: "heldaudio",
+            userData: Unmanaged.passUnretained(stream).toOpaque(),
+            open: SyntheticCacheStream.open
+        )
+        return session
+    }
 }
