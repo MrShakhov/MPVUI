@@ -90,7 +90,7 @@ static void frames_across_pauses(void) {
         }
         struct mp_pause_clock queued_with = k.clock;
         int64_t deadline = t + (due_u - unpaused(&k, t));
-        int64_t pts = mp_pause_clock_sample_time(&queued_with, deadline);
+        int64_t pts = mp_pause_clock_sample_time(&queued_with, deadline, false);
         assert(pts == due_u);
     }
     // The clock reaches each sample time when the unpaused time does: at any
@@ -112,14 +112,14 @@ static void seek_while_paused(void) {
     struct mp_pause_clock c = {0};
     mp_pause_clock_set(&c, true, 5000 * MS);
     int64_t seek = 5400 * MS;
-    int64_t pts = mp_pause_clock_sample_time(&c, seek);
+    int64_t pts = mp_pause_clock_sample_time(&c, seek, false);
     assert(pts == mp_pause_clock_time(&c, seek));
     assert(pts == 5000 * MS);
     // mpv's timer restarts from the seek frame: the next is due one frame
     // after it in unpaused time, i.e. one frame after the resume.
     int64_t resume = 9000 * MS;
     mp_pause_clock_set(&c, false, resume);
-    assert(mp_pause_clock_sample_time(&c, resume + FRAME) == pts + FRAME);
+    assert(mp_pause_clock_sample_time(&c, resume + FRAME, false) == pts + FRAME);
 }
 
 // A pause and a seek within one wait of the VO thread: the pause goes first,
@@ -147,9 +147,9 @@ static void scheduled_resume(void) {
     assert(mp_pause_clock_time(&c, 2500 * MS) == 1100 * MS);
     // A frame the core queues at 2 s for 2.6 s (its timer counts from the
     // scheduled start) is shown 200 ms after the paused point.
-    assert(mp_pause_clock_sample_time(&c, 2600 * MS) == 1200 * MS);
+    assert(mp_pause_clock_sample_time(&c, 2600 * MS, false) == 1200 * MS);
     // A redraw due now, before the start, shows the paused point.
-    assert(mp_pause_clock_sample_time(&c, 2000 * MS) == 1000 * MS);
+    assert(mp_pause_clock_sample_time(&c, 2000 * MS, false) == 1000 * MS);
 }
 
 static void pause_before_scheduled_resume(void) {
@@ -173,6 +173,51 @@ static void pause_before_scheduled_resume(void) {
     assert(mp_pause_clock_time(&d, 9000 * MS) == 1100 * MS);
 }
 
+// A start waits, paused, until the frames after it are with the VO. They are given
+// as due so long after the start as if it were the moment of the pause.
+static void frames_before_a_start(void) {
+    struct mp_pause_clock c = {0};
+    mp_pause_clock_set(&c, true, 1000 * MS);
+    mp_pause_clock_set(&c, false, 1300 * MS);
+    mp_pause_clock_set(&c, true, 5000 * MS);
+    int64_t start = 5700 * MS;
+    struct mp_pause_clock started = c;
+    mp_pause_clock_set(&started, false, start);
+    for (int n = 0; n < 10; n++) {
+        int64_t pts = mp_pause_clock_sample_time(&c, c.changed_ns + n * FRAME, true);
+        // One after the other, and each due when the clock gets there.
+        assert(pts == 4700 * MS + n * FRAME);
+        assert(mp_pause_clock_time(&started, start + n * FRAME) == pts);
+    }
+    // The next one, queued after the start, follows them.
+    assert(mp_pause_clock_sample_time(&started, start + 10 * FRAME, false) == 4700 * MS + 10 * FRAME);
+}
+
+// The layer's clock is the pause clock plus the stretch.
+static void seek_opens_a_stretch(void) {
+    int64_t ahead = 1000 * MS, shift = 0;
+    // Old frames wait up to 300 ms past the seek. The new one is due 20 ms after it.
+    int64_t seek = 8000 * MS, last_old = seek + 300 * MS, due = seek + 20 * MS;
+    for (int again = 0; again < 3; again++) {
+        int64_t begin = last_old + FRAME;
+        int64_t next = mp_pause_clock_stretch(shift, due, begin, ahead);
+        // The clock jumps on, past the first new frame and all the old ones.
+        assert(next > shift && seek + next > begin);
+        // The second new frame is still ahead of it.
+        assert(due + FRAME + next > seek + next);
+        // A start given as far ahead as can be takes the clock back by as much:
+        // not to an old frame.
+        assert(due + next - ahead == begin);
+        // The next seek counts from the frames this one left.
+        seek += 500 * MS;
+        due = seek + 20 * MS;
+        last_old = due + 10 * FRAME + next;
+        shift = next;
+    }
+    // Old frames long past: the clock stays, and never goes back.
+    assert(mp_pause_clock_stretch(shift, 90000 * MS, 9000 * MS, ahead) == shift);
+}
+
 int main(void) {
     transitions();
     collapsed_transitions();
@@ -181,6 +226,8 @@ int main(void) {
     pause_before_reset();
     scheduled_resume();
     pause_before_scheduled_resume();
+    frames_before_a_start();
+    seek_opens_a_stretch();
     // The frame queued last is due 41.7 ms after the clock, which stands still: time-pos is
     // that much before it. A VO that shows each frame at its deadline has shown it already.
     int64_t stopped = 5000 * MS, due = stopped + 41708333;
@@ -191,6 +238,6 @@ int main(void) {
     assert(mp_playback_ahead_of_picture(true, stopped - MS, stopped) == 0);
     assert(mp_playback_ahead_of_picture(true, stopped + 1000 * MS, stopped) == 0);
 
-    puts("VO pause clock: transitions, collapsed, frames across pauses, seek while paused, pause before reset and scheduled resume passed");
+    puts("VO pause clock: transitions, collapsed, frames across pauses, seek while paused, pause before reset, scheduled resume, frames before a start and seek stretches passed");
     return 0;
 }

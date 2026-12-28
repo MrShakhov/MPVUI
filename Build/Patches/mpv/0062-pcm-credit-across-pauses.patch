@@ -1,0 +1,60 @@
+Subject: [PATCH] ao_avfoundation: count what played before a pause
+
+The bounded PCM feed may read as much as has been played since the last read. A
+pause turned the feed off and with it dropped what had played since then, so the
+queue got shorter with every pause. It is counted before the feed goes off. The
+time spent paused still adds nothing.
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -1376,6 +1376,20 @@ static void pcm_pause_feeding(struct ao *ao, int64_t delay_ns)
+         pcm_schedule(p, delay_ns);
+ }
+ 
++// On p->queue: playback since the last call may be read ahead again.
++static void pcm_refill_credit(struct priv *p)
++{
++    int64_t now = mp_time_ns();
++    int64_t elapsed = MPCLAMP(now - p->pcm_credit_time_ns, 0,
++                             p->pcm_lookahead_ns);
++    p->pcm_credit_time_ns = now;
++    // Allow 1% device-clock drift. The renderer-lead limit remains exact,
++    // while this independent guard prevents consumption at decode speed.
++    int64_t refill = elapsed + elapsed / 100;
++    p->pcm_credit_ns = MPMIN(p->pcm_lookahead_ns,
++                            p->pcm_credit_ns + refill);
++}
++
+ // Toggle bounded PCM feed on p->queue. start()/stop() already hold queue;
+ // reentrancy check avoids deadlock with timer.
+ static void pcm_set_feeding(struct ao *ao, bool enabled)
+@@ -1383,7 +1397,10 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+     struct priv *p = ao->priv;
+ 
+     void (^block)(void) = ^{
+-        // Pausing cannot accumulate credit for a burst on resume.
++        // What played until a pause can be read ahead again. The pause itself
++        // cannot accumulate credit for a burst on resume.
++        if (p->feed_enabled)
++            pcm_refill_credit(p);
+         p->pcm_credit_time_ns = mp_time_ns();
+         p->pcm_last_progress = p->pcm_last_clock_read = p->pcm_credit_time_ns;
+         p->pcm_unconfirmed_position = 0;
+@@ -1579,15 +1596,7 @@ static int pcm_request_samples(struct ao *ao, int64_t media_time_ns)
+     if (!p->pcm_lookahead_ns)
+         return p->pcm_chunk_samples;
+ 
+-    int64_t now = mp_time_ns();
+-    int64_t elapsed = MPCLAMP(now - p->pcm_credit_time_ns, 0,
+-                             p->pcm_lookahead_ns);
+-    p->pcm_credit_time_ns = now;
+-    // Allow 1% device-clock drift. The renderer-lead limit remains exact,
+-    // while this independent guard prevents consumption at decode speed.
+-    int64_t refill = elapsed + elapsed / 100;
+-    p->pcm_credit_ns = MPMIN(p->pcm_lookahead_ns,
+-                            p->pcm_credit_ns + refill);
++    pcm_refill_credit(p);
+     int64_t lead = MPMAX(0, p->end_time_av - media_time_ns);
+     int64_t available = MPMIN(p->pcm_credit_ns,
+                               MPMAX(0, p->pcm_lookahead_ns - lead));

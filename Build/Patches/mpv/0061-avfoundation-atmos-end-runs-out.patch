@@ -1,0 +1,44 @@
+Subject: [PATCH] ao_avfoundation: let the delay of passthrough run out at its end
+
+AVPlayer's clock stops about 0.1 s before the end of a stream whose length it
+didn't know, and the driver waits 0.25 s before it takes that for the end. The
+picture is timed by the audio that is left, also while it drains, and stood still
+meanwhile. The delay now runs out over that time. A frame that comes after the
+end of the audio goes by the time of the frame before it.
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -1138,6 +1138,12 @@ static bool avp_publish_clock(struct ao *ao)
+     }
+     bool drained = (p->avp_eof && !p->stash_len && p->es_pts - position <= sample_ns) ||
+                    avp_stream_tail_drained(ao, position, rate, clock_valid);
++    if (!drained && p->avp_eof_parked_since) {
++        // The clock stopped short of the end. Frames follow the delay, so it
++        // runs out meanwhile.
++        delay = MPMAX(delay - MPMAX(now - p->avp_eof_parked_since, 0), 0);
++        rate = 1;
++    }
+     // Device underrun permits refill/re-arm start(). Reuse item; EOF/seek
+     // starts new epoch.
+     bool underrun = !p->avp_eof && p->avp_start_deadline < 0 && !delay;
+diff --git a/player/video.c b/player/video.c
+--- a/player/video.c
++++ b/player/video.c
+@@ -598,12 +598,14 @@ static bool check_for_forced_eof(struct MPContext *mpctx)
+ }
+ 
+ // A device clock remains authoritative while queued samples play after
+-// decoder EOF. A drain with no live output must not hold back video.
++// decoder EOF. A drain with no live output must not hold back video, nor does
++// the audio say when a frame after its end is due.
+ static bool has_audio_clock(struct MPContext *mpctx)
+ {
+     return mpctx->audio_status == STATUS_PLAYING ||
+            (mpctx->audio_status == STATUS_DRAINING && mpctx->ao &&
+-            ao_uses_device_clock(mpctx->ao) && ao_is_playing(mpctx->ao));
++            ao_uses_device_clock(mpctx->ao) && ao_is_playing(mpctx->ao) &&
++            mpctx->delay > 0);
+ }
+ 
+ /* Update avsync before a new video frame is displayed. Actually, this can be

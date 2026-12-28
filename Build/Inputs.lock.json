@@ -1517,6 +1517,102 @@
           "sha256": "492f3fb7333abda9c1665a0490183fe43d286e2c096b3ef62eaf06571b0a9483"
         },
         {
+          "id": "0058-avfoundation-layer-asks-for-frames",
+          "path": "Build/Patches/mpv/0058-avfoundation-layer-asks-for-frames.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "5ee9b6bbf6421ff25e31e338fed40172df4026baabddba787b8d2cbecfd8c94d"
+        },
+        {
+          "id": "0059-avfoundation-seek-opens-a-stretch",
+          "path": "Build/Patches/mpv/0059-avfoundation-seek-opens-a-stretch.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "cf89f514dc6a20133dc94df6deb785fc564353a1b489d68e86f36251e5ba82bc"
+        },
+        {
+          "id": "0060-avfoundation-start-at-host-time",
+          "path": "Build/Patches/mpv/0060-avfoundation-start-at-host-time.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "07cbb3386fafa5b460d644c0b73d709b08ad09cead5f6e3e0b03eececfb7bac6"
+        },
+        {
+          "id": "0061-avfoundation-atmos-end-runs-out",
+          "path": "Build/Patches/mpv/0061-avfoundation-atmos-end-runs-out.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "d941380e8b61fe5a0006633d11508ae6203c00644281de53715ce2d1aad70a25"
+        },
+        {
+          "id": "0062-pcm-credit-across-pauses",
+          "path": "Build/Patches/mpv/0062-pcm-credit-across-pauses.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "7b4ff3d59c3396087a69c0f3a30142c0df2483ddf2f3dae11a5cd12cc10a1e44"
+        },
+        {
+          "id": "0063-avfoundation-sound-resumes-where-the-picture-stopped",
+          "path": "Build/Patches/mpv/0063-avfoundation-sound-resumes-where-the-picture-stopped.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "3bd88542aa23841e1530cf00c3f8e23a8c2a6fdfea227d55e4609fe2888c6d50"
+        },
+        {
+          "id": "0064-start-when-the-layer-is-full",
+          "path": "Build/Patches/mpv/0064-start-when-the-layer-is-full.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "fa9a76d249e828d1088920ced6948cee0bc7e0b00ae9c0bb2fef26d2c3cb5d85"
+        },
+        {
+          "id": "0065-cache-level-counts-queued-audio",
+          "path": "Build/Patches/mpv/0065-cache-level-counts-queued-audio.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "98efede5b6d1d176f82c0609e486ebc87c66cb5c033e829132d9ea443d928761"
+        },
+        {
+          "id": "0066-passthrough-only-for-atmos",
+          "path": "Build/Patches/mpv/0066-passthrough-only-for-atmos.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "3e67b83b34c7c0ebd0acec7407e8784a7f2cbde974369fb2c17aa013cdce2f0a"
+        },
+        {
+          "id": "0068-join-audio-at-the-picture",
+          "path": "Build/Patches/mpv/0068-join-audio-at-the-picture.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "afb834a78b6a3b5613666a21ac224ab9b0c1aa85dca83bcac0f4e31e541ec47f"
+        },
+        {
+          "id": "0069-count-the-gap-before-late-audio",
+          "path": "Build/Patches/mpv/0069-count-the-gap-before-late-audio.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "49d477dcedde4d305f1b838d6f674a58447ff2a2e3adade79006736b8da4af07"
+        },
+        {
+          "id": "0070-avfoundation-pcm-position-between-readings",
+          "path": "Build/Patches/mpv/0070-avfoundation-pcm-position-between-readings.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "5a7974b8cff556a59f4ff3b7688ee0c73b257a6e35639a6d39b02ac0a044de20"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

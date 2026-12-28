@@ -1,0 +1,465 @@
+Subject: [PATCH] vo_avfoundation: hand a frame over when the layer has room
+
+The core gave the layer each frame queue-lead-ms before its time: 250, tuned on
+one Apple TV with one display. The layer has a queue of its own and tells when it
+has room, which is Apple's way to feed it (AVQueuedSampleBufferRendering). On
+that Apple TV it stays 194-315 ms ahead by itself and needs 105-150.
+
+With --avfoundation-frame-queue=layer, the default, the core asks the VO whether
+it wants a frame (wants_frame()) instead of comparing times. When both layers are
+full, the VO asks the full one to say when it has room, and wakes the core then.
+One request is under way at a time. A frame can still find the layer full, since
+it is drawn in between. It then waits for room, as before.
+
+A frame goes over at most 1 s before its time. That only matters for a few frames
+a second, and time-pos looks no further ahead either. The buffer pool grows with
+the number of frames the layer took.
+
+The shift of the frame times after repeated drops (0044) isn't applied here. It
+helps when frames come late, and with a full layer they come early.
+
+--avfoundation-frame-queue=lead keeps the queue lead, so that one build can
+compare the two on an Apple TV. One of them goes after that.
+
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -423,6 +423,8 @@ typedef struct MPContext {
+     struct mp_pause_clock pause_clock;
+     // Pause clock time at which the frame of video_pts is shown, or 0.
+     int64_t video_pts_clock_ns;
++    // Pause clock time of the picture that the current frame step starts from.
++    int64_t step_clock_ns;
+     bool playback_active;   // not paused, restarting, loading, unloading
+     bool in_playloop;
+ 
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -227,6 +227,8 @@ void add_step_frame(struct MPContext *mpctx, int dir, bool use_seek)
+     if (!mpctx->vo_chain)
+         return;
+     if (dir > 0 && !use_seek) {
++        if (!mpctx->step_frames)
++            mpctx->step_clock_ns = mp_pause_clock_time(&mpctx->pause_clock, mp_time_ns());
+         mpctx->step_frames += dir;
+         set_pause_state(mpctx, false);
+     } else {
+diff --git a/player/video.c b/player/video.c
+--- a/player/video.c
++++ b/player/video.c
+@@ -1070,6 +1070,33 @@ static void apply_video_crop(struct MPContext *mpctx, struct vo *vo)
+     }
+ }
+ 
++// A frame step ends, and playback pauses, when one more frame is queued. A VO
++// with frames_on_demand often has room for that at once, with the picture still
++// where it was. So the frame waits until the one after that picture is up: the
++// first that the VO still holds, or else this frame itself, due at `pts`.
++// Returns when that is, or 0 without a step, and in *clock the same time on the
++// pause clock.
++static int64_t frame_step_end(struct MPContext *mpctx, int64_t pts, int64_t *clock)
++{
++    if (mpctx->step_frames <= 0 || !mpctx->video_out->frames_on_demand ||
++        mpctx->display_sync_active)
++        return 0;
++
++    int64_t now = mp_time_ns();
++    int64_t to_clock = mp_pause_clock_time(&mpctx->pause_clock, now) - now;
++    int64_t up = pts + to_clock;
++    for (int n = 0; mpctx->video_pts_clock_ns && n < mpctx->num_past_frames; n++) {
++        double before = mpctx->past_frames[0].pts - mpctx->past_frames[n].pts;
++        int64_t at = mpctx->video_pts_clock_ns -
++                     (int64_t)(before / mpctx->video_speed * 1e9);
++        if (at <= mpctx->step_clock_ns)
++            break;
++        up = at;
++    }
++    *clock = up;
++    return MPMAX(up - to_clock, 1);
++}
++
+ void write_video(struct MPContext *mpctx)
+ {
+     struct MPOpts *opts = mpctx->opts;
+@@ -1147,7 +1174,7 @@ void write_video(struct MPContext *mpctx)
+         // has expired.
+         bool has_frame = vo_has_frame(vo); // maybe not configured
+         if (mpctx->video_status == STATUS_DRAINING &&
+-            (vo_is_ready_for_frame(vo, -1) || !has_frame))
++            (vo_is_ready_for_frame(vo, -1, 0) || !has_frame))
+         {
+             mpctx->time_frame -= get_relative_time(mpctx);
+             mp_set_timeout(mpctx, mpctx->time_frame);
+@@ -1239,11 +1266,13 @@ void write_video(struct MPContext *mpctx)
+ 
+     double time_frame = MPMAX(mpctx->time_frame, -1);
+     int64_t pts = mp_time_ns() + (int64_t)(time_frame * 1e9);
++    int64_t step_clock = 0;
++    int64_t step_ns = frame_step_end(mpctx, pts, &step_clock);
+ 
+     // wait until VO wakes us up to get more frames
+     // (NB: in theory, the 1st frame after display sync mode change uses the
+     //      wrong waiting mode)
+-    if (!vo_is_ready_for_frame(vo, mpctx->display_sync_active ? -1 : pts))
++    if (!vo_is_ready_for_frame(vo, mpctx->display_sync_active ? -1 : pts, step_ns))
+         return;
+ 
+     // In encoding mode, wait for the ao to finish initializing.
+@@ -1326,6 +1355,7 @@ void write_video(struct MPContext *mpctx)
+ 
+     if (mpctx->video_status != STATUS_EOF) {
+         if (mpctx->step_frames > 0) {
++            mpctx->step_clock_ns = step_clock;
+             mpctx->step_frames--;
+             if (!mpctx->step_frames) {
+                 set_pause_state(mpctx, true);
+diff --git a/video/out/vo.c b/video/out/vo.c
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -762,6 +762,12 @@ void vo_wakeup(struct vo *vo)
+     mp_mutex_unlock(&in->lock);
+ }
+ 
++// Make the core ask again whether the VO is ready for a frame. Thread-safe.
++void vo_wakeup_core(struct vo *vo)
++{
++    wakeup_core(vo);
++}
++
+ static int64_t get_current_frame_end(struct vo *vo)
+ {
+     struct vo_internal *in = vo->in;
+@@ -837,20 +843,35 @@ void vo_request_wakeup_on_done(struct vo *vo)
+ // callback once the time is right.
+ // If next_pts is negative, disable any timing and draw the frame as fast as
+ // possible.
+-bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts)
++// step_ns is for a VO with frames_on_demand: when the frame that ends a frame
++// step can go, room or not, or 0.
++bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts, int64_t step_ns)
+ {
+     struct vo_internal *in = vo->in;
+     mp_mutex_lock(&in->lock);
+     bool r = vo->config_ok && !in->frame_queued &&
+              (!in->current_frame || in->current_frame->num_vsyncs < 1);
++    // The driver's room is known once it has the frame before.
++    if (vo->frames_on_demand && in->rendering)
++        r = false;
+     if (r && next_pts >= 0) {
+         // Don't show the frame too early - it would basically freeze the
+         // display by disallowing OSD redrawing or VO interaction.
+         // Actually render the frame at earliest the given offset before target
+         // time.
+         next_pts -= in->timing_offset;
++        int64_t due = next_pts;
+         next_pts -= in->flip_queue_offset;
+         int64_t now = mp_time_ns();
++        if (vo->frames_on_demand) {
++            if (step_ns) {
++                next_pts = step_ns;
++            } else if (next_pts <= now && !vo->driver->wants_frame(vo)) {
++                // The driver wakes the core when it has room. A frame whose
++                // time has come goes there anyway, to be shown or dropped.
++                next_pts = due;
++            }
++        }
+         if (next_pts > now)
+             r = false;
+         if (!in->wakeup_pts || next_pts < in->wakeup_pts) {
+@@ -1007,7 +1028,7 @@ static bool render_frame(struct vo *vo)
+             (in->current_frame->num_vsyncs < 1 || !use_vsync);
+         mp_mutex_unlock(&in->lock);
+ 
+-        if (can_queue)
++        if (can_queue && !vo->frames_on_demand)
+             wakeup_core(vo);
+ 
+         stats_time_start(in->stats, "video-draw");
+@@ -1038,6 +1059,8 @@ static bool render_frame(struct vo *vo)
+         mp_mutex_lock(&in->lock);
+         in->dropped_frame = prev_drop_count < vo->in->drop_count;
+         in->rendering = false;
++        if (vo->frames_on_demand)
++            wakeup_core(vo);
+ 
+         update_vsync_timing_after_swap(vo, &vsync);
+     }
+diff --git a/video/out/vo.h b/video/out/vo.h
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -450,6 +450,15 @@ struct vo_driver {
+      */
+     void (*pause_now)(struct vo *vo, const struct mp_pause_clock *c);
+ 
++    /*
++     * Optional, for a VO with frames_on_demand. Called on the core's thread,
++     * under the VO's lock: whether what the VO presents with has room for
++     * another frame. After a "no" the driver calls vo_wakeup_core() as soon as
++     * it has. A display that can't take frames until it is reset has room: the
++     * driver resets it when it gets one.
++     */
++    bool (*wants_frame)(struct vo *vo);
++
+     /*
+      * Return presentation feedback. The implementation should not touch fields
+      * it doesn't support; the info fields are preinitialized to neutral values.
+@@ -503,6 +512,10 @@ struct vo {
+     // Set by the driver in preinit: it presents frames on the pause clock, and
+     // VOCTRL_RESUME honours a clock resuming later than now (vo_set_paused_at()).
+     bool scheduled_resume;
++    // Set by the driver in preinit: frames are handed over whenever
++    // vo_driver.wants_frame has room for one, and vo_set_queue_params() only
++    // limits how early that can be.
++    bool frames_on_demand;
+     struct mp_log *log; // Using e.g. "[vo/vdpau]" as prefix
+     void *priv;
+     struct mpv_global *global;
+@@ -570,7 +583,7 @@ int vo_reconfig2(struct vo *vo, struct mp_image *img);
+ 
+ int vo_control(struct vo *vo, int request, void *data);
+ void vo_control_async(struct vo *vo, int request, void *data);
+-bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts);
++bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts, int64_t step_ns);
+ bool vo_is_visible(struct vo *vo);
+ void vo_queue_frame(struct vo *vo, struct vo_frame *frame);
+ void vo_wait_frame(struct vo *vo);
+@@ -604,6 +617,7 @@ struct mp_image *vo_get_image(struct vo *vo, int imgfmt, int w, int h,
+                               int stride_align, int flags);
+ 
+ void vo_wakeup(struct vo *vo);
++void vo_wakeup_core(struct vo *vo);
+ void vo_wait_default(struct vo *vo, int64_t until_time);
+ 
+ struct mp_keymap {
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -76,6 +76,17 @@
+     AVF_PRESENTATION_HOST = 1,
+ };
+ 
++// What decides how early the layer gets its frames.
++enum avf_frame_queue {
++    AVF_FRAME_QUEUE_LEAD = 0,   // queue-lead-ms before each frame's time
++    AVF_FRAME_QUEUE_LAYER = 1,  // the layer: whenever it has room
++};
++
++// The layer's own queue is shorter: up to 0.42 s at 24 fps on an Apple TV. This
++// is for a few frames a second, of which it would take many seconds. time-pos
++// doesn't look further ahead either (mp_playback_ahead_of_picture()).
++#define AVF_FRAMES_AHEAD_MAX_NS MP_TIME_S_TO_NS(1)
++
+ struct avfoundation_opts {
+     int native_dovi_profile7;
+     bool composite_osd;
+@@ -83,6 +94,7 @@
+     bool pip_active;
+     int64_t osd_layer;
+     int osd_display_width, osd_display_height;
++    int frame_queue;
+     int queue_lead_ms;
+     int presentation;
+     int osd_max_height;
+@@ -239,6 +251,11 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
+     // timebase under queued samples.
+     bool presentation_host;
+ 
++    // wants_frame() has asked the layer to say when it has room. Its answer
++    // comes on room_queue.
++    atomic_bool room_requested;
++    dispatch_queue_t room_queue;
++
+     struct mp_image *next_image;
+     double next_pts;
+     CMTimebaseRef timebase;
+@@ -365,6 +382,7 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
+         CMSampleBufferRef buf;
+     } queued[64];
+     int num_queued;
++    int most_queued; // so far
+     // The pause clock seq of the last pause the core thread applied at once
+     // (pause_now): the VO thread doesn't run the timebase on for an older
+     // resume it gets to later.
+@@ -638,6 +656,7 @@ static void queued_add(struct priv *p, int64_t sample_pts_ns, double pts,
+         .pts = pts,
+         .buf = (CMSampleBufferRef)CFRetain(buf),
+     };
++    p->most_queued = MPMAX(p->most_queued, p->num_queued);
+ }
+ 
+ // Whether samples wait in the layer for a time after `t`.
+@@ -931,6 +950,42 @@ static bool display_layer_needs_recovery(AVSampleBufferDisplayLayer *displayLaye
+            sample_buffer_renderer_requires_flush(displayLayer);
+ }
+ 
++static bool layer_full(AVSampleBufferDisplayLayer *layer)
++{
++    return layer && !sample_buffer_renderer_is_ready(layer) &&
++           !display_layer_needs_recovery(layer);
++}
++
++// On room_queue. AVFoundation calls this again and again while there is room, so
++// it ends the request, and the core's next question makes a new one if need be.
++static void layer_has_room(struct vo *vo, id<AVQueuedSampleBufferRendering> renderer)
++{
++    struct priv *p = vo->priv;
++    [renderer stopRequestingMediaData];
++    atomic_store(&p->room_requested, false);
++    vo_wakeup_core(vo);
++}
++
++// On the core's thread. The subtitles' layer counts too: a frame's subtitles go
++// along with it, and would be left out if that one had no room.
++static bool wants_frame(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    @autoreleasepool {
++        AVSampleBufferDisplayLayer *full = layer_full(p->displayLayer) ? p->displayLayer
++                                         : layer_full(p->osdLayer) ? p->osdLayer : nil;
++        if (!full)
++            return true;
++        if (!atomic_exchange(&p->room_requested, true)) {
++            id<AVQueuedSampleBufferRendering> renderer = active_sample_buffer_renderer(full);
++            [renderer requestMediaDataWhenReadyOnQueue:p->room_queue usingBlock:^{
++                layer_has_room(vo, renderer);
++            }];
++        }
++    }
++    return false;
++}
++
+ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+ {
+     struct priv *p = vo->priv;
+@@ -1216,6 +1271,14 @@ static void avfoundation_opts_wakeup(void *ctx)
+     vo_wakeup(ctx);
+ }
+ 
++// How long before its time the core can hand over a frame.
++static int64_t frames_ahead_ns(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    return vo->frames_on_demand ? AVF_FRAMES_AHEAD_MAX_NS
++                                : MP_TIME_MS_TO_NS(p->opts->queue_lead_ms);
++}
++
+ static void update_avfoundation_options(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+@@ -1237,7 +1300,7 @@ static void update_avfoundation_options(struct vo *vo)
+         return;
+ 
+     if (old_queue_lead_ms != p->opts->queue_lead_ms)
+-        vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1);
++        vo_set_queue_params(vo, frames_ahead_ns(vo), 1);
+ 
+     bool composite_changed =
+         old_composite_osd != p->opts->composite_osd ||
+@@ -1328,7 +1391,8 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+     }
+ 
+     // Not-ready before deadline means backpressure. queue-lead-ms and high
+-    // playback rates can fill renderer early. Wait until near deadline to
++    // playback rates can fill renderer early, and with frame-queue=layer it can
++    // fill up between the core's question and this. Wait until near deadline to
+     // match drain rate (#1484).
+     int64_t start = mp_time_ns();
+     // Paused equal-PTS replacement displays immediately; ignore old deadline.
+@@ -1443,6 +1507,13 @@ static void report_presentation_diagnostics(struct vo *vo)
+ // Keep allocation lazy and bounded even with extreme frame rates or queue leads.
+ enum { AVF_POOL_MAX_BUFFERS = 32 };
+ 
++// With frame-queue=layer that queue is as long as the layer makes it.
++static int avf_layer_pool_limit(int most_queued, bool presentation_host)
++{
++    return MPCLAMP(most_queued + 3, 7, AVF_POOL_MAX_BUFFERS - 1) +
++           (presentation_host ? 1 : 0);
++}
++
+ static int avf_presentation_pool_limit(int queue_lead_ms, int64_t frame_duration_ns,
+                                       bool presentation_host)
+ {
+@@ -1506,9 +1577,11 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
+ {
+     struct priv *p = vo->priv;
+     bool allow_reserve = replaces_paused_picture(p);
+-    int limit = avf_presentation_pool_limit(p->opts->queue_lead_ms,
+-        p->pool_frame_duration_ns,
+-        p->presentation_host || p->next_queued_before_pause);
++    bool behind_queue = p->presentation_host || p->next_queued_before_pause;
++    int limit = vo->frames_on_demand
++        ? avf_layer_pool_limit(p->most_queued, behind_queue)
++        : avf_presentation_pool_limit(p->opts->queue_lead_ms,
++              p->pool_frame_duration_ns, behind_queue);
+     CVReturn status = avf_pool_get_buffer_with_limit(pool, limit, out);
+     if (status == kCVReturnWouldExceedAllocationThreshold && allow_reserve)
+         status = avf_pool_get_reserve_buffer(pool, reserve_pool, out);
+@@ -3606,7 +3679,9 @@ static int preinit(struct vo *vo)
+     // delegate may read it on main queue.
+     p->displayLayer.controlTimebase = p->timebase;
+     p->osdLayer.controlTimebase = p->timebase;
+-    vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1);
++    vo->frames_on_demand = p->opts->frame_queue == AVF_FRAME_QUEUE_LAYER;
++    p->room_queue = dispatch_queue_create("mpv.vo_avfoundation.room", DISPATCH_QUEUE_SERIAL);
++    vo_set_queue_params(vo, frames_ahead_ns(vo), 1);
+     update_avfoundation_geometry(vo);
+     vo->hwdec_devs = hwdec_devices_create();
+     p->hwctx = (struct mp_hwdec_ctx){
+@@ -4272,7 +4347,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     }
+ #if TARGET_OS_TV
+     if (@available(tvOS 17.4, *)) {
+-        if (!continuous) {
++        // A layer that is kept full has every frame well before it needs it, so
++        // a drop there says nothing about the frames' times.
++        if (!continuous || vo->frames_on_demand) {
+             [p->feedback release];
+             p->feedback = nil;
+         } else {
+@@ -4374,6 +4451,13 @@ static void uninit(struct vo *vo)
+ 
+     report_osd_perf(vo);
+ 
++    // The core has stopped asking. An answer that is under way is waited for.
++    [active_sample_buffer_renderer(p->displayLayer) stopRequestingMediaData];
++    [active_sample_buffer_renderer(p->osdLayer) stopRequestingMediaData];
++    dispatch_sync(p->room_queue, ^{});
++    dispatch_release(p->room_queue);
++    p->room_queue = NULL;
++
+     mp_image_unrefp(&p->next_image);
+     p->reset_flush_pending = false;
+     queued_clear(p);
+@@ -4562,6 +4646,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     {"osd-layer", OPT_INT64(osd_layer)},
+     {"osd-display-width", OPT_INT(osd_display_width), M_RANGE(0, 16384)},
+     {"osd-display-height", OPT_INT(osd_display_height), M_RANGE(0, 16384)},
++    // Read when the output opens.
++    {"frame-queue", OPT_CHOICE(frame_queue,
++        {"lead", AVF_FRAME_QUEUE_LEAD},
++        {"layer", AVF_FRAME_QUEUE_LAYER})},
++    // For frame-queue=lead only.
+     {"queue-lead-ms", OPT_INT(queue_lead_ms), M_RANGE(0, 1000)},
+     {"presentation", OPT_CHOICE(presentation,
+         {"media", AVF_PRESENTATION_MEDIA},
+@@ -4589,7 +4678,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         // 24 Hz, and about 20 ms go by on the way to the layer. On that one
+         // over HDMI AVAudioSession.outputLatency tells the latency, but whether
+         // it does on other displays, or with Bluetooth or AirPlay, isn't known.
+-        // A layer fed for as long as it takes frames wouldn't need the number.
++        // A layer that is fed for as long as it takes frames has them that early
++        // without the number, whatever the display. The lead is still here to be
++        // compared with that on an Apple TV, and one of the two goes then.
++        .frame_queue = AVF_FRAME_QUEUE_LAYER,
+         .queue_lead_ms = 250,
+         .subtitle_luminance = 203,
+         // tvOS has no PiP. Use host timebase to avoid accumulated drift
+@@ -4609,6 +4701,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     .draw_frame = draw_frame,
+     .flip_page = flip_page,
+     .pause_now = pause_now,
++    .wants_frame = wants_frame,
+     .reconfig = reconfig,
+     .uninit = uninit,
+     .priv_size = sizeof(struct priv),

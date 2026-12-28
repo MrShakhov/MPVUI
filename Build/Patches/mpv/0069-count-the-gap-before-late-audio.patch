@@ -1,0 +1,94 @@
+Subject: [PATCH] player: count the gap before audio that begins later
+
+Audio that begins after the first frame is started along with the picture, that
+much later. The output's delay holds the gap, but the time the core keeps between
+picture and audio did not. The second frame came late by the gap, and the picture
+then ran up to 10 % fast to catch up. On an Apple TV a gap of 160 ms cost four
+frames at an episode's start.
+
+Take that time from the timestamps at such a start, as an audio track that joins a
+running picture does. An output that can't start at a host time is started again
+when the picture gets to the audio, and by then the gap is over.
+
+A pause before the audio is due lost the rest of the gap: the audio came at once
+with the resume and the picture skipped there. Note when the audio is due, and
+wait for what is left of it at the next start.
+
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -270,6 +270,7 @@ static void ao_chain_reset_state(struct ao_chain *ao_c)
+     ao_c->underrun = false;
+     ao_c->delaying_audio_start = false;
+     ao_c->start_lag = 0;
++    ao_c->start_due_ns = 0;
+     ao_c->start_held = false;
+ }
+ 
+@@ -1227,8 +1228,11 @@ void audio_start_ao(struct MPContext *mpctx)
+ 
+ start:
+     MP_VERBOSE(mpctx, "starting audio playback\n");
+-    if (joins && apts != MP_NOPTS_VALUE) {
+-        // The delay isn't kept up to date while frames are shown without audio.
++    if ((joins || ao_c->start_lag > 0 || ao_c->start_held) &&
++        apts != MP_NOPTS_VALUE)
++    {
++        // The delay isn't kept up to date while frames are shown without audio,
++        // and it lacks the gap before audio that begins after the picture.
+         // The next frame has been subtracted from it already.
+         double vpts = mpctx->num_next_frames ? mpctx->next_frames[0]->pts
+                                              : mpctx->video_pts;
+diff --git a/player/audio_start_lag.h b/player/audio_start_lag.h
+--- a/player/audio_start_lag.h
++++ b/player/audio_start_lag.h
+@@ -77,4 +77,13 @@ static inline int64_t mp_audio_start_at(int64_t video_at_ns, int64_t now,
+     return base + (int64_t)llround(lag * 1e9);
+ }
+ 
++// What is left of the lag at a pause, for an output due at `due_ns` and a video
++// that starts, or started, at `video_at_ns` (0: at once).
++static inline double mp_audio_start_rest(int64_t due_ns, int64_t video_at_ns,
++                                         int64_t now)
++{
++    int64_t base = video_at_ns > now ? video_at_ns : now;
++    return due_ns > base ? (due_ns - base) / 1e9 : 0;
++}
++
+ #endif
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -205,6 +205,8 @@ struct ao_chain {
+     // Seconds the started (paused) output waits after the video at the next
+     // unpause (player/audio_start_lag.h), or 0.
+     double start_lag;
++    // When (mp_time_ns()) the unpause scheduled it to start, or 0.
++    int64_t start_due_ns;
+     // The output was started early and stays paused through an unpause that
+     // couldn't schedule its lag (MP_AUDIO_LAG_HELD): audio_start_ao() unpauses
+     // it.
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -264,6 +264,12 @@ static void apply_pause_state(struct MPContext *mpctx)
+             int64_t ao_at = start_at;
+             bool held = false;
+             struct ao_chain *ao_c = mpctx->ao_chain;
++            if (internal_paused && ao_c && ao_c->start_due_ns) {
++                // Paused before its time: the next unpause waits for the rest.
++                ao_c->start_lag = mp_audio_start_rest(ao_c->start_due_ns,
++                                            mpctx->time_frame_start_ns, now);
++                ao_c->start_due_ns = 0;
++            }
+             if (!internal_paused && ao_c && (ao_c->start_lag > 0 || ao_c->start_held)) {
+                 // audio_start_ao() started the output before its time: it starts
+                 // this long after the video.
+@@ -272,6 +278,7 @@ static void apply_pause_state(struct MPContext *mpctx)
+                                          start_at || ao_can_start_at_host_time(mpctx->ao));
+                 if (how == MP_AUDIO_LAG_SCHEDULED) {
+                     ao_at = mp_audio_start_at(start_at, now, ao_c->start_lag);
++                    ao_c->start_due_ns = ao_at;
+                 } else if (how == MP_AUDIO_LAG_HELD) {
+                     if (!ao_c->start_held) {
+                         MP_VERBOSE(mpctx, "audio starts %.1f ms after video, and the "
