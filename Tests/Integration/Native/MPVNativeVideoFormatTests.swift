@@ -606,8 +606,8 @@ private final class NativeFormatFixture {
         }
 
         #if os(tvOS)
-        // Host time keeps advancing while the displayed frame is held.
-        return CMTimebaseGetRate(clock) == 1
+        // The clock runs on host time, so its value isn't the media position.
+        return CMTimebaseGetRate(clock) == 0
         #else
         return CMTimebaseGetRate(clock) == 0 && abs(CMTimebaseGetTime(clock).seconds - position) < 0.15
         #endif
