@@ -358,6 +358,27 @@ struct MPVSubtitleSwitchingTests {
         }
     }
 
+    /// The line and the picture began before 18 s. The file doesn't say yet what the seek missed.
+    @Test(arguments: ["1", "4"])
+    func `a line shows when the track changes before the seek returned`(sid: String) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long.mkv"))
+        let session = try await cachingSession(stream, options: ["cache-secs": "5", "start": "30"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        stream.arm()
+        try session.command(["seek", "18.5", "absolute+exact"])
+        try await eventually("the seek waits") { stream.isBlocked }
+        try session.command(["set", "sid", sid])
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(stream.isBlocked)
+        stream.resume()
+        try await eventually("the line shows") {
+            try sid == "4" ? showsPicture(session) : text(session).contains("talk 17")
+        }
+    }
+
     /// The index says that no line of the track began before 25 s and is still on screen.
     @Test
     func `a seek without subtitles that missed none needs nothing read again`() async throws {
@@ -429,6 +450,34 @@ struct MPVSubtitleSwitchingTests {
         stream.resume()
         try session.command(["set", "sid", "2"])
         try await eventually("the line shows") { text(session).contains("long line") }
+    }
+
+    /// The later part was read again from 29 s on, so it lost the line from 22 to 24 s.
+    @Test(arguments: [true, false])
+    func `a line that the later part lost shows after they were joined`(staysSelected: Bool) async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long.mkv"))
+        let session = try await cachingSession(stream, options: ["start": "20.5"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try session.command(["seek", "40", "absolute+exact"])
+        stream.arm()
+        try session.command(["set", "sid", "2"])
+        try await eventually("the file is read again") { stream.isBlocked }
+        stream.resume()
+        try await eventually("the file has been read again") {
+            let state = session.property("demuxer-cache-state")?.mapValue
+            return state?["debug-seeking"] == nil && state?["idle"]?.boolValue == true
+        }
+        if !staysSelected {
+            try session.command(["set", "sid", "no"])
+        }
+        #expect(try await cachedParts(session, from: [10]) == 1)
+        try session.command(["seek", "23", "absolute+exact"])
+        try session.command(["set", "sid", "no"])
+        try session.command(["set", "sid", "2"])
+        try await eventually("the short line shows") { text(session).contains("short line") }
     }
 
     /// The lines that were cached before it were dropped. They are over.
