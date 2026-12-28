@@ -3,13 +3,13 @@
   "dependencies" : [
 
   ],
-  "nativeInputFingerprint" : "b3a562e28748f8f413784a2c12ff1f3dbe22525c0d58d7b083fe157f1af1e278",
+  "nativeInputFingerprint" : "0a29cd8b19ec18988a5b7a5301e3be6ab8ea53fbca9ccc3ea554f0f51ff00163",
   "products" : [
     {
       "archive" : "Libmpv.xcframework.zip",
       "framework" : "Libmpv",
       "module" : "Libmpv",
-      "sha256" : "b4a7e4a5aa956b1cd604cdb5faec9141ec6b6698f8a88f45949d012a89f4f6f7",
+      "sha256" : "3373a5f4bb618ecd068ca420223129ef64e114e47038dae889d137dd02ad1654",
       "slices" : [
         {
           "architectures" : [
@@ -105,8 +105,8 @@
         }
       ],
       "target" : "Libmpv-GPL",
-      "url" : "https://github.com/MrShakhov/MPVUI/releases/download/0.11.0-swiftfin.3/Libmpv.xcframework.zip"
+      "url" : "https://github.com/MrShakhov/MPVUI/releases/download/0.11.0-swiftfin.4/Libmpv.xcframework.zip"
     }
   ],
-  "releaseID" : "0.11.0-swiftfin.3"
+  "releaseID" : "0.11.0-swiftfin.4"
 }

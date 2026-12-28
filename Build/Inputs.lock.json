@@ -1545,12 +1545,20 @@
           "sha256": "7766c7bacbf8e2ff8d24b1425540ebd6c48ed86db7987fae2d686ecaf4217f03"
         },
         {
+          "id": "0063-count-the-gap-before-late-audio",
+          "path": "Build/Patches/mpv/0063-count-the-gap-before-late-audio.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "b4c573719a6b0685ae15081dad4ec1795871fe3381fd9ffb96f6a5a6bac3117f"
+        },
+        {
           "id": "0064-cache-other-subtitles",
           "path": "Build/Patches/mpv/0064-cache-other-subtitles.patch",
           "platforms": [
             "apple"
           ],
-          "sha256": "eca2f051de208bbcc23b90c7f567da45c9200fe62e67d17d8773d329ed1a58d2"
+          "sha256": "b32f8d1901af91785e17156f3eb0d0c2c80effe87efa5c0f52b63e5a81f4abff"
         },
         {
           "id": "0068-join-other-audio-tracks",
@@ -1558,7 +1566,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "91cdad6efce3a114d2f141bedac5a6cf1739041c2566a13e2f6cbc0930b8ed9a"
+          "sha256": "0c3068996bf73bbad3ebc35de2e4d1ee4282197680c218b7ad18275dcacc0d05"
         },
         {
           "id": "0069-ask-for-unread-subtitles",
@@ -1566,7 +1574,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "3f491b60fd92a6cca88acb7c9b33a4674c37efa78bf9754466a41fc754fb6d7e"
+          "sha256": "23a060f0a827acb31cfb27080589ed1b49b081f547fd0e229ef5dfbb37308070"
         },
         {
           "id": "0012-display-untimed-bitmap-subtitles",

@@ -24,7 +24,7 @@ that out when deciding to draw a paused picture again.
 
 --
 diff --git a/player/core.h b/player/core.h
-index 4abd23c..eb32a05 100644
+index 659fe6a..db16ec3 100644
 --- a/player/core.h
 +++ b/player/core.h
 @@ -134,8 +134,6 @@ struct track {
@@ -36,7 +36,7 @@ index 4abd23c..eb32a05 100644
      struct demuxer *demuxer;
      // Invariant: !stream || stream->demuxer == demuxer
      struct sh_stream *stream;
-@@ -688,6 +686,7 @@ void reinit_sub_all(struct MPContext *mpctx);
+@@ -690,6 +688,7 @@ void reinit_sub_all(struct MPContext *mpctx);
  void uninit_sub(struct MPContext *mpctx, struct track *track);
  void uninit_sub_all(struct MPContext *mpctx);
  void update_osd_msg(struct MPContext *mpctx);
@@ -45,10 +45,10 @@ index 4abd23c..eb32a05 100644
  
  // video.c
 diff --git a/player/playloop.c b/player/playloop.c
-index d761dae..a108aff 100644
+index 577f26b..303edeb 100644
 --- a/player/playloop.c
 +++ b/player/playloop.c
-@@ -971,21 +971,14 @@ int get_cache_buffering_percentage(struct MPContext *mpctx)
+@@ -978,21 +978,14 @@ int get_cache_buffering_percentage(struct MPContext *mpctx)
  
  static void handle_update_subtitles(struct MPContext *mpctx)
  {
