@@ -1,0 +1,320 @@
+Subject: [PATCH] player: a pause stops at once and reports the clock
+
+A VO that presents ahead (scheduled_resume) has a queue lead of frames when a
+pause comes. Sound and picture stop at the press, and those frames stay queued
+for the resume.
+
+- The VO learns of a pause and a resume before the AO, and with the core's time.
+  AVFoundation takes about 30 ms to stop, up to 130 ms, and the picture ran on
+  meanwhile: that far ahead of the sound at the resume. At a resume, what the
+  AO takes would leave the display less time for the frames that wait.
+- With such a VO time-pos no longer runs ahead of the picture by the frames
+  queued: it reads the pause clock. A pause updates it once more, so it says
+  where the clock stopped. Coordinated playback computes the next start from
+  that. Other VOs show every queued frame at its deadline, paused or not, so
+  time-pos stays the last frame queued: after a frame step, the stepped frame.
+- A step by seeking starts from the frame on screen. The clock can stand inside
+  it: a step back then showed the same frame again, and one forward went a frame
+  too far.
+- vo_avfoundation, media mode: the timebase stops and starts at the core's own
+  pause and resume times, as in host mode. It used to stop when the VO thread
+  got to it, and to start with the next frame, by when frames that waited in
+  the layer were due.
+  A pause also ends the VO thread's wait for room in the layer in both modes.
+  The media timebase ran on for up to a frame meanwhile.
+
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -419,6 +419,10 @@ typedef struct MPContext {
+     bool last_chapter_flag;
+ 
+     bool paused;            // internal pause state
++    // Pauses and (scheduled) resumes, as the VO counts them.
++    struct mp_pause_clock pause_clock;
++    // Pause clock time at which the frame of video_pts is shown, or 0.
++    int64_t video_pts_clock_ns;
+     bool playback_active;   // not paused, restarting, loading, unloading
+     bool in_playloop;
+ 
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -160,6 +160,8 @@ bool get_internal_paused(struct MPContext *mpctx)
+ }
+ 
+ // The value passed here is the new value for mpctx->opts->pause
++static void handle_playback_time(struct MPContext *mpctx);
++
+ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+ {
+     struct MPOpts *opts = mpctx->opts;
+@@ -170,13 +172,21 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+     if (internal_paused != mpctx->paused) {
+         mpctx->paused = internal_paused;
+ 
++        int64_t now = mp_time_ns();
++        mp_pause_clock_set(&mpctx->pause_clock, internal_paused, now);
++        // Before the audio: it takes 30 ms and more to stop, and what its start
++        // takes would come out of the notice that waiting frames get.
++        if (mpctx->video_out)
++            vo_set_paused_at(mpctx->video_out, internal_paused, now);
++
+         if (mpctx->ao) {
+             bool eof = mpctx->audio_status == STATUS_EOF;
+             ao_set_paused(mpctx->ao, internal_paused, eof);
+         }
+ 
+-        if (mpctx->video_out)
+-            vo_set_paused(mpctx->video_out, internal_paused);
++        // The last update came with the last frame queued.
++        if (internal_paused)
++            handle_playback_time(mpctx);
+ 
+         mpctx->osd_function = 0;
+         mpctx->osd_force_update = true;
+@@ -279,10 +289,21 @@ void reset_playback_state(struct MPContext *mpctx)
+ static double calculate_framestep_pts(MPContext *mpctx, double current_time,
+                                       int step_frames)
+ {
+-    // Crude guess at the pts. Use current_time if step_frames is -1.
++    // Steps count from the start of the frame on screen. A pause can stop the
++    // clock inside it, with later ones waiting.
++    for (int n = 0; n < mpctx->num_past_frames; n++) {
++        double pts = mpctx->past_frames[n].pts * mpctx->play_dir;
++        if ((current_time - pts) * mpctx->play_dir > -1e-6) {
++            current_time = pts;
++            break;
++        }
++    }
++    // The frame before this time gets shown (hrseek_backstep).
++    if (step_frames == -1)
++        return current_time;
++    // Crude guess at the pts.
+     int previous_frame = mpctx->num_past_frames - 1;
+-    int offset = step_frames == -1 ? 0 : step_frames;
+-    double pts = mpctx->past_frames[previous_frame].approx_duration * offset;
++    double pts = mpctx->past_frames[previous_frame].approx_duration * step_frames;
+     return current_time + pts;
+ }
+ 
+@@ -1137,6 +1158,13 @@ static void handle_playback_time(struct MPContext *mpctx)
+         mpctx->video_status < STATUS_EOF)
+     {
+         mpctx->playback_pts = mpctx->video_pts;
++        if (mpctx->playback_pts != MP_NOPTS_VALUE) {
++            int64_t ahead = mp_playback_ahead_of_picture(
++                mpctx->video_out && mpctx->video_out->scheduled_resume,
++                mpctx->video_pts_clock_ns,
++                mp_pause_clock_time(&mpctx->pause_clock, mp_time_ns()));
++            mpctx->playback_pts -= ahead / 1e9 * mpctx->video_speed;
++        }
+     } else if (mpctx->audio_status >= STATUS_PLAYING &&
+                mpctx->audio_status < STATUS_EOF)
+     {
+diff --git a/player/video.c b/player/video.c
+--- a/player/video.c
++++ b/player/video.c
+@@ -113,6 +113,7 @@ void reset_video_state(struct MPContext *mpctx)
+     mpctx->delay = 0;
+     mpctx->time_frame = 0;
+     mpctx->video_pts = MP_NOPTS_VALUE;
++    mpctx->video_pts_clock_ns = 0;
+     mpctx->last_frame_duration = 0;
+     mpctx->num_past_frames = 0;
+     mpctx->total_avsync_change = 0;
+@@ -1284,6 +1285,8 @@ void write_video(struct MPContext *mpctx)
+     }
+ 
+     mpctx->video_pts = mpctx->next_frames[0]->pts;
++    mpctx->video_pts_clock_ns = frame->display_synced || pts <= 0 ? 0 :
++        mp_pause_clock_sample_time(&mpctx->pause_clock, pts);
+     mpctx->last_frame_duration =
+         mpctx->next_frames[0]->pkt_duration / mpctx->video_speed;
+ 
+diff --git a/video/out/vo.c b/video/out/vo.c
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -1251,17 +1251,15 @@ void vo_set_paused(struct vo *vo, bool paused)
+     vo_set_paused_at(vo, paused, 0);
+ }
+ 
+-// resume_at_ns: a later mp_time_ns() at which an unpause takes effect, for a
+-// VO with scheduled_resume; 0 for now.
+-void vo_set_paused_at(struct vo *vo, bool paused, int64_t resume_at_ns)
++// at_ns: the mp_time_ns() at which it takes effect, or 0 for now. Later than
++// now only for an unpause of a VO with scheduled_resume.
++void vo_set_paused_at(struct vo *vo, bool paused, int64_t at_ns)
+ {
+     struct vo_internal *in = vo->in;
+     mp_mutex_lock(&in->lock);
+     if (in->paused != paused) {
+         in->paused = paused;
+-        int64_t now = mp_time_ns();
+-        mp_pause_clock_set(&in->pause_clock, paused,
+-                           !paused && resume_at_ns > now ? resume_at_ns : now);
++        mp_pause_clock_set(&in->pause_clock, paused, at_ns ? at_ns : mp_time_ns());
+         if (paused && vo->driver->pause_now)
+             vo->driver->pause_now(vo, &in->pause_clock);
+         if (in->paused && in->dropped_frame) {
+diff --git a/video/out/vo.h b/video/out/vo.h
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -582,7 +582,7 @@ bool vo_want_redraw(struct vo *vo);
+ void vo_seek_reset(struct vo *vo);
+ void vo_destroy(struct vo *vo);
+ void vo_set_paused(struct vo *vo, bool paused);
+-void vo_set_paused_at(struct vo *vo, bool paused, int64_t resume_at_ns);
++void vo_set_paused_at(struct vo *vo, bool paused, int64_t at_ns);
+ int64_t vo_get_drop_count(struct vo *vo);
+ void vo_increment_drop_count(struct vo *vo, int64_t n);
+ int64_t vo_get_delayed_count(struct vo *vo);
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -343,9 +343,10 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
+     // correction.
+     double timebase_applied_rate;
+     int64_t last_rate_update_ns;
+-    // Host mode: the layer's clock, and the sample time of the frame being
+-    // drawn in that clock.
+-    struct mp_pause_clock host_clock; // last applied to the timebase
++    // The pause clock last applied to the timebase, which in host mode is that
++    // clock.
++    struct mp_pause_clock host_clock;
++    // Host mode: the sample time of the frame being drawn in that clock.
+     int64_t next_sample_pts_ns;
+     // Paused redraw or first frame after a flush, shown at the paused time.
+     bool host_replace_paused;
+@@ -747,53 +748,63 @@ static void update_media_timebase_for_frame(struct vo *vo)
+     p->last_media_pts_valid = true;
+ }
+ 
+-static void set_media_timebase_paused(struct vo *vo, bool paused)
++// Media mode: the timebase stops and starts when the core does. The VO thread
++// gets to it later, and samples that wait in the layer can be due before the
++// next frame anchors the timebase.
++static void set_media_timebase_paused(struct vo *vo, const struct mp_pause_clock *c)
+ {
+     struct priv *p = vo->priv;
+     if (!p->timebase)
+         return;
+-    p->playback_paused = paused;
+-
+-    if (paused) {
+-        CMTime media_time = CMTimebaseGetTime(p->timebase);
+-        if (!CMTIME_IS_NUMERIC(media_time)) {
+-            media_time = cm_time_from_ns(current_media_time_ns(p));
+-        }
+-        CMTime source_time = source_time_for_mp_time(p, mp_time_ns());
+-        OSStatus err = CMTimebaseSetRateAndAnchorTime(
+-            p->timebase, 0.0, media_time, source_time);
+-        if (err != noErr)
+-            MP_WARN(vo, "Failed to pause AVFoundation media timebase: %d\n", (int)err);
+-        p->timebase_applied_rate = 0.0;
+-        p->timebase_paused = true;
+-        return;
++    int64_t now = mp_time_ns();
++    int64_t stopped = c->paused ? c->changed_ns : now;
++    if (!p->host_clock.paused) // not before the last start, which can be ahead
++        stopped = MPMAX(stopped, p->host_clock.changed_ns);
++    p->host_clock = *c;
++    p->playback_paused = c->paused;
++
++    CMTime media_time = CMTimebaseGetTime(p->timebase);
++    if (!CMTIME_IS_NUMERIC(media_time))
++        media_time = cm_time_from_ns(current_media_time_ns(p));
++    media_time = CMTimeAdd(media_time, cm_time_from_ns((stopped - now) *
++                                                       CMTimebaseGetRate(p->timebase)));
++    double rate = c->paused ? 0.0 : p->timebase_rate;
++    OSStatus err = CMTimebaseSetRateAndAnchorTime(
++        p->timebase, rate, media_time,
++        source_time_for_mp_time(p, c->changed_ns));
++    if (err != noErr) {
++        MP_WARN(vo, "Failed to %s AVFoundation media timebase: %d\n",
++                c->paused ? "pause" : "resume", (int)err);
+     }
+-
+-    p->timebase_paused = false;
+-    p->timebase_anchor_valid = false;
++    p->timebase_applied_rate = rate;
++    p->timebase_paused = c->paused;
++    if (!c->paused)
++        p->timebase_anchor_valid = false;
+ }
+ 
+-// Host mode, on the core thread: stops the timebase the moment the core
+-// pauses, at the core's pause time. The VO thread can be a frame's wait away
+-// from VOCTRL_PAUSE, and the layer shows the frames due meanwhile (16-71 ms
+-// past the stop on an Apple TV). Only the timebase (thread-safe) and atomics.
++// On the core thread, the moment the core pauses: ends a wait of the VO thread
++// for room in the layer, which can be a frame long, so VOCTRL_PAUSE comes soon.
++// Host mode also stops the timebase here, at the core's pause time: the layer
++// would show the frames due meanwhile (16-71 ms past the stop on an Apple TV).
++// Only the timebase (thread-safe) and atomics.
+ static void pause_now(struct vo *vo, const struct mp_pause_clock *c)
+ {
+     struct priv *p = vo->priv;
+-    if (!p->presentation_host || !p->timebase)
++    if (!p->timebase)
+         return;
+     atomic_store(&p->now_paused_seq, c->seq);
++    if (!p->presentation_host)
++        return; // set_media_timebase_paused() goes back to the pause's time
+     CMTimebaseSetRateAndAnchorTime(p->timebase, 0.0,
+         cm_time_from_ns(mp_pause_clock_time(c, c->changed_ns)),
+         source_time_for_mp_time(p, c->changed_ns));
+ }
+ 
+-// Host mode: the core has paused (pause_now()) and the VO thread hasn't had
+-// its VOCTRL_PAUSE yet.
++// The core has paused (pause_now()) and the VO thread hasn't had its
++// VOCTRL_PAUSE yet.
+ static bool pause_pending(struct priv *p)
+ {
+-    return p->presentation_host &&
+-           atomic_load(&p->now_paused_seq) > p->host_clock.seq;
++    return atomic_load(&p->now_paused_seq) > p->host_clock.seq;
+ }
+ 
+ // Host mode: points the layer's timebase at the core's pause clock (stopped
+@@ -4433,8 +4444,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         if (!paused)
+             flush_pending_reset(vo);
+         if (!p->presentation_host)
+-            set_media_timebase_paused(vo, paused);
+-        else if (data)
++            set_media_timebase_paused(vo, data);
++        else
+             apply_host_pause_clock(vo, data);
+         return VO_TRUE;
+     }
+diff --git a/video/out/vo_pause_clock.h b/video/out/vo_pause_clock.h
+--- a/video/out/vo_pause_clock.h
++++ b/video/out/vo_pause_clock.h
+@@ -76,6 +76,25 @@ static inline int64_t mp_pause_clock_sample_time(const struct mp_pause_clock *c,
+     return mp_pause_clock_time(c, deadline);
+ }
+ 
++// How far the playback time runs ahead of the picture, which time-pos
++// subtracts to report the frame on screen: the last frame queued is due at
++// `frame_clock` on the pause clock (0: no such frame), which reads
++// `clock_now` now. Only a VO that presents frames on the pause clock
++// (vo->scheduled_resume: vo_avfoundation, up to its queue lead ahead) holds a
++// queued frame back, and while paused it stays unshown. Other VOs show every
++// queued frame at its deadline, paused or not, so the playback time is that
++// frame's: with a frame step, which pauses as soon as its frame is queued,
++// the stepped frame.
++static inline int64_t mp_playback_ahead_of_picture(bool presents_on_pause_clock,
++                                                   int64_t frame_clock,
++                                                   int64_t clock_now)
++{
++    if (!presents_on_pause_clock || !frame_clock)
++        return 0;
++    int64_t ahead = frame_clock - clock_now;
++    return ahead > 0 && ahead < 1000000000 ? ahead : 0;
++}
++
+ // What the VO thread hands its driver before the next frame, one at a time
+ // in this order: a pause change before a reset, so the reset sees the pause
+ // state it happens in (vo_avfoundation keeps the picture through a paused

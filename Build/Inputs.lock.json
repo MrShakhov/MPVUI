@@ -1477,6 +1477,46 @@
           "sha256": "8f7176c6f0c7745834d3d872cf2570bda0309f9bcd5c66e816d024da5cdf8c36"
         },
         {
+          "id": "0053-avfoundation-pause-clock",
+          "path": "Build/Patches/mpv/0053-avfoundation-pause-clock.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "5b51ab0b48f77e85fe3d36812051dab7ee4042586c863db43eff4e1f545cf31a"
+        },
+        {
+          "id": "0054-avfoundation-paused-reset-keeps-picture",
+          "path": "Build/Patches/mpv/0054-avfoundation-paused-reset-keeps-picture.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "90729fe9a9db5967553bc2770ef96a07dd28d02ad57805c8a690dc7c87cc1db5"
+        },
+        {
+          "id": "0055-pause-stops-at-once",
+          "path": "Build/Patches/mpv/0055-pause-stops-at-once.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "6c40667aa94f4fcde0eaf98e08948a936ccbc052cc7db68d1a7cf6cb5a0b72ee"
+        },
+        {
+          "id": "0056-avfoundation-resume-with-a-full-layer",
+          "path": "Build/Patches/mpv/0056-avfoundation-resume-with-a-full-layer.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "9867436a4dce5afe92b19be793e95ac8ccf3c25f14640cb08158124c7e0081cd"
+        },
+        {
+          "id": "0057-avfoundation-queued-osd-redraw",
+          "path": "Build/Patches/mpv/0057-avfoundation-queued-osd-redraw.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "492f3fb7333abda9c1665a0490183fe43d286e2c096b3ef62eaf06571b0a9483"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

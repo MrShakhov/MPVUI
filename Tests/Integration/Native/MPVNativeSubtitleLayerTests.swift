@@ -62,11 +62,13 @@ struct MPVNativeSubtitleLayerTests {
         try await fixture.loadPaused(TestPaths.testMedia("subtitles.mkv"))
         let video = player.sampleBufferDisplayLayer
         let overlay = player.sampleBufferOSDLayer
-        try await eventually("separate native subtitle layers ready") {
-            video.sampleBufferRenderer.displayedPixelBuffer() != nil && overlay.sampleBufferRenderer.displayedPixelBuffer() != nil
+        try await eventually("video layer ready") {
+            video.sampleBufferRenderer.displayedPixelBuffer() != nil
         }
         let original = try luma(video)
-        #expect(try alpha(overlay).visible == 0)
+        // Nothing to show: the subtitle layer holds no image, or one
+        // transparent sample clearing what an earlier player left on it.
+        #expect(try overlay.sampleBufferRenderer.displayedPixelBuffer() == nil || alpha(overlay).visible == 0)
         #expect(overlay.superlayer === video.superlayer)
         #expect(overlay.bounds == video.bounds)
         #expect(overlay.videoGravity == video.videoGravity)
@@ -80,6 +82,12 @@ struct MPVNativeSubtitleLayerTests {
         let subtitle = try alpha(overlay)
         #expect(subtitle.height == 90)
         #expect(subtitle.visible < subtitle.width * subtitle.height)
+        // The raster carries its tags from its creation; the layer blends by them.
+        let raster = try #require(overlay.sampleBufferRenderer.displayedPixelBuffer())
+        let tags = CVBufferCopyAttachments(raster, .shouldPropagate) as? [String: Any] ?? [:]
+        #expect(tags[kCVImageBufferTransferFunctionKey as String] as? String == kCVImageBufferTransferFunction_sRGB as String)
+        #expect(tags[kCVImageBufferAlphaChannelModeKey as String] as? String
+            == kCVImageBufferAlphaChannelMode_PremultipliedAlpha as String)
         #expect(try luma(video) == original)
 
         // Acknowledgment requires a frame from the new route, including when
