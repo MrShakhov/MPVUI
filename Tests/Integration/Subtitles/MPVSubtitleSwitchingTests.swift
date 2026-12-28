@@ -394,16 +394,16 @@ struct MPVSubtitleSwitchingTests {
         #expect(stream.isArmed)
     }
 
-    /// No line began in the last second of that part.
-    @Test
-    func `a subtitle track stays cached in a part of the cache that is played again`() async throws {
+    /// No line began in the last second of that part. The other one is apart from it, or they are joined.
+    @Test(arguments: [31, 13])
+    func `a subtitle track stays cached in a part of the cache that is played again`(other: Double) async throws {
         let stream = try SeekGatedMediaStream(TestPaths.testMedia("subtitles-long.mkv"))
         let session = try await cachingSession(stream, options: ["cache-secs": "10"])
         defer {
             stream.resume()
             withExtendedLifetime(stream) { session.close() }
         }
-        #expect(try await cachedParts(session, from: [31, 5.5]) == 2)
+        #expect(try await cachedParts(session, from: [other, 5.5]) == (other == 13 ? 1 : 2))
         stream.arm()
         try session.command(["set", "sid", "1"])
         try await eventually("the line shows") { text(session).contains("talk 5") }
