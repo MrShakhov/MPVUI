@@ -1,0 +1,182 @@
+Subject: [PATCH] demux: keep unselected audio tracks when two ranges are joined
+
+When the current range reached a later one and both were joined, an audio track
+that is only kept went on with what the later range has. After a jump ahead and
+a shorter one back, a change to that track then read the file again up to the
+end of what was cached, and was silent until that was done.
+
+Look for the join in a kept audio track too, with the code that does it for the
+selected ones. A queue has every packet from its first to its last one. So
+nothing is missing between two that have a packet in common. If they have none,
+the demuxer hasn't come to where the later one starts. It isn't waited for:
+the track goes on with the later part, as before.
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 2e5f64f..20db40d 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -1845,6 +1845,83 @@ static void add_index_entry(struct demux_queue *queue, struct demux_packet *dp,
+     };
+ }
+ 
++// Find where q2, from a later range, goes on after the end of q1, and drop the
++// packets that q1 has too. Return false, with nothing dropped, if they can't be
++// joined.
++// Both have every packet from their first to their last one. (A kept TrueHD
++// track can miss a few right after a seek, see a_skip_to_keyframe in
++// demux_mkv.c, but two ranges meet further on.) So if q2 has the last packet of
++// q1, nothing is missing in between. If it doesn't, the demuxer hasn't come to
++// where q2 starts, and what is in between isn't known.
++static bool drop_overlap(struct demux_stream *ds, struct demux_queue *q1,
++                         struct demux_queue *q2)
++{
++    struct demux_internal *in = ds->in;
++    int n = ds->index;
++    // Without a stream nobody plays, the ranges are joined all the same.
++    int level = ds->kept ? MSGL_V : MSGL_WARN;
++
++    if (!ds->global_correct_pos && !ds->global_correct_dts) {
++        MP_MSG(in, level, "stream %d: ranges unjoinable\n", n);
++        return false;
++    }
++
++    struct demux_packet *end = q1->tail;
++    struct demux_packet *join_point = q2->head;
++    bool join_point_found = !end && !ds->kept; // no packets yet -> joining will work
++    while (end && join_point && !join_point_found) {
++        struct demux_packet *dp = join_point;
++
++        // Some weird corner-case. We'd have to search the equivalent
++        // packet in q1 to update it correctly. Better just give up.
++        if (dp == q2->keyframe_latest) {
++            MP_VERBOSE(in, "stream %d: not enough keyframes for join\n", n);
++            return false;
++        }
++
++        if ((ds->global_correct_dts && dp->dts == end->dts) ||
++            (ds->global_correct_pos && dp->pos == end->pos))
++        {
++            // Do some additional checks as a (imperfect) sanity check
++            // in case pos/dts are not "correct" across the ranges (we
++            // never actually check that).
++            if (dp->dts != end->dts || dp->pos != end->pos ||
++                dp->pts != end->pts)
++            {
++                MP_MSG(in, level, "stream %d: non-repeatable demuxer behavior\n", n);
++                return false;
++            }
++            join_point_found = true;
++        } else if ((ds->global_correct_dts && dp->dts > end->dts) ||
++                   (ds->global_correct_pos && dp->pos > end->pos))
++        {
++            // This happens if the next range misses the end packet. For
++            // normal streams (ds->eager==true), this is a failure to find
++            // an overlap. For subtitles, this can mean the current_range
++            // has a subtitle somewhere before the end of its range, and
++            // next has another subtitle somewhere after the start of its
++            // range.
++            break;
++        }
++        join_point = dp->next;
++    }
++
++    // For enabled non-sparse streams, always require an overlap packet.
++    if ((ds->eager || ds->kept) && !join_point_found) {
++        MP_MSG(in, level, "stream %d: no join point found\n", n);
++        return false;
++    }
++
++    // Dropping what q1 has loses nothing.
++    bool complete = q2->complete;
++    double missing_until = q2->missing_until;
++    while (q2->head != join_point)
++        remove_head_packet(q2);
++    q2->complete = complete;
++    q2->missing_until = missing_until;
++    return true;
++}
++
+ // Prepare for appending q2, from a range that starts at start, to q1. For kept
+ // streams and all subtitles.
+ static void join_queues(struct demux_stream *ds, struct demux_queue *q1,
+@@ -1852,8 +1929,9 @@ static void join_queues(struct demux_stream *ds, struct demux_queue *q1,
+ {
+     // Subtitles are sparse, so whether they overlap says nothing.
+     bool goes_on = ds->selected ||
+-                   (ds->type == STREAM_SUB && q1->read_until >= start &&
+-                    (ds->global_correct_dts || ds->global_correct_pos));
++                   (ds->type == STREAM_SUB ? q1->read_until >= start &&
++                    (ds->global_correct_dts || ds->global_correct_pos)
++                                           : drop_overlap(ds, q1, q2));
+     // q1 has what the seek to q2 missed, but maybe not what q2 lost later.
+     bool complete = goes_on && q1->complete && q2->complete;
+     double missing_until = !goes_on ? q2->missing_until : q2->complete ?
+@@ -1928,67 +2006,8 @@ static void attempt_range_joining(struct demux_internal *in)
+         if (ds->kept)
+             continue;
+ 
+-        if (!ds->global_correct_pos && !ds->global_correct_dts) {
+-            MP_WARN(in, "stream %d: ranges unjoinable\n", n);
+-            goto failed;
+-        }
+-
+-        struct demux_packet *end = q1->tail;
+-        bool join_point_found = !end; // no packets yet -> joining will work
+-        // Dropping what q1 has loses nothing.
+-        bool complete = q2->complete;
+-        double missing_until = q2->missing_until;
+-        if (end) {
+-            while (q2->head) {
+-                struct demux_packet *dp = q2->head;
+-
+-                // Some weird corner-case. We'd have to search the equivalent
+-                // packet in q1 to update it correctly. Better just give up.
+-                if (dp == q2->keyframe_latest) {
+-                    MP_VERBOSE(in, "stream %d: not enough keyframes for join\n", n);
+-                    goto failed;
+-                }
+-
+-                if ((ds->global_correct_dts && dp->dts == end->dts) ||
+-                    (ds->global_correct_pos && dp->pos == end->pos))
+-                {
+-                    // Do some additional checks as a (imperfect) sanity check
+-                    // in case pos/dts are not "correct" across the ranges (we
+-                    // never actually check that).
+-                    if (dp->dts != end->dts || dp->pos != end->pos ||
+-                        dp->pts != end->pts)
+-                    {
+-                        MP_WARN(in,
+-                            "stream %d: non-repeatable demuxer behavior\n", n);
+-                        goto failed;
+-                    }
+-
+-                    remove_head_packet(q2);
+-                    join_point_found = true;
+-                    break;
+-                }
+-
+-                // This happens if the next range misses the end packet. For
+-                // normal streams (ds->eager==true), this is a failure to find
+-                // an overlap. For subtitles, this can mean the current_range
+-                // has a subtitle somewhere before the end of its range, and
+-                // next has another subtitle somewhere after the start of its
+-                // range.
+-                if ((ds->global_correct_dts && dp->dts > end->dts) ||
+-                    (ds->global_correct_pos && dp->pos > end->pos))
+-                    break;
+-
+-                remove_head_packet(q2);
+-            }
+-        }
+-        q2->complete = complete;
+-        q2->missing_until = missing_until;
+-
+-        // For enabled non-sparse streams, always require an overlap packet.
+-        if (ds->eager && !join_point_found) {
+-            MP_WARN(in, "stream %d: no join point found\n", n);
++        if (!drop_overlap(ds, q1, q2))
+             goto failed;
+-        }
+     }
+ 
+     // Actually join the ranges. Now that we think it will work, mutate the

@@ -165,6 +165,66 @@ struct MPVAudioTrackSwitchingTests {
         }
     }
 
+    /// The part from 10 s on was cached first. The one from 5 s on has reached it since.
+    @Test
+    func `an audio track stays cached when two parts of the cache are joined`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: ["start": "10"])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try await joinCachedParts(session, from: 5)
+        stream.arm()
+        try session.command(["set", "aid", "2"])
+        try session.command(["set", "speed", "4"])
+        try session.command(["set", "pause", "no"])
+        // The parts meet at about 11 s.
+        for position in [6.0, 14] {
+            try await eventually("the new track plays with the picture at \(position) s") {
+                session.property("audio-codec-name")?.stringValue == "opus"
+                    && session.property("audio-pts")?.doubleValue ?? 0 > position
+                    && session.property("time-pos")?.doubleValue ?? 0 > position
+                    && abs(session.property("avsync")?.doubleValue ?? 10) < 0.15
+            }
+        }
+        #expect(stream.isArmed, "The file is read again")
+    }
+
+    /// The later part has track 2 only from about 14 s on, and the earlier one ends at about 11 s. Only the picture plays: a
+    /// change back to track 1 would shorten the later part.
+    @Test
+    func `joined parts of the cache leave no gap in an audio track`() async throws {
+        let stream = try SeekGatedMediaStream(TestPaths.multitrackMedia)
+        let session = try await cachingSession(stream, options: [
+            "audio": "no",
+            "demuxer-cache-other-tracks": "no",
+            "start": "10",
+        ])
+        defer {
+            stream.resume()
+            withExtendedLifetime(stream) { session.close() }
+        }
+        try session.command(["seek", "15", "absolute+exact"])
+        try await eventually("the seek completes") {
+            session.property("seeking")?.boolValue == false && session.property("time-pos")?.doubleValue ?? 0 > 14.9
+        }
+        try session.command(["set", "demuxer-cache-other-tracks", "yes"])
+        stream.arm()
+        try session.command(["set", "aid", "2"])
+        try await eventually("track 2 is read") { stream.isBlocked }
+        stream.resume()
+        try await eventually("the file is cached up to its end again") {
+            session.property("demuxer-cache-state")?.mapValue?["idle"]?.boolValue == true
+        }
+        try session.command(["set", "aid", "no"])
+        try await joinCachedParts(session, from: 5)
+
+        stream.arm()
+        try session.command(["set", "aid", "2"])
+        try await eventually("the file is read again") { stream.isBlocked }
+    }
+
     /// The picture wasn't read, so the file is read again. Packets that are cached already must not be queued twice,
     /// whether the track was selected at that time (1) or only cached (2).
     @Test(arguments: ["1", "2"])
@@ -504,6 +564,25 @@ struct MPVAudioTrackSwitchingTests {
             session.property("time-pos")?.doubleValue ?? 0 > position
         }
         try session.command(["set", "speed", "1"])
+    }
+
+    /// Seeks to before what is cached, and reads on until both parts are one.
+    private func joinCachedParts(_ session: NativePlaybackSession, from position: Double) async throws {
+        func seeks() -> Int64 {
+            session.property("demuxer-cache-state")?.mapValue?["debug-low-level-seeks"]?.integerValue ?? 0
+        }
+        let before = seeks()
+        try session.command(["seek", "\(position)", "absolute+exact"])
+        try await eventually("the parts of the cache are joined") {
+            let state = session.property("demuxer-cache-state")?.mapValue
+            let ranges = state?["seekable-ranges"]?.arrayValue
+            return abs((session.property("time-pos")?.doubleValue ?? 0) - position) < 0.2
+                && state?["idle"]?.boolValue == true
+                && ranges?.count == 1
+                && ranges?.first?.mapValue?["start"]?.doubleValue ?? 100 <= position
+                // Only a join seeks once more, to the end of the later part. Otherwise that part is dropped and read again.
+                && seeks() == before + 2
+        }
     }
 
     /// Paused on track 1, with everything up to the end of the file read.
