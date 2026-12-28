@@ -468,8 +468,7 @@ struct MPVSubtitleSwitchingTests {
         defer { screen.close() }
         try session.command(["loadfile", TestPaths.testMedia("image-webp-still.webp").path])
         try await eventually("the image shows") {
-            screen.update()
-            return screen.drawings > 0 && session.property("time-pos")?.doubleValue == 0
+            screen.drawings > 0 && session.property("time-pos")?.doubleValue == 0
         }
         try await Task.sleep(for: .milliseconds(200))
         let image = screen.picture
@@ -491,8 +490,7 @@ struct MPVSubtitleSwitchingTests {
         defer { screen.close() }
         try session.command(["loadfile", TestPaths.multitrackMedia.path])
         try await eventually("the picture shows") {
-            screen.update()
-            return session.property("seeking")?.boolValue == false && screen.drawings > 0
+            session.property("seeking")?.boolValue == false && screen.drawings > 0
         }
         let picture = screen.picture
         try session.command(["sub-add", "memory://" + """
@@ -505,13 +503,11 @@ struct MPVSubtitleSwitchingTests {
         """, "select"])
         try await eventually("the line shows") { screen.picture != picture }
         try await Task.sleep(for: .milliseconds(200))
-        screen.update()
 
         let before = screen.drawings
         for round in 1 ... 20 {
             try session.command(["set", "user-data/round", String(round)])
             try await Task.sleep(for: .milliseconds(20))
-            screen.update()
         }
         #expect(screen.drawings - before <= 1)
     }
@@ -543,13 +539,11 @@ struct MPVSubtitleSwitchingTests {
         )
         try session.command(["loadfile", "gated://media.mkv"])
         try await eventually("the picture shows") {
-            screen.update()
-            return session.property("seeking")?.boolValue == false && screen.drawings > 0
+            session.property("seeking")?.boolValue == false && screen.drawings > 0
         }
         try session.command(["set", "pause", "no"])
         try await eventually("the end") {
-            screen.update()
-            return session.property("eof-reached")?.boolValue == true
+            session.property("eof-reached")?.boolValue == true
         }
         try await Task.sleep(for: .milliseconds(200))
         let picture = screen.picture
@@ -592,8 +586,7 @@ struct MPVSubtitleSwitchingTests {
         }
         try session.command(["loadfile", "gated://media.mkv"])
         try await eventually("the picture shows") {
-            screen.update()
-            return session.property("seeking")?.boolValue == false && screen.drawings > 0
+            session.property("seeking")?.boolValue == false && screen.drawings > 0
         }
         // mpv asks for lines anyway as long as a track was never turned on.
         for sid in ["1", "3", "2", "no"] {
@@ -602,8 +595,7 @@ struct MPVSubtitleSwitchingTests {
         }
         try session.command(["audio-add", "sound://media.mka"])
         try await eventually("the sound is ready") {
-            screen.update()
-            return session.property("seeking")?.boolValue == false && sound.isAtEnd
+            session.property("seeking")?.boolValue == false && sound.isAtEnd
         }
 
         let old = screen.picture
