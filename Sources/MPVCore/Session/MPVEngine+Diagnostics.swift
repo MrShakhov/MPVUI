@@ -193,14 +193,7 @@ package extension MPVSession {
     }
 
     func startDiagnosticsTimer() {
-        guard isDiagnosticsEnabled,
-              handle != nil,
-              isFileLoaded,
-              !isPaused || isAwaitingRenderPasses,
-              !isIdle,
-              !didReachEnd,
-              fatalPlaybackError == nil
-        else {
+        guard isDiagnosticsEnabled, handle != nil, isFileLoaded, !isPaused, !isIdle, !didReachEnd, fatalPlaybackError == nil else {
             diagnosticsTimer?.cancel()
             diagnosticsTimer = nil
             return
@@ -216,8 +209,6 @@ package extension MPVSession {
             guard let self, self.isRequestedPlaylistEntryActive, self.isFileLoaded else { return }
 
             self.refreshPlaybackDiagnostics()
-            // Stops the timer once a paused player has reported its drawn frame.
-            self.startDiagnosticsTimer()
         }
 
         diagnosticsTimer = timer
@@ -256,11 +247,6 @@ package extension MPVSession {
             ? withNode("vo-passes", MPVPlaybackDiagnosticsParser.renderPasses) : nil
         result.freshRenderPasses = passes?.fresh
         result.redrawRenderPasses = passes?.redraw
-        isAwaitingRenderPasses = MPVPlaybackDiagnosticsParser.isAwaitingRenderPasses(
-            result.freshRenderPasses,
-            hasPlaybackStarted: hasPlaybackStarted,
-            hasVideoOutput: getInt64("video-out-params/w") != nil
-        )
 
         let statistics = videoOutput == .sampleBuffer ? getNode("avfoundation-video-statistics") : nil
         result.nativeOutputStatistics = MPVPlaybackDiagnosticsParser.nativeStatistics(statistics)

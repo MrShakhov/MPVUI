@@ -1445,14 +1445,6 @@
           "sha256": "dd2d9dfdf77a9c5ac2f66bc885b422c4fe1749bd1552a95019278b864c5f30ca"
         },
         {
-          "id": "0048-chapter-after-replaced-seek",
-          "path": "Build/Patches/mpv/0048-chapter-after-replaced-seek.patch",
-          "platforms": [
-            "apple"
-          ],
-          "sha256": "08e6a74a297254ed136746f30fbfd2f2e17f84f9ac6a31429dc0cea4f21bb823"
-        },
-        {
           "id": "0049-decoded-dolby-dialnorm",
           "path": "Build/Patches/mpv/0049-decoded-dolby-dialnorm.patch",
           "platforms": [
