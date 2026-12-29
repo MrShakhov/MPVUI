@@ -1013,11 +1013,11 @@
       },
       "tools": {
         "gitMinimum": "2.39.0",
-        "glslc": "shaderc v2026.4 unknown hash, 2026-09-11\nspirv-tools v2026.4 v2022.4-1347-gef96ed76\nglslang 11.1.0-1566-ge1b562a8\n\nTarget: SPIR-V 1.0",
+        "glslc": "shaderc v2026.5-rc1 unknown hash, 2026-12-03\nspirv-tools v2026.5 v2022.4-1469-gbae21b0e\nglslang 11.1.0-1690-gd1af4663\n\nTarget: SPIR-V 1.0",
         "make": "GNU Make 3.81",
         "meson": "1.12.0",
         "nasm": "NASM version 3.02",
-        "ninja": "1.13.2",
+        "ninja": "1.13.2.git.kitware.jobserver-pipe-1",
         "pkg-config": "3.0.6",
         "zip": "This is Zip 3.0 (July 5th 2008), by Info-ZIP, with modifications by Apple Inc."
       },
@@ -1437,6 +1437,38 @@
           "sha256": "1d04c5172e9a6e851108e11f074a4dfd882dbb586e83234d2030122907412a89"
         },
         {
+          "id": "0047-range-join-wakes-the-reader",
+          "path": "Build/Patches/mpv/0047-range-join-wakes-the-reader.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "dd2d9dfdf77a9c5ac2f66bc885b422c4fe1749bd1552a95019278b864c5f30ca"
+        },
+        {
+          "id": "0049-decoded-dolby-dialnorm",
+          "path": "Build/Patches/mpv/0049-decoded-dolby-dialnorm.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "8dac607ea50b2e215f068ebd9fedba8e08563a5caaf30f21afd78fb9116a2dd6"
+        },
+        {
+          "id": "0050-cache-other-audio-tracks",
+          "path": "Build/Patches/mpv/0050-cache-other-audio-tracks.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "0001eb6687ffe91385cf429c0fc67e0184efc754a7e99839a6fb03c03c3caf1f"
+        },
+        {
+          "id": "0052-avfoundation-copy-buffer-attachments",
+          "path": "Build/Patches/mpv/0052-avfoundation-copy-buffer-attachments.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "8f7176c6f0c7745834d3d872cf2570bda0309f9bcd5c66e816d024da5cdf8c36"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
@@ -1622,6 +1654,14 @@
             "android"
           ],
           "sha256": "de190828160c98f6ca7a7d8a9a989f79e26beed19ffaa447f8d3cc0aad294df8"
+        },
+        {
+          "id": "0020-videotoolbox-flush-drops-references",
+          "path": "Build/Patches/ffmpeg/0020-videotoolbox-flush-drops-references.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "2a88cb2b6bc418ba02d6e9b2899a424b09d6f45b9e5f647d37a6a7eecafff1ee"
         },
         {
           "id": "0001-mediacodec-dolby-vision",

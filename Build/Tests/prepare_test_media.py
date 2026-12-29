@@ -28,7 +28,7 @@ DOLBY_VISION_CHART = SCRIPTS.parents[1] / "Example/Sources/MPVUIExample/Resource
 INBAND_DOLBY_VISION = "dolby-vision-inband.hevc"
 GROUPS = {
     "baseline": (("ffmpeg",), ("baseline.mp4", "baseline.en.srt", "baseline.es.srt")),
-    "multitrack": (("ffmpeg", "ffprobe"), ("multitrack.mkv",)),
+    "multitrack": (("ffmpeg", "ffprobe"), ("multitrack.mkv", "multitrack-uneven.mkv")),
     "video": (
         ("ffmpeg",),
         (
@@ -42,6 +42,8 @@ GROUPS = {
             "video-h264-long-gop.mkv",
             "video-h264-long-gop.mp4",
             "video-h264-long-gop.ts",
+            "video-h264-open-gop.mkv",
+            "video-h264-open-gop-no-sei.mkv",
             "video-hdmi-sync-pcm.mov",
             "video-hdmi-sync-eac3.mp4",
         ),
@@ -89,6 +91,10 @@ GROUPS = {
             "audio-eac3-4k-video.mkv",
             "audio-eac3-256k-5.1.mka",
             "audio-eac3-768k-5.1.mka",
+            "audio-ac3-dialnorm-15.mka",
+            "audio-ac3-dialnorm-31.mka",
+            "audio-eac3-dialnorm-15.mka",
+            "audio-eac3-dialnorm-31.mka",
             "audio-pcm-mono.mka",
             "audio-pcm-stereo.mka",
             "audio-pcm-5.1.mka",

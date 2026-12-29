@@ -173,6 +173,10 @@ def generate(output):
     for bitrate in (256, 768):
         encode(output, f"audio-eac3-{bitrate}k-5.1.mka", "eac3", "5.1", 6, "-b:a", f"{bitrate}k")
 
+    for codec in ("ac3", "eac3"):
+        for level in (15, 31):
+            encode(output, f"audio-{codec}-dialnorm-{level}.mka", codec, "stereo", 2, "-b:a", "192k", "-dialnorm", f"-{level}")
+
     # Buffered AirPlay regression with the reported video cadence and decoded AAC format.
     subprocess.run(
         [

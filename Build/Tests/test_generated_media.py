@@ -758,6 +758,30 @@ class GeneratedMediaContractTests(unittest.TestCase):
         for language in ("en", "es"):
             self.assertIn("00:00:08,000 --> 00:00:12,000", (self.output / f"baseline.{language}.srt").read_text())
 
+    def test_uneven_audio_tracks_end_early_and_have_a_gap(self):
+        def times(stream):
+            lines = subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    f"a:{stream}",
+                    "-show_entries",
+                    "packet=pts_time",
+                    "-of",
+                    "csv=p=0",
+                    str(self.output / "multitrack-uneven.mkv"),
+                ],
+                text=True,
+            )
+            return [float(line.strip(",")) for line in lines.split()]
+
+        self.assertAlmostEqual(times(0)[-1], 20, delta=0.1)
+        self.assertAlmostEqual(times(1)[-1], 6, delta=0.1)
+        gap = times(2)
+        self.assertEqual([(round(a), round(b)) for a, b in zip(gap, gap[1:]) if b - a > 1], [(6, 12)])
+
     def test_multitrack_tracks_cue_timing_and_chapters(self):
         info = self.probe("multitrack.mkv")
         self.assertEqual(
@@ -854,6 +878,28 @@ class GeneratedMediaContractTests(unittest.TestCase):
                 pcm = subprocess.check_output([*decode, "-ac", "1", "-ar", "6000", "-f", "s16le", "-"])
                 clicks = {index // 200 for index, (sample,) in enumerate(struct.iter_unpack("<h", pcm)) if abs(sample) > 1024}
                 self.assertEqual(sorted(clicks), expected)
+
+    def test_open_gop_video_has_recovery_points_between_its_idrs(self):
+        for name, has_sei in [("video-h264-open-gop.mkv", True), ("video-h264-open-gop-no-sei.mkv", False)]:
+            with self.subTest(name=name):
+                path = str(self.output / name)
+
+                probe = ["ffprobe", "-v", "error", "-show_entries", "frame=pts_time,pict_type", "-of", "csv=p=0", path]
+                entries = [line.split(",") for line in subprocess.check_output(probe, text=True).splitlines()]
+                intra = [round(float(time), 2) for time, picture in entries if picture == "I"]
+
+                def frames(types):
+                    # The output's time base is a millisecond.
+                    output = subprocess.check_output(
+                        ["ffmpeg", "-v", "error", "-i", path, "-c:v", "copy", "-bsf:v", f"filter_units=pass_types={types}"]
+                        + ["-f", "framecrc", "-"],
+                        text=True,
+                    )
+                    return [int(line.split(",")[2]) / 1000 for line in output.splitlines() if not line.startswith("#")]
+
+                self.assertEqual(intra, list(range(12)))
+                self.assertEqual(frames(5), [0, 8])
+                self.assertEqual(bool(frames(6)), has_sei)
 
     def test_color_transfer_tags_and_static_metadata_survive_muxing(self):
         for name, transfer in [("color-hdr10", "smpte2084"), ("color-hlg", "arib-std-b67")]:

@@ -27,14 +27,28 @@ final class SyntheticCacheStream: @unchecked Sendable {
             return Unmanaged<SyntheticCacheStream>.fromOpaque(context).takeUnretainedValue().length
         }
         info.pointee.close_fn = { _ in }
+        info.pointee.cancel_fn = { context in
+            guard let context else { return }
+
+            Unmanaged<SyntheticCacheStream>.fromOpaque(context).takeUnretainedValue().release()
+        }
         return 0
     }
 
     private let length: Int64
     private let contents: Data?
     private let deliveryBytesPerSecond: Double?
-    private let lock = NSLock()
+    private let lock = NSCondition()
     private var position: Int64 = 0
+    private var limit: Int64?
+    private var waiting = false
+
+    /// Whether a read waits for data from the held offset on.
+    var isWaiting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiting
+    }
 
     init(length: Int64 = SyntheticCacheStream.bytesPerSecond * 60, deliveryBytesPerSecond: Double? = nil) {
         self.length = length
@@ -42,17 +56,37 @@ final class SyntheticCacheStream: @unchecked Sendable {
         contents = nil
     }
 
-    init(contents: Data) {
+    init(contents: Data, deliveryBytesPerSecond: Double? = nil) {
         self.contents = contents
         length = Int64(contents.count)
-        deliveryBytesPerSecond = nil
+        self.deliveryBytesPerSecond = deliveryBytesPerSecond
+    }
+
+    /// Delivers nothing from this offset on until a later `hold(at:)` or `release()`. Closing the session releases it too.
+    func hold(at offset: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        limit = offset
+        lock.broadcast()
+    }
+
+    func release() {
+        lock.lock()
+        defer { lock.unlock() }
+        limit = nil
+        lock.broadcast()
     }
 
     private func read(_ buffer: UnsafeMutablePointer<CChar>, count: UInt64) -> Int64 {
         lock.lock()
         defer { lock.unlock() }
+        while let limit, position >= limit {
+            waiting = true
+            lock.wait()
+        }
+        waiting = false
         let requested = min(count, deliveryBytesPerSecond == nil ? UInt64(Int.max) : 8192)
-        let amount = min(length - position, Int64(requested))
+        let amount = min(min(length, limit ?? length) - position, Int64(requested))
         if let deliveryBytesPerSecond {
             Thread.sleep(forTimeInterval: Double(amount) / deliveryBytesPerSecond)
         }

@@ -153,6 +153,58 @@ def generate(output):
             ],
             check=True,
         )
+    generate_uneven(output)
+
+
+def generate_uneven(output):
+    """Three audio tracks: a whole one, one that ends at 6 s, and one with nothing from 6 s to 12 s."""
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=15:duration=20",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=20",
+            "-filter_complex",
+            "[1:a]asplit=3[whole][a][b];[a]atrim=end=6[ends];[b]aselect='lt(t,6)+gt(t,12)'[gap]",
+            "-map",
+            "0:v",
+            "-map",
+            "[whole]",
+            "-map",
+            "[ends]",
+            "-map",
+            "[gap]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "35",
+            "-g",
+            "15",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "ac3",
+            "-b:a",
+            "64k",
+            "-map_metadata:g",
+            "-1",
+            "-fflags",
+            "+bitexact",
+            "-flags:v",
+            "+bitexact",
+            str(output / "multitrack-uneven.mkv"),
+        ],
+        check=True,
+    )
 
 
 if __name__ == "__main__":
