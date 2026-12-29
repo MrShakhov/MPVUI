@@ -201,6 +201,51 @@ struct MPVSoundStartTests {
         }
     }
 
+    /// Play, pause and play again, all of it during one start.
+    @Test(arguments: [0, 30, 60, 90, 120], [0, 40])
+    func `a quick pause during a start keeps picture and sound together`(after: Int, long: Int) async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let session = try screen.session(options: sound)
+        defer { session.close() }
+        try await session.load(TestPaths.multitrackMedia)
+
+        for target in [3.0, 6] {
+            try await seek(session, to: target)
+            try session.command(["set", "pause", "no"])
+            try await Task.sleep(for: .milliseconds(after))
+            try session.command(["set", "pause", "yes"])
+            try await Task.sleep(for: .milliseconds(long))
+            try session.command(["set", "pause", "no"])
+            try await eventually("playback goes on", timeout: .seconds(1.5)) { position(session) > target + 0.5 }
+            #expect(try abs(#require(session.property("avsync")?.doubleValue)) < 0.02)
+            #expect(try abs(#require(session.property("audio-pts")?.doubleValue) - position(session)) < 0.05)
+            try await pause(session)
+        }
+    }
+
+    /// The wait ends with the file: the next one has no sound to wait for, and is held for its frames.
+    @Test
+    func `the next file starts with frames ready`() async throws {
+        let screen = HostPresentationScreen()
+        defer { screen.close() }
+        let tap = VideoRendererTap(screen.video)
+        defer { tap.remove() }
+        let session = try screen.session(options: sound)
+        defer { session.close() }
+        AudioStarts.record()
+        defer { AudioStarts.end() }
+        try await wait(session, at: 3)
+
+        try await session.load(TestPaths.testMedia("subtitles-none.mkv"))
+        try await eventually("playback", timeout: .seconds(4)) { position(session) > 0.5 && position(session) < 2 }
+        // The first frame comes before the hold, and shows at once.
+        let frames = tap.frames.dropFirst((tap.flushes.last ?? 0) + 1)
+        let early = frames.prefix { $0.notice == nil }
+        #expect(!early.isEmpty, "Frames wait in the layer while its clock stands")
+        #expect(frames.dropFirst(early.count).allSatisfy { $0.notice ?? 0 > 0 }, "No frame is late")
+    }
+
     @Test(arguments: ["stop", "quit"])
     func `closing doesn't wait for the sound`(how: String) async throws {
         let screen = HostPresentationScreen()

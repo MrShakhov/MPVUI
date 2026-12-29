@@ -1390,7 +1390,7 @@ static bool about(int64_t a, int64_t b) { return llabs(a - b) < 1000; }
 
 static void test_start_by_itself(void) {
     const int64_t lag = MP_TIME_MS_TO_NS(40);
-    for (int end = 0; end < 4; end++) {
+    for (int end = 0; end < 5; end++) {
         __block struct ao a;
         struct priv p;
         setup(&a, &p, 2, 2, 48000);
@@ -1453,6 +1453,17 @@ static void test_start_by_itself(void) {
             a.scheduled_start_ns = at + MP_TIME_MS_TO_NS(400);
             pcm_start(&a);
             assert(p.synchronizer.scheduledStarts == 1 && p.start.at_ns == a.scheduled_start_ns);
+        } else if (end == 4) {
+            // The core comes late: the sound is heard, and its position was read meanwhile.
+            now = at;
+            fire_timer(&a, MP_TIME_MS_TO_NS(50), CMTimeMake(30050, 1000));
+            now += MP_TIME_MS_TO_NS(30);
+            p.synchronizer.observedTime = CMTimeMake(30080, 1000);
+            p.renderer.readyForMoreMediaData = NO;
+            a.scheduled_start_ns = at;
+            pcm_start(&a);
+            assert(p.synchronizer.starts == 1 && !p.synchronizer.scheduledStarts && !p.start.at_ns);
+            assert(a.renderer_delay_ns == p.end_time_av - MP_TIME_MS_TO_NS(30080) && a.video_sample_ns == now);
         } else {
             // Taken back: the samples stay, and the next start does the same.
             dispatch_sync(p.queue, ^{

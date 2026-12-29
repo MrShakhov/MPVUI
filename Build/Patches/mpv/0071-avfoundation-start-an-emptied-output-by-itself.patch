@@ -102,7 +102,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
      if (from < 0 && start_at > now) {
          CMTime at = [p->synchronizer currentTime];
          from = CMTIME_IS_NUMERIC(at) ? MPMAX(0, CMTimeGetNanoseconds(at))
-@@ -1814,13 +1838,14 @@ static void pcm_run(struct ao *ao, int64_t start_at, int64_t from, const char *k
+@@ -1814,14 +1838,19 @@ static void pcm_run(struct ao *ao, int64_t start_at, int64_t from, const char *k
      }
      // Without a host time the clock starts 80-130 ms later (seen on a Mac): the
      // picture, which starts now, would run ahead and halt for it.
@@ -116,11 +116,16 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
      // At once: the next frame can be timed before the renderer asks again. The
      // clock was given a time for this position, which is as good as a reading.
 -    if (!p->pcm_history)
-+    if (!p->pcm_history && (start_at || !runs))
++    // One that started by itself may be past it already, and is read.
++    if (runs && start_at <= now) {
++        pcm_remaining(p, pcm_read_clock(p));
++    } else if (!p->pcm_history) {
          p->pcm_video_sample_ns = start_at ? MPMIN(start_at, now) : now;
++    }
      if (p->end_time_av >= 0)
          pcm_publish_clock(ao, MPMAX(0, p->end_time_av - p->pcm_observed_position));
-@@ -1911,10 +1936,47 @@ static int pcm_prime(struct ao *ao)
+ }
+@@ -1911,10 +1940,47 @@ static int pcm_prime(struct ao *ao)
      return CONTROL_TRUE;
  }
  
@@ -168,7 +173,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
      p->pcm_paused_position = -1;
      pcm_set_feeding(ao, false);
      end_scheduled_start(ao);
-@@ -2266,6 +2328,19 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+@@ -2266,6 +2332,19 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
          return result;
      }
  
@@ -188,7 +193,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
      if (cmd == AOCONTROL_GET_START_NOTICE) {
          *(int64_t *)arg = p->spdif ? AVP_START_NOTICE_NS : 0;
          return CONTROL_OK;
-@@ -2396,6 +2471,17 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+@@ -2396,6 +2475,17 @@ - (void)handleRestartNotification:(NSNotification*)notification {
          ao_request_reload(ao);
      }
  }
@@ -206,7 +211,7 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
  - (void)invalidate {
      @synchronized(self) {
          ao = NULL;
-@@ -2722,6 +2808,7 @@ static int init(struct ao *ao)
+@@ -2722,6 +2812,7 @@ static int init(struct ao *ao)
          [center addObserver:p->observer selector:@selector(handleRestartNotification:) name:AVSampleBufferAudioRendererOutputConfigurationDidChangeNotification object:p->renderer];
      }
      [center addObserver:p->observer selector:@selector(handleRestartNotification:) name:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification object:p->renderer];
@@ -217,13 +222,25 @@ diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
 diff --git a/player/core.h b/player/core.h
 --- a/player/core.h
 +++ b/player/core.h
-@@ -440,6 +440,9 @@ typedef struct MPContext {
+@@ -245,6 +245,12 @@ extern const int num_ptracks[STREAM_TYPE_COUNT];
+ // Maximum of all num_ptracks[] values.
+ #define MAX_PTRACKS 2
+ 
++enum start_hold {
++    START_HOLD_NONE = 0,
++    START_HOLD_FRAMES, // until the VO has its frames
++    START_HOLD_SOUND,  // the audio output starts by itself, and hasn't said when
++};
++
+ typedef struct MPContext {
+     bool initialized;
+     bool is_cli;
+@@ -439,7 +445,7 @@ typedef struct MPContext {
+     int64_t video_pts_clock_ns;
      // Playback is to start (first, after a seek, or on an unpause). It stays
      // paused until the VO has its frames, see handle_start_hold().
-     bool start_hold;
-+    // Meanwhile the audio output was told to start by itself, and hasn't said yet
-+    // when it does.
-+    bool sound_begun;
+-    bool start_hold;
++    enum start_hold start_hold;
      // The host time given for the last unpause (mp_time_ns()), or 0.
      int64_t given_start_ns;
      // Pause clock time of the picture that the current frame step starts from.
@@ -240,7 +257,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  static int64_t next_start(struct MPContext *mpctx)
  {
      // Playback that hasn't restarted yet gets its start then.
-@@ -217,7 +218,20 @@ static int64_t next_start(struct MPContext *mpctx)
+@@ -217,7 +218,22 @@ static int64_t next_start(struct MPContext *mpctx)
      if (mpctx->ao && (mpctx->audio_status == STATUS_PLAYING ||
                        mpctx->audio_status == STATUS_DRAINING))
      {
@@ -248,11 +265,13 @@ diff --git a/player/playloop.c b/player/playloop.c
 +        bool can_start = ao_can_start_at_host_time(mpctx->ao);
 +        int64_t lag = mpctx->ao_chain ? llround(mpctx->ao_chain->start_lag * 1e9) : 0;
 +        int64_t at = lag;
-+        int begun = can_start || mpctx->sound_begun
++        int begun = can_start || mpctx->start_hold == START_HOLD_SOUND
 +            ? ao_control(mpctx->ao, AOCONTROL_BEGIN_START, &at) : CONTROL_UNKNOWN;
-+        mpctx->sound_begun = begun == CONTROL_FALSE;
-+        if (mpctx->sound_begun)
++        mpctx->start_hold = START_HOLD_FRAMES;
++        if (begun == CONTROL_FALSE) {
++            mpctx->start_hold = START_HOLD_SOUND;
 +            return -1;
++        }
 +        if (begun == CONTROL_TRUE) {
 +            MP_VERBOSE(mpctx, "starting in %.1f ms, with the sound\n",
 +                       (at - lag - mp_time_ns()) / 1e6);
@@ -262,7 +281,7 @@ diff --git a/player/playloop.c b/player/playloop.c
              MP_VERBOSE(mpctx, "starting now: the audio output can't start later\n");
              return 0;
          }
-@@ -236,7 +250,8 @@ static void add_start_wait(struct MPContext *mpctx, int64_t start_at, int64_t no
+@@ -236,7 +252,8 @@ static void add_start_wait(struct MPContext *mpctx, int64_t start_at, int64_t no
  
  static void handle_playback_time(struct MPContext *mpctx);
  
@@ -272,7 +291,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  {
      struct MPOpts *opts = mpctx->opts;
  
-@@ -246,8 +261,9 @@ static void apply_pause_state(struct MPContext *mpctx)
+@@ -246,8 +263,9 @@ static void apply_pause_state(struct MPContext *mpctx)
  
          // A given time that can't be used means now: it was to be about now.
          bool given = opts->unpause_host_time;
@@ -283,7 +302,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          if (!internal_paused && given)
              start_at = take_scheduled_start(mpctx, now);
          mpctx->given_start_ns = given ? start_at : 0;
-@@ -277,7 +293,8 @@ static void apply_pause_state(struct MPContext *mpctx)
+@@ -277,7 +295,8 @@ static void apply_pause_state(struct MPContext *mpctx)
                      : mp_audio_lag_start(ao_c->start_lag,
                                           start_at || ao_can_start_at_host_time(mpctx->ao));
                  if (how == MP_AUDIO_LAG_SCHEDULED) {
@@ -293,22 +312,21 @@ diff --git a/player/playloop.c b/player/playloop.c
                      ao_c->start_due_ns = ao_at;
                  } else if (how == MP_AUDIO_LAG_HELD) {
                      if (!ao_c->start_held) {
-@@ -326,6 +343,14 @@ static void apply_pause_state(struct MPContext *mpctx)
+@@ -326,6 +345,13 @@ static void apply_pause_state(struct MPContext *mpctx)
      update_core_idle_state(mpctx);
  }
  
 +static void end_start_hold(struct MPContext *mpctx)
 +{
-+    mpctx->start_hold = false;
-+    if (mpctx->sound_begun && mpctx->ao)
++    if (mpctx->start_hold == START_HOLD_SOUND && mpctx->ao)
 +        ao_control(mpctx->ao, AOCONTROL_CANCEL_START, NULL);
-+    mpctx->sound_begun = false;
++    mpctx->start_hold = START_HOLD_NONE;
 +}
 +
  // The value passed here is the new value for mpctx->opts->pause
  void set_pause_state(struct MPContext *mpctx, bool user_pause)
  {
-@@ -334,14 +359,14 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+@@ -334,14 +360,14 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
      opts->pause = user_pause;
  
      if (opts->pause || mpctx->paused_for_cache || opts->unpause_host_time) {
@@ -317,7 +335,8 @@ diff --git a/player/playloop.c b/player/playloop.c
      } else if (mpctx->paused && mpctx->restart_complete &&
                 mpctx->video_status == STATUS_PLAYING && video_waits_for_start(mpctx))
      {
-         mpctx->start_hold = true;
+-        mpctx->start_hold = true;
++        mpctx->start_hold = START_HOLD_FRAMES;
          mp_wakeup_core(mpctx);
      }
 -    apply_pause_state(mpctx);
@@ -325,7 +344,7 @@ diff --git a/player/playloop.c b/player/playloop.c
  
      m_config_notify_change_opt_ptr(mpctx->mconfig, &opts->pause);
  }
-@@ -421,8 +446,8 @@ void reset_playback_state(struct MPContext *mpctx)
+@@ -421,8 +447,8 @@ void reset_playback_state(struct MPContext *mpctx)
      mpctx->paused_for_cache = false;
      if (mpctx->start_hold) {
          // The restart holds again.
@@ -336,7 +355,7 @@ diff --git a/player/playloop.c b/player/playloop.c
      }
      mpctx->cache_buffer = 100;
      mpctx->cache_update_pts = MP_NOPTS_VALUE;
-@@ -1338,19 +1363,26 @@ static void handle_playback_time(struct MPContext *mpctx)
+@@ -1338,19 +1364,26 @@ static void handle_playback_time(struct MPContext *mpctx)
  // Every start without a given time (the first, after a seek, an unpause of the
  // user's or after buffering) waits here, paused, until the VO has the frames it
  // takes ahead of time, or there are no more. Then it is as far ahead as the
@@ -351,7 +370,7 @@ diff --git a/player/playloop.c b/player/playloop.c
          return;
 -    if (mpctx->video_status == STATUS_PLAYING && video_waits_for_start(mpctx)) {
 +    // Once the sound is on its way, nothing else is waited for.
-+    if (!mpctx->sound_begun && mpctx->video_status == STATUS_PLAYING &&
++    if (mpctx->start_hold == START_HOLD_FRAMES && mpctx->video_status == STATUS_PLAYING &&
 +        video_waits_for_start(mpctx))
 +    {
          double ahead = mpctx->num_next_frames ? mpctx->time_frame : 0;
@@ -363,16 +382,18 @@ diff --git a/player/playloop.c b/player/playloop.c
 +    int64_t start_at = next_start(mpctx);
 +    if (start_at < 0)
 +        return;
-+    mpctx->start_hold = mpctx->sound_begun = false;
++    mpctx->start_hold = START_HOLD_NONE;
 +    apply_pause_state(mpctx, start_at);
  }
  
  // We always make sure audio and video buffers are filled before actually
-@@ -1394,7 +1426,7 @@ static void handle_playback_restart(struct MPContext *mpctx)
+@@ -1393,8 +1426,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
+         if (mpctx->given_start_ns > now) {
              add_start_wait(mpctx, mpctx->given_start_ns, now);
          } else {
-             mpctx->start_hold = true;
+-            mpctx->start_hold = true;
 -            apply_pause_state(mpctx);
++            mpctx->start_hold = START_HOLD_FRAMES;
 +            apply_pause_state(mpctx, 0);
          }
          // The first frame's time on screen counts from the start.
