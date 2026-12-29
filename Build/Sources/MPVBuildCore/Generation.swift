@@ -204,7 +204,7 @@ enum Generator {
         )
 
         let outputs = try files(root: root, native: native, index: read(ArtifactIndex.self, indexURL))
-        let package = try runner.run("/usr/bin/swift", ["package", "--package-path", root.path, "dump-package"])
+        let package = try runner.swiftPackage("package", ["--package-path", root.path, "dump-package"])
         try requireRemoteBinaryTargets(Data(package.utf8))
 
         for (path, content) in outputs {
@@ -233,7 +233,7 @@ enum Generator {
         defer { try? remove(stage) }
         try put(manifest, stage.appendingPathComponent("Package.swift"))
 
-        let data = try runner.run("/usr/bin/swift", ["package", "--package-path", stage.path, "dump-package"])
+        let data = try runner.swiftPackage("package", ["--package-path", stage.path, "dump-package"])
 
         try require(
             (JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any])?["name"] as? String == "MPVUI",

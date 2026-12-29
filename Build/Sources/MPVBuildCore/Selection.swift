@@ -41,7 +41,7 @@ struct PackageSelection {
         let stageLinks = try paths.map { try Generator.localLinks($0, package: stage, identity: fingerprint(index)) }
         let stageManifest = try Generator.manifest(original, index: index, local: stageLinks, packageRoot: stage)
         try put(stageManifest, stage.appendingPathComponent("Package.swift"))
-        try graph.runner.run("/usr/bin/swift", ["package", "--package-path", stage.path, "resolve"])
+        try graph.runner.swiftPackage("package", ["--package-path", stage.path, "resolve"])
         try transaction.commit(Generator.inventoryFiles(graph.native).merging(["Package.swift": Data(manifest.utf8)]) { _, new in new })
         print("Selected \(paths == nil ? "remote" : "local") binary targets. Fresh SwiftPM resolution passed.")
     }
