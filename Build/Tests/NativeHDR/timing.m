@@ -251,65 +251,63 @@ static int64_t timebase_ns(struct priv *p) { return cm_time_to_ns(CMTimebaseGetT
 // A frame of the old position can come up after the seek's flush. The first new
 // one begins behind all of them, and the timebase goes there with it.
 static void test_seek_opens_a_stretch(void) {
-    struct options opts = {.queue_lead_ms = 250};
+    struct options opts = {.queue_lead_ms = 1000};
     CMSampleBufferRef sample = (CMSampleBufferRef)(void *)CFSTR("sample");
     const int64_t interval = MP_TIME_MS_TO_NS(40);
-    for (int on_demand = 0; on_demand < 2; on_demand++) {
-        struct priv p = {.opts = &opts, .presentation_host = true};
-        struct vo vo = {.priv = &p, .frames_on_demand = on_demand};
-        assert(CMTimebaseCreateWithSourceClock(NULL, CMClockGetHostTimeClock(), &p.timebase) == noErr);
-        struct mp_pause_clock clock = {0};
-        set_host_timebase(&vo, &clock);
-        struct mp_image image = {0};
-        struct vo_frame frame = {.current = &image, .playback_rate = 1, .duration = interval};
-        int64_t due = mp_time_ns() + MP_TIME_MS_TO_NS(20);
-        for (int i = 0; i < 6; i++) {
-            image.pts = i * 0.04;
-            frame.pts = due + i * interval;
-            assert(draw_frame(&vo, &frame));
-            assert(p.next_sample_pts_ns == due + i * interval);
-            queued_add(&p, p.next_sample_pts_ns, image.pts, sample);
-        }
-        assert(p.most_queued == 6);
-        int64_t old = p.last_sample_pts_ns;
-
-        reset_media_timing(&p);
-        queued_drop(&p, p.num_queued);
-        p.stretch_pending = true;
-        int64_t first = mp_time_ns() + MP_TIME_MS_TO_NS(30);
-        for (int i = 0; i < 3; i++) {
-            image.pts = 100 + i * 0.04;
-            frame.pts = first + i * interval;
-            assert(draw_frame(&vo, &frame));
-            // The layer has them in order, and none of them at an old time.
-            assert(p.next_sample_pts_ns > old && p.next_sample_pts_ns > p.last_sample_pts_ns);
-            if (!i) {
-                assert(p.next_sample_pts_ns == old + interval);
-                assert(timebase_ns(&p) < old); // it runs on until the frame is over
-                p.stretch_opened = p.next_stretch_ns != p.stretch_ns;
-                p.stretch_pending = false;
-                assert(p.stretch_opened);
-            }
-            queued_add(&p, p.next_sample_pts_ns, image.pts, sample);
-            frame_handed_over(&vo, &clock);
-            assert(!p.stretch_opened);
-            // As far past the beginning as a start is given ahead: no start
-            // takes the timebase back to an old frame.
-            int64_t ahead = frames_ahead_ns(&vo);
-            assert(ahead == (on_demand ? MP_TIME_S_TO_NS(1) : MP_TIME_MS_TO_NS(250)));
-            int64_t error = p.stretch_ns - (old + interval + ahead - first);
-            assert(llabs(error) < 10);
-            assert(llabs(timebase_ns(&p) - mp_time_ns() - p.stretch_ns) < MP_TIME_MS_TO_NS(5));
-        }
-        // The next seek counts from there, and a pause keeps the stretch.
-        int64_t stretch = p.stretch_ns;
-        mp_pause_clock_set(&clock, true, mp_time_ns());
-        set_host_timebase(&vo, &clock);
-        assert(CMTimebaseGetRate(p.timebase) == 0);
-        assert(llabs(timebase_ns(&p) - clock.changed_ns - stretch) < 10);
-        queued_drop(&p, p.num_queued);
-        CFRelease(p.timebase);
+    struct priv p = {.opts = &opts, .presentation_host = true};
+    struct vo vo = {.priv = &p, .frames_on_demand = true};
+    assert(CMTimebaseCreateWithSourceClock(NULL, CMClockGetHostTimeClock(), &p.timebase) == noErr);
+    struct mp_pause_clock clock = {0};
+    set_host_timebase(&vo, &clock);
+    struct mp_image image = {0};
+    struct vo_frame frame = {.current = &image, .playback_rate = 1, .duration = interval};
+    int64_t due = mp_time_ns() + MP_TIME_MS_TO_NS(20);
+    for (int i = 0; i < 6; i++) {
+        image.pts = i * 0.04;
+        frame.pts = due + i * interval;
+        assert(draw_frame(&vo, &frame));
+        assert(p.next_sample_pts_ns == due + i * interval);
+        queued_add(&p, p.next_sample_pts_ns, image.pts, sample);
     }
+    assert(p.most_queued == 6);
+    int64_t old = p.last_sample_pts_ns;
+
+    reset_media_timing(&p);
+    queued_drop(&p, p.num_queued);
+    p.stretch_pending = true;
+    int64_t first = mp_time_ns() + MP_TIME_MS_TO_NS(30);
+    for (int i = 0; i < 3; i++) {
+        image.pts = 100 + i * 0.04;
+        frame.pts = first + i * interval;
+        assert(draw_frame(&vo, &frame));
+        // The layer has them in order, and none of them at an old time.
+        assert(p.next_sample_pts_ns > old && p.next_sample_pts_ns > p.last_sample_pts_ns);
+        if (!i) {
+            assert(p.next_sample_pts_ns == old + interval);
+            assert(timebase_ns(&p) < old); // it runs on until the frame is over
+            p.stretch_opened = p.next_stretch_ns != p.stretch_ns;
+            p.stretch_pending = false;
+            assert(p.stretch_opened);
+        }
+        queued_add(&p, p.next_sample_pts_ns, image.pts, sample);
+        frame_handed_over(&vo, &clock);
+        assert(!p.stretch_opened);
+        // As far past the beginning as a start is given ahead: no start
+        // takes the timebase back to an old frame.
+        int64_t ahead = frames_ahead_ns(&vo);
+        assert(ahead == MP_TIME_S_TO_NS(1));
+        int64_t error = p.stretch_ns - (old + interval + ahead - first);
+        assert(llabs(error) < 10);
+        assert(llabs(timebase_ns(&p) - mp_time_ns() - p.stretch_ns) < MP_TIME_MS_TO_NS(5));
+    }
+    // The next seek counts from there, and a pause keeps the stretch.
+    int64_t stretch = p.stretch_ns;
+    mp_pause_clock_set(&clock, true, mp_time_ns());
+    set_host_timebase(&vo, &clock);
+    assert(CMTimebaseGetRate(p.timebase) == 0);
+    assert(llabs(timebase_ns(&p) - clock.changed_ns - stretch) < 10);
+    queued_drop(&p, p.num_queued);
+    CFRelease(p.timebase);
 }
 
 // Before a start, frames go to the layer in their order after it, as if the

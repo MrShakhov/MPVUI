@@ -78,15 +78,14 @@ struct MPVPausedLayerTests {
     }
     #endif
 
-    /// The layer says when it has room. The queue lead is there to compare with that: the Apple TV shows a frame on time
-    /// only if it was queued more than about 120 ms before, so a smaller one drops frames at some starts.
+    /// The layer decides how many frames it queues, up to about 0.4 s of them at 24 fps. The Apple TV drops frames when the
+    /// limit is near the 150 ms it needs, so the limit stays out of the way.
     @Test
-    func `the layer's own queue is kept full by default`() throws {
+    func `the layer's own queue decides by default`() throws {
         let session = try NativePlaybackSession()
         defer { session.close() }
 
-        #expect(session.property("options/avfoundation-frame-queue")?.stringValue == "layer")
-        #expect(session.property("options/avfoundation-queue-lead-ms") == .integer(250))
+        #expect(session.property("options/avfoundation-queue-lead-ms") == .integer(1000))
     }
 
     @Test

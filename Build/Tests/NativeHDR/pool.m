@@ -11,18 +11,13 @@
 #define MPCLAMP(a, min, max) ((a) < (min) ? (min) : (a) > (max) ? (max) : (a))
 #define MP_TIME_MS_TO_NS(ms) ((int64_t)(ms) * 1000000)
 
-struct options {
-    int queue_lead_ms;
-};
 struct priv {
     bool playback_paused, presentation_host, host_replace_paused, next_queued_before_pause;
     int64_t next_present_host_ns, pool_frame_duration_ns;
     int most_queued;
-    struct options *opts;
 };
 struct vo {
     struct priv *priv;
-    bool frames_on_demand;
 };
 
 static int64_t mp_time_ns(void) {
@@ -44,8 +39,7 @@ int main(void) {
             (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
         };
         assert(CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &pool) == kCVReturnSuccess);
-        struct options opts = {.queue_lead_ms = 128};
-        struct priv p = {.opts = &opts};
+        struct priv p = {0};
         struct vo vo = {.priv = &p};
         CVPixelBufferRef held[8] = {0};
         for (int i = 0; i < 7; i++)
@@ -133,14 +127,15 @@ int main(void) {
         assert(avf_pool_get_buffer(pool, &extra) == kCVReturnSuccess);
         CVPixelBufferRelease(extra);
 
-        // At 120 fps the default lead can queue sixteen samples. Keep room for
-        // those samples, renderer retention and the next upload, without using
+        // The layer decides how many samples it queues, more of them at a high
+        // frame rate. The pool follows the most it has held. Keep room for those
+        // samples, renderer retention and the next upload, without using
         // the paused replacement reserve or allowing unbounded allocation.
         p.playback_paused = false;
-        p.pool_frame_duration_ns = MP_TIME_MS_TO_NS(1000) / 120;
+        p.most_queued = 16;
         p.next_present_host_ns = mp_time_ns();
         CVPixelBufferRef high_rate[AVF_POOL_MAX_BUFFERS] = {0};
-        int regular = avf_presentation_pool_limit(opts.queue_lead_ms, p.pool_frame_duration_ns, false);
+        int regular = avf_presentation_pool_limit(p.most_queued, false);
         assert(regular >= 16 + 3 && regular < AVF_POOL_MAX_BUFFERS);
         for (int i = 0; i < regular; i++)
             assert(avf_pool_get_buffer_for_frame(&vo, pool, &reserve_pool, &high_rate[i]) == kCVReturnSuccess);
@@ -150,9 +145,10 @@ int main(void) {
         assert(avf_pool_get_buffer_for_frame(&vo, pool, &reserve_pool, &extra) == kCVReturnWouldExceedAllocationThreshold);
         for (int i = 0; i <= regular; i++)
             CVPixelBufferRelease(high_rate[i]);
-        assert(avf_presentation_pool_limit(1000, 1, false) == AVF_POOL_MAX_BUFFERS - 1);
-        assert(avf_presentation_pool_limit(1000, 1, true) == AVF_POOL_MAX_BUFFERS);
-        assert(avf_presentation_pool_limit(0, p.pool_frame_duration_ns, false) == 7);
+        assert(avf_presentation_pool_limit(0, false) == 7 && avf_presentation_pool_limit(0, true) == 8);
+        assert(avf_presentation_pool_limit(10, false) == 13 && avf_presentation_pool_limit(10, true) == 14);
+        assert(avf_presentation_pool_limit(64, false) == AVF_POOL_MAX_BUFFERS - 1);
+        assert(avf_presentation_pool_limit(64, true) == AVF_POOL_MAX_BUFFERS);
 
         // In host presentation a frame replacing the paused picture (a paused
         // seek) waits briefly for a buffer, as a paused redraw does, while a
@@ -161,8 +157,8 @@ int main(void) {
         assert(CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &host_pool) == kCVReturnSuccess);
         p.playback_paused = true;
         p.presentation_host = true;
-        p.pool_frame_duration_ns = 0;
-        int host_limit = avf_presentation_pool_limit(opts.queue_lead_ms, 0, true);
+        p.most_queued = 0;
+        int host_limit = avf_presentation_pool_limit(0, true);
         CVPixelBufferRef host_held[AVF_POOL_MAX_BUFFERS] = {0};
         for (int i = 0; i < host_limit; i++)
             assert(avf_pool_get_buffer_for_frame(&vo, host_pool, &reserve_pool, &host_held[i]) == kCVReturnSuccess);
@@ -182,16 +178,10 @@ int main(void) {
             CVPixelBufferRelease(host_held[i]);
         CVPixelBufferPoolRelease(host_pool);
 
-        // A layer that asks for frames decides how many it holds. The pool
-        // follows the most it has held, with the same room beside it.
-        assert(avf_layer_pool_limit(0, false) == 7 && avf_layer_pool_limit(0, true) == 8);
-        assert(avf_layer_pool_limit(10, false) == 13 && avf_layer_pool_limit(10, true) == 14);
-        assert(avf_layer_pool_limit(64, false) == AVF_POOL_MAX_BUFFERS - 1);
-        assert(avf_layer_pool_limit(64, true) == AVF_POOL_MAX_BUFFERS);
+        // The pool grows while it is in use, as the layer takes more.
         CVPixelBufferPoolRef layer_pool = NULL;
         assert(CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &layer_pool) == kCVReturnSuccess);
-        p = (struct priv){.opts = &opts, .presentation_host = true};
-        vo.frames_on_demand = true;
+        p = (struct priv){.presentation_host = true};
         CVPixelBufferRef layer_held[AVF_POOL_MAX_BUFFERS] = {0};
         for (int i = 0; i < 14; i++) {
             if (i == 8) {
@@ -209,7 +199,7 @@ int main(void) {
         dispatch_release(released);
         CVPixelBufferPoolRelease(reserve_pool);
         CVPixelBufferPoolRelease(pool);
-        puts("Pixel-buffer pool: high-rate capacity, bounded retry, pause reserve, paused host replacement, a layer that asks for frames, deadlines and teardown passed");
+        puts("Pixel-buffer pool: high-rate capacity, bounded retry, pause reserve, paused host replacement, growth with the layer's queue, deadlines and teardown passed");
     }
     return 0;
 }

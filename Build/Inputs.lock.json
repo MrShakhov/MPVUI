@@ -1445,6 +1445,14 @@
           "sha256": "dd2d9dfdf77a9c5ac2f66bc885b422c4fe1749bd1552a95019278b864c5f30ca"
         },
         {
+          "id": "0048-declared-transfer-function",
+          "path": "Build/Patches/mpv/0048-declared-transfer-function.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "d85e119f22348ec91498a008ce30059dd59839c300f1ab71dcfc318bc4834ebf"
+        },
+        {
           "id": "0049-decoded-dolby-dialnorm",
           "path": "Build/Patches/mpv/0049-decoded-dolby-dialnorm.patch",
           "platforms": [
@@ -1482,7 +1490,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "5b51ab0b48f77e85fe3d36812051dab7ee4042586c863db43eff4e1f545cf31a"
+          "sha256": "cb9c809fd2fec8e07ab22a7f44727398766b4046a104497d0f441a0027bb6dad"
         },
         {
           "id": "0054-avfoundation-paused-reset-keeps-picture",
@@ -1506,7 +1514,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "9867436a4dce5afe92b19be793e95ac8ccf3c25f14640cb08158124c7e0081cd"
+          "sha256": "40a63a6d4c3bb400d0214e90da35dac8dbff3d741ff08fcca286953cf14f7c93"
         },
         {
           "id": "0057-avfoundation-queued-osd-redraw",
@@ -1522,7 +1530,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "5ee9b6bbf6421ff25e31e338fed40172df4026baabddba787b8d2cbecfd8c94d"
+          "sha256": "1db8a6abf68352f29903c569aa9058dae3947288384d39377a20ba7319ceefd0"
         },
         {
           "id": "0059-avfoundation-seek-opens-a-stretch",
@@ -1530,7 +1538,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "cf89f514dc6a20133dc94df6deb785fc564353a1b489d68e86f36251e5ba82bc"
+          "sha256": "10f0c3767d25adf38b554a82822fcc4dca85112e4425906d01bbaeaf63ae4532"
         },
         {
           "id": "0060-avfoundation-start-at-host-time",
@@ -1570,7 +1578,7 @@
           "platforms": [
             "apple"
           ],
-          "sha256": "fa9a76d249e828d1088920ced6948cee0bc7e0b00ae9c0bb2fef26d2c3cb5d85"
+          "sha256": "32a05376e4ec024449dbd0fbc5b65ee5ad7a86f313a6201d5069d05a233420b2"
         },
         {
           "id": "0065-cache-level-counts-queued-audio",
@@ -1806,6 +1814,14 @@
             "apple"
           ],
           "sha256": "2a88cb2b6bc418ba02d6e9b2899a424b09d6f45b9e5f647d37a6a7eecafff1ee"
+        },
+        {
+          "id": "0021-h264-export-header",
+          "path": "Build/Patches/ffmpeg/0021-h264-export-header.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "813c84132da57cfb00349ebde82b5a099f53c9a5a2452e664f8b79f23a0a4264"
         },
         {
           "id": "0001-mediacodec-dolby-vision",

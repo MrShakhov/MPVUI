@@ -4,9 +4,9 @@ In media presentation a pause stops the layers' timebase, and the next frame
 restarts it, but only once the display layer has taken that frame. A full layer
 takes none, and it can't drain while its timebase stands still. Every frame was
 dropped at its deadline until the not-ready recovery flushed the layer 500 ms
-later, so a short pause held the picture that much longer. A queue lead of
-250 ms keeps the layer full at 24 fps. Update the timebase from the frame's
-schedule first, then wait for room.
+later, so a short pause held the picture that much longer. The further ahead
+frames are queued, the likelier the layer is full. Update the timebase from the
+frame's schedule first, then wait for room.
 
 A redraw while playing has no schedule: it is drawn now, though its frame can
 be up to the queue lead ahead. As the first frame after a pause it anchored the

@@ -69,7 +69,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  //
  // Media: container PTS uses anchored, rate-servoed timebase following mpv.
  // Required for PiP's time/rate UI. Clock-domain error needs rate slewing or
-@@ -368,6 +368,13 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
+@@ -356,6 +356,13 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
      // The pause clock last applied to the timebase, which in host mode is that
      // clock.
      struct mp_pause_clock host_clock;
@@ -83,7 +83,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      // The timebase's time for the frame being drawn. In media mode only for a
      // redraw: the time that is on screen.
      int64_t next_sample_pts_ns;
-@@ -657,6 +664,7 @@ static void queued_add(struct priv *p, int64_t sample_pts_ns, double pts,
+@@ -645,6 +652,7 @@ static void queued_add(struct priv *p, int64_t sample_pts_ns, double pts,
          .buf = (CMSampleBufferRef)CFRetain(buf),
      };
      p->most_queued = MPMAX(p->most_queued, p->num_queued);
@@ -91,7 +91,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  }
  
  // Whether samples wait in the layer for a time after `t`.
-@@ -843,7 +851,7 @@ static void pause_now(struct vo *vo, const struct mp_pause_clock *c)
+@@ -831,7 +839,7 @@ static void pause_now(struct vo *vo, const struct mp_pause_clock *c)
      if (!p->presentation_host)
          return; // set_media_timebase_paused() goes back to the pause's time
      CMTimebaseSetRateAndAnchorTime(p->timebase, 0.0,
@@ -100,7 +100,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          source_time_for_mp_time(p, c->changed_ns));
  }
  
-@@ -859,16 +867,9 @@ static bool pause_pending(struct priv *p)
+@@ -847,16 +855,9 @@ static bool pause_pending(struct priv *p)
  // samples neither run on during a pause nor go stale on resume. The anchor is
  // the core's own pause or resume time, so the VO learning of it late doesn't
  // shift anything.
@@ -118,7 +118,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      p->host_clock = *c;
  
      // A resume scheduled for a later host time anchors the timebase at that
-@@ -877,7 +878,7 @@ static void apply_host_pause_clock(struct vo *vo, const struct mp_pause_clock *c
+@@ -865,7 +866,7 @@ static void apply_host_pause_clock(struct vo *vo, const struct mp_pause_clock *c
      // The render server then knows the start in advance; told only at the
      // start time, it has already taken the frames due in its next ~100-180 ms
      // and evicts them (2-10 per resume on an Apple TV).
@@ -127,7 +127,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      OSStatus err = CMTimebaseSetRateAndAnchorTime(
          p->timebase, c->paused ? 0.0 : 1.0, cm_time_from_ns(value),
          source_time_for_mp_time(p, c->changed_ns));
-@@ -886,19 +887,68 @@ static void apply_host_pause_clock(struct vo *vo, const struct mp_pause_clock *c
+@@ -874,19 +875,67 @@ static void apply_host_pause_clock(struct vo *vo, const struct mp_pause_clock *c
                  c->paused ? "pause" : "resume", (int)err);
  }
  
@@ -159,12 +159,11 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 +    set_host_timebase(vo, c);
 +}
 +
-+// How long before its time the core can hand over a frame.
++// How long before its time the core can hand over a frame at most.
 +static int64_t frames_ahead_ns(struct vo *vo)
 +{
 +    struct priv *p = vo->priv;
-+    return vo->frames_on_demand ? AVF_FRAMES_AHEAD_MAX_NS
-+                                : MP_TIME_MS_TO_NS(p->opts->queue_lead_ms);
++    return MP_TIME_MS_TO_NS(p->opts->queue_lead_ms);
 +}
 +
  // Decides what the frame being drawn does to the layer. While samples wait in it
@@ -200,22 +199,21 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      if ((p->next_is_redraw || (paused && p->presentation_host)) &&
          queued_after(p, p->next_sample_pts_ns))
      {
-@@ -1271,14 +1321,6 @@ static void avfoundation_opts_wakeup(void *ctx)
+@@ -1259,13 +1308,6 @@ static void avfoundation_opts_wakeup(void *ctx)
      vo_wakeup(ctx);
  }
  
--// How long before its time the core can hand over a frame.
+-// How long before its time the core can hand over a frame at most.
 -static int64_t frames_ahead_ns(struct vo *vo)
 -{
 -    struct priv *p = vo->priv;
--    return vo->frames_on_demand ? AVF_FRAMES_AHEAD_MAX_NS
--                                : MP_TIME_MS_TO_NS(p->opts->queue_lead_ms);
+-    return MP_TIME_MS_TO_NS(p->opts->queue_lead_ms);
 -}
 -
  static void update_avfoundation_options(struct vo *vo)
  {
      struct priv *p = vo->priv;
-@@ -4236,6 +4278,9 @@ static void flip_page(struct vo *vo)
+@@ -4208,6 +4250,9 @@ static void flip_page(struct vo *vo)
              bool video_enqueued = enqueue_video_sample(vo, video_buf);
              if (video_enqueued) {
                  p->reset_flush_pending = false;
@@ -225,7 +223,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
                  queued_add(p, sample_presentation_pts_ns(p), p->next_pts, video_buf);
              }
              // Do not acknowledge a PiP subtitle composition that preserved
-@@ -4308,7 +4353,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -4280,7 +4325,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
          p->next_pts = MP_NOPTS_VALUE;
          p->expected_host_ns = 0;
          p->next_present_host_ns = mp_time_ns();
@@ -235,7 +233,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          p->next_media_pts_valid = false;
          p->next_timebase_rate_valid = false;
          return true;
-@@ -4576,15 +4622,19 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4548,15 +4594,19 @@ static int control(struct vo *vo, uint32_t request, void *data)
              p->reset_flush_pending = false;
              sample_buffer_renderer_flush(p->displayLayer, false);
              clear_osd_display_image(vo);
@@ -259,7 +257,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
              int64_t have = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
              double want_rate = p->host_clock.paused ? 0.0 : 1.0;
              if (!pause_pending(p) &&
-@@ -4701,6 +4751,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4664,6 +4714,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
      .draw_frame = draw_frame,
      .flip_page = flip_page,
      .pause_now = pause_now,

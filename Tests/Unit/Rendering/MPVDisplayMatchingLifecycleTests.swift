@@ -67,12 +67,79 @@ struct MPVDisplayMatchingLifecycleTests {
         }
 
         // Untagged media can still match cadence once the first restart arrives.
-        update(coordinator, endpoint: endpoint, state: .ready, generation: 3, signal: .unknown, ready: false)
+        update(coordinator, endpoint: endpoint, fps: 60, state: .ready, generation: 3, signal: .unknown, ready: false)
         #expect(endpoint.requests.count == 1)
-        update(coordinator, endpoint: endpoint, state: .ready, generation: 3, signal: .unknown)
+        update(coordinator, endpoint: endpoint, fps: 60, state: .ready, generation: 3, signal: .unknown)
         #expect(endpoint.requests.count == 2)
-        update(coordinator, endpoint: endpoint, generation: 3)
+        update(coordinator, endpoint: endpoint, fps: 60, generation: 3)
         #expect(endpoint.requests.count == 3)
+    }
+
+    @Test(arguments: [("h264", .bt1886), ("hevc", .bt1886), ("av1", .sRGB), ("hevc", .pq), ("hevc", .hlg)] as [(
+        String,
+        MPVTransferFunction
+    )])
+    func `a declared transfer function sets the mode once, before a frame decodes`(codec: String, transfer: MPVTransferFunction) {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        let declared = MPVVideoSignal(transferFunction: transfer)
+        let decoded = MPVVideoSignal(
+            primaries: transfer.isHDR ? "bt.2020" : "bt.709",
+            transferFunction: transfer,
+            range: "limited",
+            bitDepth: 10,
+            maxContentLightLevel: 1000,
+            maxFrameAverageLightLevel: 400
+        )
+        update(coordinator, endpoint: endpoint, state: .paused, signal: declared, ready: false, codec: codec)
+
+        #expect(endpoint.requests.count == 1)
+        #expect(coordinator.content?.signal.transferFunction == transfer)
+        update(coordinator, endpoint: endpoint, state: .paused, signal: declared, ready: false, codec: codec, decoded: decoded)
+        update(coordinator, endpoint: endpoint, state: .seeking, signal: declared, codec: codec, decoded: decoded)
+        update(coordinator, endpoint: endpoint, signal: declared, codec: codec, decoded: decoded)
+
+        #expect(endpoint.requests.count == 1, "The decoded signal and a seek keep the mode.")
+        update(coordinator, endpoint: endpoint, state: .paused, generation: 2, signal: declared, ready: false, codec: "vp9")
+
+        #expect(endpoint.requests.count == 1, "The next item in the same range and rate keeps the mode.")
+        update(coordinator, endpoint: endpoint, fps: 25, state: .paused, generation: 3, signal: declared, ready: false)
+
+        #expect(endpoint.requests.count == 2)
+        #expect(coordinator.content?.refreshRate == 25)
+    }
+
+    @Test(arguments: [(.bt1886, .pq), (.pq, .bt1886), (.pq, .hlg)] as [(MPVTransferFunction, MPVTransferFunction)])
+    func `the decoded signal corrects a wrong declaration`(declared: MPVTransferFunction, actual: MPVTransferFunction) {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        let source = MPVVideoSignal(transferFunction: declared)
+        update(coordinator, endpoint: endpoint, signal: source, ready: false)
+        update(coordinator, endpoint: endpoint, signal: source, decoded: .init(transferFunction: actual, bitDepth: 10))
+
+        #expect(endpoint.requests.count == 2)
+        #expect(coordinator.content?.signal.transferFunction == actual)
+    }
+
+    @Test
+    func `Dolby Vision waits for the decoder whatever its base layer declares`() {
+        let endpoint = Endpoint()
+        let coordinator = MPVDisplayMatchingCoordinator()
+        defer { coordinator.detach() }
+        let source = MPVVideoSignal(
+            transferFunction: .pq,
+            dolbyVisionProfile: 8,
+            dolbyVisionLevel: 6,
+            dolbyVisionBaseLayerCompatibilityID: 1
+        )
+        update(coordinator, endpoint: endpoint, state: .paused, signal: source, ready: false)
+
+        #expect(endpoint.requests.isEmpty)
+        update(coordinator, endpoint: endpoint, state: .paused, signal: source, ready: false, decoded: .init(transferFunction: .pq))
+
+        #expect(endpoint.requests.count == 1)
     }
 
     @Test
@@ -744,16 +811,18 @@ struct MPVDisplayMatchingLifecycleTests {
         generation: UInt64 = 1,
         tracks: [MPVMediaTrack] = [],
         signal: MPVVideoSignal = .init(primaries: "bt.2020", transferFunction: .pq),
-        ready: Bool = true
+        ready: Bool = true,
+        codec: String = "hevc",
+        decoded: MPVVideoSignal = .unknown
     ) {
         coordinator.update(
             target: endpoint.map(Target.init),
             media: .init(
-                videoCodec: "hevc",
+                videoCodec: codec,
                 dimensions: .init(width: 3840, height: 2160),
                 framesPerSecond: fps,
                 tracks: tracks,
-                hdr: .init(source: signal)
+                hdr: .init(source: signal, decoded: decoded)
             ),
             mediaGeneration: generation,
             playbackRate: playbackRate,

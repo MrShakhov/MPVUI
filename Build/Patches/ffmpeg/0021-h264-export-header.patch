@@ -1,0 +1,97 @@
+Subject: [PATCH] avcodec/h264dec: export the header's profile and color at init
+
+The decoder parsed the parameter sets in the extradata when it opened, but
+set the profile and the color description only with the first slice. The HEVC
+and AV1 decoders export them at once. A caller can now tell what the stream
+declares before it decodes a frame.
+
+The first slice puts the previous color back before it applies its own SPS,
+so decoded frames get the same color as without this.
+
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -419,6 +419,7 @@
+     // extradata/NAL handling
+     h->is_avc = h1->is_avc;
+     h->nal_length_size = h1->nal_length_size;
++    h->color_before_header = h1->color_before_header;
+ 
+     memcpy(&h->poc,        &h1->poc,        sizeof(h->poc));
+ 
+@@ -1112,6 +1113,13 @@
+         h->height = 16 * h->mb_height;
+ 
+         init_dimensions(h);
++
++        if (h->color_before_header.valid) {
++            h->avctx->color_primaries = h->color_before_header.primaries;
++            h->avctx->color_trc       = h->color_before_header.trc;
++            h->avctx->colorspace      = h->color_before_header.space;
++            h->color_before_header.valid = 0;
++        }
+ 
+         if (sps->vui.video_signal_type_present_flag) {
+             h->avctx->color_range = sps->vui.video_full_range_flag > 0 ? AVCOL_RANGE_JPEG
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -380,7 +380,31 @@
+ }
+ 
+ static AVOnce h264_vlc_init = AV_ONCE_INIT;
++
++/* Export what the first SPS declares, as the first slice will. */
++static av_cold void h264_export_header(H264Context *h)
++{
++    AVCodecContext *avctx = h->avctx;
++    const SPS *sps = NULL;
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(h->ps.sps_list) && !sps; i++)
++        sps = h->ps.sps_list[i];
++    if (!sps)
++        return;
+ 
++    avctx->profile = ff_h264_get_profile(sps);
++    if (sps->vui.colour_description_present_flag) {
++        h->color_before_header.valid     = 1;
++        h->color_before_header.primaries = avctx->color_primaries;
++        h->color_before_header.trc       = avctx->color_trc;
++        h->color_before_header.space     = avctx->colorspace;
++
++        avctx->color_primaries = sps->vui.colour_primaries;
++        avctx->color_trc       = sps->vui.transfer_characteristics;
++        avctx->colorspace      = sps->vui.matrix_coeffs;
++    }
++}
++
+ static av_cold int h264_decode_init(AVCodecContext *avctx)
+ {
+     H264Context *h = avctx->priv_data;
+@@ -410,6 +434,7 @@
+                }
+                ret = 0;
+            }
++           h264_export_header(h);
+         }
+     }
+ 
+diff --git a/libavcodec/h264dec.h b/libavcodec/h264dec.h
+--- a/libavcodec/h264dec.h
++++ b/libavcodec/h264dec.h
+@@ -459,6 +459,15 @@
+ 
+     H264ParamSets ps;
+ 
++    /* The color in avctx before the header's was exported. The first slice
++     * puts it back, as its SPS may declare none. */
++    struct {
++        int valid;
++        enum AVColorPrimaries primaries;
++        enum AVColorTransferCharacteristic trc;
++        enum AVColorSpace space;
++    } color_before_header;
++
+     uint16_t *slice_table_base;
+ 
+     H264POCContext poc;

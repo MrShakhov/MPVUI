@@ -562,9 +562,9 @@ diff --git a/video/out/vo.h b/video/out/vo.h
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -87,6 +87,11 @@
- // doesn't look further ahead either (mp_playback_ahead_of_picture()).
- #define AVF_FRAMES_AHEAD_MAX_NS MP_TIME_S_TO_NS(1)
+@@ -76,6 +76,11 @@
+     AVF_PRESENTATION_HOST = 1,
+ };
  
 +// How long an Apple TV and the display behind it take to show a frame, for as
 +// long as the system hasn't told (start_notice()). It is what it told for the
@@ -574,7 +574,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  struct avfoundation_opts {
      int native_dovi_profile7;
      bool composite_osd;
-@@ -390,6 +395,7 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
+@@ -378,6 +383,7 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
      } queued[64];
      int num_queued;
      int most_queued; // so far
@@ -582,7 +582,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      // The pause clock seq of the last pause the core thread applied at once
      // (pause_now): the VO thread doesn't run the timebase on for an older
      // resume it gets to later.
-@@ -933,13 +939,15 @@ static int64_t frames_ahead_ns(struct vo *vo)
+@@ -920,13 +926,15 @@ static int64_t frames_ahead_ns(struct vo *vo)
  static void prepare_sample_time(struct vo *vo, struct vo_frame *frame)
  {
      struct priv *p = vo->priv;
@@ -600,7 +600,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          p->next_sample_pts_ns = clock_ns + p->stretch_ns;
          if (p->stretch_pending && !p->next_is_redraw) {
              int64_t begin = p->last_sample_pts_ns + MPMAX(p->pool_frame_duration_ns, 1);
-@@ -957,6 +965,10 @@ static void prepare_sample_time(struct vo *vo, struct vo_frame *frame)
+@@ -944,6 +952,10 @@ static void prepare_sample_time(struct vo *vo, struct vo_frame *frame)
          return;
      }
      p->host_replace_paused = paused && p->presentation_host;
@@ -611,7 +611,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  }
  
  static void sample_buffer_renderer_flush(AVSampleBufferDisplayLayer *displayLayer,
-@@ -1036,6 +1048,30 @@ static bool wants_frame(struct vo *vo)
+@@ -1023,6 +1035,30 @@ static bool wants_frame(struct vo *vo)
      return false;
  }
  
@@ -642,7 +642,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  static void recover_display_layer(struct vo *vo, const char *reason, bool force)
  {
      struct priv *p = vo->priv;
-@@ -1413,7 +1449,8 @@ static void record_deadline_drop(struct vo *vo)
+@@ -1400,7 +1436,8 @@ static void record_deadline_drop(struct vo *vo)
  
  // The timebase stands still, so the layer doesn't drain, and a frame queued for
  // after the pause has no deadline. It goes in although the layer isn't ready:
@@ -652,7 +652,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  static bool layer_stopped(struct priv *p)
  {
      return p->next_queued_before_pause || pause_pending(p) ||
-@@ -3714,6 +3751,7 @@ static int preinit(struct vo *vo)
+@@ -3686,6 +3723,7 @@ static int preinit(struct vo *vo)
      // resume, and the core's deadlines after a scheduled resume begin at its
      // time.
      vo->scheduled_resume = true;
@@ -660,7 +660,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      reset_media_timing(p);
      CMTimebaseSetTime(p->timebase, cm_time_from_ns(p->presentation_host ? mp_time_ns() : 0));
      CMTimebaseSetRate(p->timebase, p->presentation_host ? 1.0 : 0.0);
-@@ -4344,10 +4382,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -4316,10 +4354,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      bool redraw_during_reset = p->reset_flush_pending && p->next_is_redraw;
      // A stepped frame (still), and the first one after a seek or at the start
      // (none before it), is what the pause is to show. A stepped one only once
@@ -674,7 +674,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          queued_after(p, cm_time_to_ns(CMTimebaseGetTime(p->timebase))));
      if (!frame->current || (frame->repeat && !frame->redraw) || redraw_during_reset) {
          p->next_pts = MP_NOPTS_VALUE;
-@@ -4373,7 +4412,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -4345,7 +4384,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      // Bound the phase error against each original deadline so it cannot drift.
      int64_t deadline = frame->pts > 0 ? frame->pts : mp_time_ns();
      bool continuous = false;
@@ -684,7 +684,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
          !frame->display_synced && frame->pts > 0 && frame->duration > 0 &&
          media_pts_is_valid(pts)) {
          if (p->expected_host_ns && pts > p->next_pts && p->next_timebase_rate_valid &&
-@@ -4753,6 +4793,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4716,6 +4756,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
      .pause_now = pause_now,
      .frame_handed_over = frame_handed_over,
      .wants_frame = wants_frame,
