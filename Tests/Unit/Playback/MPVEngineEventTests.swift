@@ -2,6 +2,7 @@ import Foundation
 import Libmpv
 @testable import MPVCore
 @testable import MPVUI
+import Synchronization
 import Testing
 
 @Suite(.tags(.unit), .serialized)
@@ -27,6 +28,38 @@ struct MPVEngineEventTests {
             }
             #expect(engine.fileLocalPlaybackPolicyOverrides.isEmpty)
             #expect(engine.desiredProperties == ["cache-secs": "18"])
+        }
+    }
+
+    /// mpv waits for the answer without a limit.
+    @Test(arguments: ["playing", "replaced", "stopped", "metal"])
+    func `every hook of opened decoders is answered`(_ item: String) throws {
+        let engine = MPVSession(configuration: .init(videoOutput: item == "metal" ? .metal : .sampleBuffer)) { _ in }
+        let handle = try #require(mpv_create())
+        defer { mpv_destroy(handle) }
+        engine.queue.sync {
+            engine.handle = handle
+            defer { engine.handle = nil }
+            engine.playbackRequestIsActive = item != "stopped"
+            engine.requestedPlaylistEntryID = 2
+            engine.activePlaylistEntryID = item == "replaced" ? 1 : 2
+            let answers = Mutex<[UInt64]>([])
+            engine.native.continueHook = { _, id in
+                answers.withLock { $0.append(id) }
+                return 0
+            }
+            MPVSession.decodersOpenedHook.withCString { name in
+                var hook = mpv_event_hook(name: name, id: 7)
+                withUnsafeMutablePointer(to: &hook) { pointer in
+                    var event = mpv_event()
+                    event.event_id = MPV_EVENT_HOOK
+                    event.data = UnsafeMutableRawPointer(pointer)
+                    engine.handleEvent(event)
+                }
+            }
+            #expect(answers.withLock { $0 } == [7])
+            #expect(engine.pendingPreloadHookID == nil)
+            #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == (item == "playing" ? 1 : 0))
         }
     }
 

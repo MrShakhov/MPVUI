@@ -1,7 +1,9 @@
 import CoreMedia
 import Foundation
+import Libmpv
 @testable import MPVCore
 @testable import MPVUI
+import Synchronization
 import Testing
 
 @Suite(.tags(.integration), .serialized)
@@ -131,6 +133,50 @@ struct MPVHeadlessPlaybackTests {
                 engine.queue.sync { engine.pendingPreloadHookID != nil && engine.lifecycleDiagnostics.loadCommands == 2 }
             }
         }
+    }
+
+    /// The native player holds a file once its decoders are open. Here nobody answers for one that is stopped or closed.
+    /// A replacement and a quit come before the answer.
+    @Test(arguments: ["stop", "replace", "close", "quit"])
+    func `a load held with open decoders ends when cancelled`(action: String) async throws {
+        let engine = MPVSession(configuration: .init(additionalOptions: ["ao": "null"], videoOutput: .sampleBuffer)) { _ in }
+        defer { engine.shutdownSynchronously() }
+        let held = Mutex<(answers: Int, id: UInt64?)>((0, nil))
+        engine.queue.sync {
+            engine.native.continueHook = { handle, id in
+                let isHeld = held.withLock {
+                    $0.answers += 1
+                    if $0.answers == 2 { $0.id = id }
+                    return $0.answers == 2
+                }
+                return isHeld ? 0 : mpv_hook_continue(handle, id)
+            }
+        }
+        try engine.load(TestPaths.testMedia("audio-pcm-stereo.mka"), playAutomatically: true, startTime: nil, generation: 1)
+        try await eventually("held with open decoders") { held.withLock { $0.id != nil } }
+        engine.queue.sync { #expect(!engine.isFileLoaded && !engine.hasPlaybackStarted) }
+
+        switch action {
+        case "stop": engine.stop(generation: 2)
+
+        case "close": engine.shutdownSynchronously()
+
+        default:
+            if action == "quit" {
+                engine.performCommand("quit", arguments: [])
+            } else {
+                try engine.load(TestPaths.testMedia("audio-pcm-stereo.mka"), playAutomatically: true, startTime: nil, generation: 2)
+            }
+            try engine.queue.sync {
+                let id = try #require(held.withLock { $0.id })
+                #expect(mpv_hook_continue(engine.handle, id) == 0)
+            }
+        }
+
+        try await eventually("nothing holds the player") {
+            engine.queue.sync { action == "replace" ? engine.hasPlaybackStarted : engine.handle == nil }
+        }
+        #expect(engine.queue.sync { engine.fatalPlaybackError == nil })
     }
 
     @Test(arguments: ["typed", "property", "command"])

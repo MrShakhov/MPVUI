@@ -2,6 +2,7 @@ import CoreMedia
 import Foundation
 @testable import MPVCore
 @testable import MPVUI
+import Observation
 import Testing
 
 @Suite(.tags(.integration), .serialized)
@@ -41,6 +42,32 @@ struct MPVDisplayPreparationTests {
         func endSwitch() {
             isModeSwitchInProgress = false
             onChange?()
+        }
+    }
+
+    /// Keeps every value of the media information that another one replaces.
+    /// The first frame may follow a hint within milliseconds, so the time of a request tells too little.
+    @MainActor
+    private final class MediaRecorder {
+
+        private(set) var values: [MPVMediaInformation] = []
+        private let player: MPVPlayer
+
+        init(_ player: MPVPlayer) {
+            self.player = player
+            observe()
+        }
+
+        private func observe() {
+            withObservationTracking { _ = player.mediaInformation } onChange: { [weak self] in
+                // Called on the main actor before the new value is set.
+                MainActor.assumeIsolated { self?.record() }
+            }
+        }
+
+        private func record() {
+            values.append(player.mediaInformation)
+            observe()
         }
     }
 
@@ -258,7 +285,7 @@ struct MPVDisplayPreparationTests {
         fixture.surface.displayMatchingTargetOverrideForTesting = target
         try fixture.player.load(TestPaths.testMedia(item.file), playAutomatically: false)
         try await eventually("first frame decoded") {
-            fixture.player.isPlaybackReady && fixture.player.mediaInformation.hdr.decoded != .unknown
+            fixture.player.isPlaybackReady && fixture.player.mediaInformation.hdr.decoded != .unknown && !target.requests.isEmpty
         }
         let format = try #require(target.requests.compactMap(\.self).first?.makeFormatDescription())
         let transfer = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
@@ -266,6 +293,29 @@ struct MPVDisplayPreparationTests {
 
         #expect(target.requests.count == 1)
         #expect(hdr.contains { $0 as String == transfer } == item.isHDR)
+    }
+
+    /// The core answers no reads while it decodes the first frames, longest after a start inside a long group of pictures.
+    @Test(arguments: [
+        ("video-h264-long-gop.mkv", 9.5),
+        ("video-h264-long-gop.mkv", 0),
+        ("color-hdr10.mkv", 0),
+    ] as [(String, Double)])
+    func `a display hint is known before the first frame`(file: String, start: Double) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            videoOutput: .sampleBuffer
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        let recorder = MediaRecorder(player)
+        try player.load(TestPaths.testMedia(file), playAutomatically: true, startTime: .seconds(start))
+        try await eventually("playing") { player.state == .playing && player.hasVideoFrame }
+
+        #expect(recorder.values.contains {
+            $0.hdr.decoded == .unknown && MPVDisplayMatchingContent.knowsDynamicRange(of: $0)
+                && MPVDisplayMatchingContent(media: $0, outputUsesHDR: true, videoOutput: .sampleBuffer) != nil
+        })
     }
 
     /// The header declares HDR, and the frames bring parameter sets that declare nothing.
