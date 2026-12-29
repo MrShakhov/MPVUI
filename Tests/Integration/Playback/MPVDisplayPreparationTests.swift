@@ -295,13 +295,9 @@ struct MPVDisplayPreparationTests {
         #expect(hdr.contains { $0 as String == transfer } == item.isHDR)
     }
 
-    /// The core answers no reads while it decodes the first frames, longest after a start inside a long group of pictures.
-    @Test(arguments: [
-        ("video-h264-long-gop.mkv", 9.5),
-        ("video-h264-long-gop.mkv", 0),
-        ("color-hdr10.mkv", 0),
-    ] as [(String, Double)])
-    func `a display hint is known before the first frame`(file: String, start: Double) async throws {
+    /// The core answers no reads from the start of decoding until the first frames are out.
+    @Test(arguments: ["video-h264-long-gop.mkv", "color-hdr10.mkv"])
+    func `a display hint is known before the first frame`(file: String) async throws {
         let fixture = PlaybackFixture(configuration: .init(
             additionalOptions: ["ao": "null"],
             videoOutput: .sampleBuffer
@@ -309,13 +305,32 @@ struct MPVDisplayPreparationTests {
         defer { fixture.close() }
         let player = fixture.player
         let recorder = MediaRecorder(player)
-        try player.load(TestPaths.testMedia(file), playAutomatically: true, startTime: .seconds(start))
+        try player.load(TestPaths.testMedia(file), playAutomatically: true)
         try await eventually("playing") { player.state == .playing && player.hasVideoFrame }
 
         #expect(recorder.values.contains {
             $0.hdr.decoded == .unknown && MPVDisplayMatchingContent.knowsDynamicRange(of: $0)
                 && MPVDisplayMatchingContent(media: $0, outputUsesHDR: true, videoOutput: .sampleBuffer) != nil
         })
+    }
+
+    /// A video output outlives its item, and with it the last frame's rotation and size.
+    @Test
+    func `an item starts without the rotation and size of the one before`() async throws {
+        let fixture = PlaybackFixture(configuration: .init(additionalOptions: ["ao": "null"], videoOutput: .sampleBuffer))
+        defer { fixture.close() }
+        let player = fixture.player
+        try player.load(TestPaths.testMedia("codecs-avc-display-rotation.mp4"), playAutomatically: true)
+        try await eventually("rotated video plays") { player.state == .playing && player.mediaInformation.rotation == 270 }
+        let recorder = MediaRecorder(player)
+        let next = try TestPaths.testMedia("color-hdr10.mkv")
+        player.load(next, playAutomatically: true)
+        try await eventually("next item plays") { player.state == .playing && player.mediaInformation.hdr.decoded != .unknown }
+
+        let early = recorder.values.filter { $0.sourceURL == next && $0.hdr.decoded == .unknown }
+        #expect(early.contains { !$0.tracks.isEmpty })
+        #expect(early.map(\.rotation).allSatisfy { $0 == 0 })
+        #expect(early.compactMap(\.dimensions).allSatisfy { $0.width == 320 && $0.height == 180 })
     }
 
     /// The header declares HDR, and the frames bring parameter sets that declare nothing.

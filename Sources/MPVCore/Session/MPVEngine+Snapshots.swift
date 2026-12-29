@@ -467,7 +467,8 @@ package extension MPVSession {
         // Dimensions and rotation are part of these nodes. Reuse the same
         // snapshots instead of making another libmpv call for each field.
         let parameters = videoParameters?.mapValue
-        let outputParameters = videoOutputParameters?.mapValue
+        // The output keeps the previous item's parameters until this one starts.
+        let outputParameters = hasPlaybackStarted ? videoOutputParameters?.mapValue : nil
         let width = parameters?["w"]?.integerValue ?? outputParameters?["w"]?.integerValue ?? 0
         let height = parameters?["h"]?.integerValue ?? outputParameters?["h"]?.integerValue ?? 0
         let dimensions: MPVVideoDimensions? =
