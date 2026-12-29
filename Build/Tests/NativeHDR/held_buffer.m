@@ -2,8 +2,10 @@
  * last, which the layer may still hold while its own thread reads and adds
  * attachments. The production tagging must never change such a buffer: it
  * hands it over as it is when it already carries every tag, and tags a copy
- * when it needs one now. */
+ * when it needs one now. The subtitle layer's cached raster is handed over
+ * again the same way: it gets its tags once, when it is created. */
 #import <Foundation/Foundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #include <assert.h>
 #include <stdbool.h>
@@ -46,6 +48,7 @@ struct mp_image_params {
 struct vo {
     struct mp_image_params *params;
 };
+#define MP_ERR(vo, ...) ((void)(vo), fprintf(stderr, __VA_ARGS__))
 #include "held_buffer_functions.h"
 
 static CVPixelBufferRef make_buffer(void) {
@@ -86,6 +89,33 @@ static bool same_pixels(CVPixelBufferRef a, CVPixelBufferRef b) {
     return same;
 }
 
+// The subtitle layer's raster: every sample made from it, a paused redraw's
+// included, leaves the buffer unchanged and still describes the tags.
+static void check_osd_raster(struct vo *vo, bool anamorphic) {
+    CVPixelBufferRef raster = NULL;
+    NSDictionary *attributes = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+    assert(CVPixelBufferCreate(NULL, 64, 32, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attributes,
+                               &raster) == kCVReturnSuccess);
+    tag_osd_image(vo, raster);
+    watched = raster;
+    writes = 0;
+    for (int redraw = 0; redraw < 3; redraw++) {
+        CMSampleBufferRef sample = create_osd_image_sample(vo, raster, redraw);
+        assert(sample && CMSampleBufferGetImageBuffer(sample) == raster);
+        CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+        CFTypeRef par = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_PixelAspectRatio);
+        assert(!!par == anamorphic);
+        CFTypeRef transfer = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_TransferFunction);
+        assert(transfer && CFEqual(transfer, kCMFormatDescriptionTransferFunction_sRGB));
+        CFRelease(sample);
+    }
+    assert(writes == 0);
+    assert(avf_attachment_equals(raster, kCVImageBufferAlphaChannelModeKey,
+                                 kCVImageBufferAlphaChannelMode_PremultipliedAlpha));
+    watched = NULL;
+    CVPixelBufferRelease(raster);
+}
+
 int main(void) {
     @autoreleasepool {
         struct mp_image_params params = {
@@ -94,6 +124,10 @@ int main(void) {
             .color = {.transfer = PL_COLOR_TRC_PQ},
         };
         struct vo vo = {.params = &params};
+        check_osd_raster(&vo, true);
+        struct mp_image_params square = {.w = 64, .h = 32, .p_w = 1, .p_h = 1};
+        check_osd_raster(&(struct vo){.params = &square}, false);
+
         CVPixelBufferRef decoded = make_buffer();
         uint8_t rpu_bytes[] = {0x19, 0x08};
         CFDataRef rpu = CFDataCreate(NULL, rpu_bytes, sizeof(rpu_bytes));
@@ -155,7 +189,7 @@ int main(void) {
 
         CVPixelBufferRelease(lost);
         CVPixelBufferRelease(decoded);
-        puts("Held buffer: redraws leave the layer's buffer unchanged, and tags it needs go on a copy passed");
+        puts("Held buffer: redraws leave the layers' buffers unchanged, and tags a frame needs go on a copy passed");
     }
     return 0;
 }
