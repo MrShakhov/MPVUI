@@ -1,5 +1,6 @@
 #if os(macOS)
 import Foundation
+import Libmpv
 @testable import MPVCore
 @testable import MPVUI
 import Testing
@@ -205,9 +206,12 @@ struct MPVHardwareReturnTests {
         try await eventually("a new decoder", timeout: .seconds(4)) { film.seeks == seeks + 1 && film.decoder == film.hardware }
     }
 
-    @Test(arguments: [false, true])
-    func `a film opened in the background gets its hardware decoder at the return`(isPlaying: Bool) async throws {
-        let film = try await Film(isAllowed: false, isInBackground: true)
+    @Test(arguments: [false, true], [false, true])
+    func `a film opened in the background gets its hardware decoder at the return`(
+        isAlreadyLoading: Bool,
+        isPlaying: Bool
+    ) async throws {
+        let film = try await Film(isAllowed: false, background: isAlreadyLoading ? .whileLoading : .beforeLoad)
         defer { film.close() }
         #expect(film.decoder == "no")
         if isPlaying {
@@ -293,7 +297,15 @@ struct MPVHardwareReturnTests {
 @MainActor
 private final class Film {
 
-    static let pictureDuration = 1.0 / 24
+    enum Background {
+
+        case never
+        case beforeLoad
+        case whileLoading
+    }
+
+    /// 24 pictures a second. Matroska rounds their times to milliseconds, so some last 42 ms.
+    static let pictureDuration = 1.0 / 24 + 0.001
 
     let fixture: PlaybackFixture
     let target = MPVDisplayPreparationTests.Target()
@@ -313,7 +325,7 @@ private final class Film {
         output: MPVPlayerConfiguration.VideoOutput = .sampleBuffer,
         at start: Duration = .seconds(1),
         isAllowed: Bool = true,
-        isInBackground: Bool = false,
+        background: Background = .never,
         options: [String: String] = [:]
     ) async throws {
         try #require(DecoderSessions.observe())
@@ -325,14 +337,28 @@ private final class Film {
         ))
         target.startsSwitchOnApply = false
         fixture.surface.displayMatchingTargetOverrideForTesting = target
-        fixture.player.engine?.setInBackground(isInBackground)
+        let engine = fixture.player.engine!
+        engine.setInBackground(background == .beforeLoad)
+        if background == .whileLoading {
+            // The file has started, and mpv waits for the answer before it decodes.
+            engine.queue.sync {
+                engine.native.continueHook = { [weak engine] _, hook in
+                    engine?.setInBackground(true)
+                    engine?.queue.async {
+                        guard let handle = engine?.handle else { return }
+
+                        mpv_hook_continue(handle, hook)
+                    }
+                    return 0
+                }
+            }
+        }
         do {
             try await fixture.loadPaused(TestPaths.testMedia("video-h264-long-gop.mkv"), at: start)
         } catch {
             fixture.close()
             throw error
         }
-        let engine = fixture.player.engine!
         hardware = engine.queue.sync { engine.getString("hwdec-current") }
     }
 

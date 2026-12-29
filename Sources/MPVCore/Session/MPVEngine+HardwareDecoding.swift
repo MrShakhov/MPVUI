@@ -10,12 +10,16 @@ package extension MPVSession {
     /// the file in software, since it can't know that the system allows a new session again.
     ///
     /// A file goes back to hardware when the app returns, if it was in hardware before or if it was
-    /// opened in the background, where it couldn't be.
+    /// loading in the background, where it couldn't be.
     func setInBackground(_ isInBackground: Bool) {
         queue.async { [weak self] in
             guard let self, !self.isClosed else { return }
 
             self.isInBackground = isInBackground
+            if isInBackground, !self.hasPlaybackStarted {
+                // A file that still loads opens its decoder in the background.
+                self.canDecodeInHardware = true
+            }
             self.hardwareReturn = !isInBackground && self.canDecodeInHardware ? self.videoReadPosition : nil
             self.returnToHardwareIfReady()
         }
