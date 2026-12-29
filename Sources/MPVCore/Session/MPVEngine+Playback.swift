@@ -574,6 +574,25 @@ package extension MPVSession {
         }
     }
 
+    /// Keeps the first frame behind the display request, which the presentation makes on the main thread.
+    /// The answer doesn't depend on the presentation, so a replaced item or a missing surface can't withhold it.
+    func continueDecodingAfterDisplayRequest(_ hook: UInt64) {
+        pendingDecodersHookID = hook
+        publish(.displayHintAvailable)
+        DispatchQueue.main.async { [weak self] in
+            // An automatic preparation starts in a task that a busy main thread may have queued just now.
+            Task { @MainActor in
+                self?.queue.async {
+                    // A client created since then has other hooks.
+                    guard let self, let handle = self.handle, self.pendingDecodersHookID == hook else { return }
+
+                    self.pendingDecodersHookID = nil
+                    self.continuePreload(hook, on: handle, startingPlayback: self.isRequestedPlaylistEntryActive)
+                }
+            }
+        }
+    }
+
     func startSecurityScopedAccessIfNeeded(for url: URL) {
         guard securityScopedURL == nil, platform.beginSourceAccess(url) else {
             return

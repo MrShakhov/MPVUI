@@ -1578,6 +1578,9 @@ extension MPVPlayer {
         case .prepareDisplayForAutoplay:
             prepareDisplayForAutoplay()
 
+        case .displayHintAvailable:
+            _ = renderingPlatformSurface?.displayMatchingForPreparation()
+
         case .playbackReady, .seekCompleted, .externalTrackLoaded, .videoShaders, .log:
             break
 

@@ -57,6 +57,7 @@ public final class MPVSession: @unchecked Sendable {
     package var needsSourceLoad = false
     // Held after demuxing, before track selection or decoder creation.
     package var pendingPreloadHookID: UInt64?
+    package var pendingDecodersHookID: UInt64?
     // A stopped player keeps its source and surface for replay without keeping
     // native decoder/renderer allocations alive. Geometry updates cannot restart it.
     package var isStoppedForResourceRelease = false

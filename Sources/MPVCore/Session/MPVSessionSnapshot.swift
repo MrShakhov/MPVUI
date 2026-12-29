@@ -163,7 +163,7 @@ public struct MPVSessionSnapshot: Equatable, Sendable {
         case let .playbackReady(value):
             isPlaybackReady = value
 
-        case .prepareDisplayForAutoplay, .seekCompleted, .externalTrackLoaded:
+        case .prepareDisplayForAutoplay, .displayHintAvailable, .seekCompleted, .externalTrackLoaded:
             break
 
         case let .buffer(value):

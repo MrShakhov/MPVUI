@@ -271,6 +271,7 @@ package extension MPVSession {
             }
 
             handle = nil
+            pendingDecodersHookID = nil
             cancelAudioStartupObservation()
             mpv_set_wakeup_callback(oldHandle, nil, nil)
             mpv_wakeup(oldHandle)

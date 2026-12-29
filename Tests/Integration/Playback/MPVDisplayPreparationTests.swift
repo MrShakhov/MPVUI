@@ -1,8 +1,10 @@
 import CoreMedia
 import Foundation
+import Libmpv
 @testable import MPVCore
 @testable import MPVUI
 import Observation
+import Synchronization
 import Testing
 
 @Suite(.tags(.integration), .serialized)
@@ -16,6 +18,7 @@ struct MPVDisplayPreparationTests {
         var startsSwitchOnApply = true
         var requests: [MPVDisplayMatchingContent?] = []
         var onChange: (@MainActor () -> Void)?
+        var onApply: (@MainActor () -> Void)?
 
         var identity: ObjectIdentifier {
             ObjectIdentifier(self)
@@ -23,6 +26,7 @@ struct MPVDisplayPreparationTests {
 
         func apply(_ content: MPVDisplayMatchingContent?) -> Bool {
             requests.append(content)
+            onApply?()
             if content != nil, startsSwitchOnApply {
                 isModeSwitchInProgress = true
             }
@@ -295,13 +299,9 @@ struct MPVDisplayPreparationTests {
         #expect(hdr.contains { $0 as String == transfer } == item.isHDR)
     }
 
-    /// The core answers no reads while it decodes the first frames, longest after a start inside a long group of pictures.
-    @Test(arguments: [
-        ("video-h264-long-gop.mkv", 9.5),
-        ("video-h264-long-gop.mkv", 0),
-        ("color-hdr10.mkv", 0),
-    ] as [(String, Double)])
-    func `a display hint is known before the first frame`(file: String, start: Double) async throws {
+    /// The core answers no reads from the start of decoding until the first frames are out.
+    @Test(arguments: ["video-h264-long-gop.mkv", "color-hdr10.mkv"])
+    func `a display hint is known before the first frame`(file: String) async throws {
         let fixture = PlaybackFixture(configuration: .init(
             additionalOptions: ["ao": "null"],
             videoOutput: .sampleBuffer
@@ -309,13 +309,74 @@ struct MPVDisplayPreparationTests {
         defer { fixture.close() }
         let player = fixture.player
         let recorder = MediaRecorder(player)
-        try player.load(TestPaths.testMedia(file), playAutomatically: true, startTime: .seconds(start))
+        try player.load(TestPaths.testMedia(file), playAutomatically: true)
         try await eventually("playing") { player.state == .playing && player.hasVideoFrame }
 
         #expect(recorder.values.contains {
             $0.hdr.decoded == .unknown && MPVDisplayMatchingContent.knowsDynamicRange(of: $0)
                 && MPVDisplayMatchingContent(media: $0, outputUsesHDR: true, videoOutput: .sampleBuffer) != nil
         })
+    }
+
+    /// Decoding goes on only once the hook is answered. A busy main thread queues the preparation behind the hint.
+    @Test(arguments: ["paused", "automatic"], [false, true])
+    func `decoding waits for the display request`(start: String, mainThreadIsBusy: Bool) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            videoOutput: .sampleBuffer
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        let engine = try #require(player.engine)
+        let target = Target()
+        target.startsSwitchOnApply = false
+        fixture.surface.displayMatchingTargetOverrideForTesting = target
+        let requests = Mutex(0)
+        target.onApply = { requests.withLock { $0 += 1 } }
+        let answers = Mutex<[Int]>([])
+        engine.queue.sync {
+            engine.native.continueHook = { handle, id in
+                answers.withLock { $0.append(requests.withLock { $0 }) }
+                return mpv_hook_continue(handle, id)
+            }
+        }
+
+        let url = try TestPaths.testMedia("color-hdr10.mkv")
+        if start == "paused" {
+            player.load(url, playAutomatically: false)
+            Task { await player.prepareDisplayMatching() }
+        } else {
+            // The player waits like this on tvOS only.
+            engine.load(url, playAutomatically: true, startTime: nil, generation: player.generation, waitForDisplayMatching: true)
+        }
+        if mainThreadIsBusy {
+            // Lets the task above start its preparation first, as an application's would.
+            await Task.yield()
+            usleep(300_000)
+        }
+        try await eventually("frame ready") { player.hasVideoFrame && answers.withLock { $0.count } == 2 }
+
+        #expect(answers.withLock { $0 } == [0, 1])
+    }
+
+    /// A video output outlives its item, and with it the last frame's rotation and size.
+    @Test
+    func `an item starts without the rotation and size of the one before`() async throws {
+        let fixture = PlaybackFixture(configuration: .init(additionalOptions: ["ao": "null"], videoOutput: .sampleBuffer))
+        defer { fixture.close() }
+        let player = fixture.player
+        try player.load(TestPaths.testMedia("codecs-avc-display-rotation.mp4"), playAutomatically: true)
+        try await eventually("rotated video plays") { player.state == .playing && player.mediaInformation.rotation == 270 }
+        let recorder = MediaRecorder(player)
+        let next = try TestPaths.testMedia("color-hdr10.mkv")
+        player.load(next, playAutomatically: true)
+        try await eventually("next item plays") { player.state == .playing && player.mediaInformation.hdr.decoded != .unknown }
+
+        let early = recorder.values.filter { $0.sourceURL == next && $0.hdr.decoded == .unknown }
+        #expect(early.contains { !$0.tracks.isEmpty })
+        #expect(early.map(\.rotation).allSatisfy { $0 == 0 })
+        #expect(early.compactMap(\.dimensions).allSatisfy { $0.width == 320 && $0.height == 180 })
     }
 
     /// The header declares HDR, and the frames bring parameter sets that declare nothing.

@@ -192,6 +192,11 @@ package extension MPVSession {
                 // Display matching needs what the file declares before that.
                 if isActive, videoOutput == .sampleBuffer {
                     refreshMediaInformation()
+                    // A start that nothing holds must not wait for the main thread.
+                    if case .presentation = updateDelivery, isWaitingForDisplayPreparation || !shouldAutoPlay {
+                        continueDecodingAfterDisplayRequest(hook.id)
+                        return
+                    }
                 }
                 continuePreload(hook.id, on: handle, startingPlayback: isActive)
                 return

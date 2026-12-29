@@ -32,18 +32,27 @@ struct MPVEngineEventTests {
     }
 
     /// mpv waits for the answer without a limit.
-    @Test(arguments: ["playing", "replaced", "stopped", "metal"])
-    func `every hook of opened decoders is answered`(_ item: String) throws {
-        let engine = MPVSession(configuration: .init(videoOutput: item == "metal" ? .metal : .sampleBuffer)) { _ in }
+    @Test(arguments: ["playing", "replaced", "stopped", "metal", "paused", "held", "replaced later", "no presentation"])
+    func `every hook of opened decoders is answered`(_ item: String) async throws {
+        let configuration = MPVPlayerConfiguration(
+            automaticallyPlays: item != "paused",
+            videoOutput: item == "metal" ? .metal : .sampleBuffer
+        )
+        let engine = MPVSession(configuration: configuration) { _ in }
         let handle = try #require(mpv_create())
         defer { mpv_destroy(handle) }
+        let answers = Mutex<[UInt64]>([])
+        let waitsForDisplay = ["paused", "held", "replaced later"].contains(item)
+        let snapshots = ["replaced", "stopped", "metal"].contains(item) ? 0 : 1
         engine.queue.sync {
             engine.handle = handle
-            defer { engine.handle = nil }
+            if item == "no presentation" {
+                engine.updateDelivery = .observersOnly
+            }
             engine.playbackRequestIsActive = item != "stopped"
+            engine.isWaitingForDisplayPreparation = !["playing", "paused"].contains(item)
             engine.requestedPlaylistEntryID = 2
             engine.activePlaylistEntryID = item == "replaced" ? 1 : 2
-            let answers = Mutex<[UInt64]>([])
             engine.native.continueHook = { _, id in
                 answers.withLock { $0.append(id) }
                 return 0
@@ -57,10 +66,16 @@ struct MPVEngineEventTests {
                     engine.handleEvent(event)
                 }
             }
-            #expect(answers.withLock { $0 } == [7])
+            #expect(answers.withLock { $0 } == (waitsForDisplay ? [] : [7]))
             #expect(engine.pendingPreloadHookID == nil)
-            #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == (item == "playing" ? 1 : 0))
+            #expect(engine.lifecycleDiagnostics.engineActivity.mediaSnapshots == snapshots)
+            if item == "replaced later" {
+                engine.requestedPlaylistEntryID = 3
+                engine.currentGeneration += 1
+            }
         }
+        try await eventually("answered") { answers.withLock { $0 } == [7] }
+        engine.queue.sync { engine.handle = nil }
     }
 
     @Test(arguments: ["fatal", "pause", "seek", "overflow", "replace", "reconfigure"])
