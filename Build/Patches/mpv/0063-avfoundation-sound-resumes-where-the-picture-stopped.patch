@@ -1,0 +1,165 @@
+Subject: [PATCH] ao_avfoundation: resume the sound where the picture stopped
+
+The picture stops at the core's own time of a pause. The synchronizer takes that
+moment only as an order to stop now, and stops a few ms later. After the resume
+the sound was ahead of the picture by that much, and more after every pause.
+
+The core tells the output when the pause came. The output works out where the
+sound was then, and the resume starts its clock from there. What the renderer has
+played past it is at most heard twice.
+
+This is for PCM on a route that keeps its samples over a pause. Wireless routes
+queue again from what was heard last. Passthrough isn't aligned: AVPlayer starts
+again where its item stopped.
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -197,6 +197,7 @@ @implementation AVPPositionProbe
+     // AOCONTROL_PRIME: samples wait for the stopped clock to start, and more are
+     // still read ahead.
+     bool pcm_holds, pcm_priming;
++    int64_t pcm_paused_position; // where the clock was when a pause came, or -1
+     double opt_max_lookahead;
+ 
+     // Start at a host time (unpause-host-time), on p->queue: the synchronizer
+@@ -1528,7 +1529,7 @@ static void pcm_check_renderer(struct ao *ao)
+ static bool pcm_init_feeding(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+-    p->end_time_av = -1;
++    p->end_time_av = p->pcm_paused_position = -1;
+ 
+     if (p->opt_max_lookahead > 0) {
+         double lookahead = MPMAX(p->opt_max_lookahead, ao->def_buffer);
+@@ -1795,6 +1796,7 @@ static void pcm_run(struct ao *ao, int64_t start_at, int64_t from, const char *k
+ {
+     struct priv *p = ao->priv;
+     end_scheduled_start(ao);
++    p->pcm_paused_position = -1;
+     int64_t now = mp_time_ns();
+     if (from < 0 && start_at > now) {
+         CMTime at = [p->synchronizer currentTime];
+@@ -1841,6 +1843,19 @@ static void pcm_begin_epoch(struct ao *ao)
+         [p->synchronizer setRate:0];
+ }
+ 
++// Where the running clock stood when the pause that is applied now came, or -1.
++static int64_t pcm_pause_position(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    CMTime time = [p->synchronizer currentTime];
++    int64_t since = mp_time_ns() - ao->paused_at_ns;
++    if (p->end_time_av < 0 || p->synchronizer.rate == 0 || !CMTIME_IS_NUMERIC(time))
++        return -1;
++    int64_t now = CMTimeGetNanoseconds(time);
++    // The clock can still be parked before its first sample.
++    return now > since ? now - since : -1;
++}
++
+ static void pcm_stop(struct ao *ao);
+ 
+ static void pcm_start(struct ao *ao)
+@@ -1892,6 +1907,7 @@ static void pcm_stop(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     pcm_end_prime(p);
++    p->pcm_paused_position = -1;
+     pcm_set_feeding(ao, false);
+     end_scheduled_start(ao);
+     if (p->synchronizer.rate != 0)
+@@ -1964,7 +1980,7 @@ static void pcm_set_pause(struct ao *ao, bool paused)
+     void (^block)(void) = ^{
+         if (paused) {
+             bool started = p->start.at_ns <= mp_time_ns();
+-            int64_t begin = p->start.media_ns;
++            int64_t stop = started ? pcm_pause_position(ao) : p->start.media_ns;
+             if (p->end_time_av >= 0)
+                 ao_update_streaming_clock(ao, pcm_remaining(p, pcm_read_clock(p)), 0, true);
+             int64_t before = mp_time_ns();
+@@ -1975,7 +1991,15 @@ static void pcm_set_pause(struct ao *ao, bool paused)
+             if (started)
+                 [p->synchronizer setRate:0];
+             else
+-                [p->synchronizer setRate:0 time:CMTimeFromNanoseconds(begin)];
++                [p->synchronizer setRate:0 time:CMTimeFromNanoseconds(stop)];
++            if (stop >= 0 && (!started || !p->pcm_history)) {
++                // The clock ran on after the picture had stopped. Both go on at
++                // one moment, so the sound does from where it stood then.
++                p->pcm_observed_position = MPMIN(p->pcm_observed_position, stop);
++                p->pcm_paused_position = stop;
++                if (p->end_time_av >= 0)
++                    ao_update_streaming_clock(ao, p->end_time_av - stop, 0, true);
++            }
+             if (p->pcm_history && CFArrayGetCount(p->pcm_history)) {
+                 CMTime raw = [p->synchronizer currentTime];
+                 bool late = mp_time_ns() - before >= PCM_WAIT_NS;
+@@ -1985,7 +2009,8 @@ static void pcm_set_pause(struct ao *ao, bool paused)
+         } else {
+             // Paused by the driver and then primed: after an underrun, say.
+             bool primed = pcm_end_prime(p);
+-            int64_t from = primed || p->pcm_resume_anchor ? p->pcm_observed_position : -1;
++            int64_t from = primed || p->pcm_resume_anchor ? p->pcm_observed_position
++                                                          : p->pcm_paused_position;
+             if (!p->pcm_buffered_start || p->end_time_av >= 0)
+                 pcm_run(ao, start_at, from, primed ? "primed" : "warm");
+             p->pcm_resume_anchor = false;
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -662,7 +662,9 @@ bool ao_can_start_at_host_time(struct ao *ao)
+ 
+ // at_ns: for an unpause, the later mp_time_ns() at which the output starts (see
+ // ao_can_start_at_host_time()), or 0 for now. The delay reported meanwhile
+-// includes the wait, so video timed to audio starts with it.
++// includes the wait, so video timed to audio starts with it. For a pause, when
++// it came, or 0 for now: the output stops a few ms later, and a driver that
++// knows its clock counts those as not played.
+ void ao_set_paused_at(struct ao *ao, bool paused, bool eof, int64_t at_ns)
+ {
+     struct buffer_state *p = ao->buffer_state;
+@@ -716,8 +718,11 @@ void ao_set_paused_at(struct ao *ao, bool paused, bool eof, int64_t at_ns)
+     int64_t start_at_ns = paused ? 0 : at_ns;
+     // A pause before a scheduled start: the wait for it isn't queued output.
+     int64_t start_wait = paused ? MPMAX(p->start_at_ns - now, 0) : 0;
+-    if (paused != p->paused)
++    if (paused != p->paused) {
+         p->start_at_ns = start_at_ns;
++        if (paused)
++            ao->paused_at_ns = at_ns ? at_ns : now;
++    }
+     if (ao->device_clock && paused != p->paused) {
+         p->device_delay_ns = MPMAX(0, device_clock_delay(p, now) - start_wait);
+         p->device_clock_time_ns = now;
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -35,10 +35,11 @@ struct ao {
+     bool probing;               // true: quiet init failure
+     // Pull AO publishes actual device clock and drain state; set during init.
+     bool device_clock;
+-    // mp_time_ns() at which the unpause being applied starts, or 0 for now. Set
+-    // by buffer.c before driver->start() and driver->set_pause(). Only drivers
+-    // that answer AOCONTROL_CAN_START_AT_HOST_TIME get one.
+-    int64_t scheduled_start_ns;
++    // mp_time_ns() at which the unpause being applied starts, or 0 for now, and
++    // at which the last pause came. Set by buffer.c before driver->start() and
++    // driver->set_pause(). Only drivers that answer
++    // AOCONTROL_CAN_START_AT_HOST_TIME get a start.
++    int64_t scheduled_start_ns, paused_at_ns;
+     // Device-clock latency shared with the display, in output nanoseconds.
+     _Atomic int64_t shared_display_latency_ns;
+     bool drain_before_gapless;  // finite epochs cannot overlap files
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -245,7 +245,8 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+                 ao_c->start_lag = 0;
+             }
+             if (!held)
+-                ao_set_paused_at(mpctx->ao, internal_paused, eof, ao_at);
++                ao_set_paused_at(mpctx->ao, internal_paused, eof,
++                                 internal_paused ? now : ao_at);
+         }
+ 
+         // The last update came with the last frame queued.

@@ -5,6 +5,7 @@
 #include <stdatomic.h>
 #import "TestAudioSession.h"
 #include "audio/out/ao_avfoundation_iec.h"
+#include "audio/out/ao_avfoundation_start.h"
 
 #define MP_TIME_MS_TO_NS(x) ((int64_t)(x) * 1000000LL)
 #define MP_TIME_S_TO_NS(x) ((int64_t)(x) * 1000000000LL)
@@ -22,15 +23,27 @@
 @interface TestItem : NSObject
 @property AVPlayerItemStatus status;
 @property(retain) NSError *error;
-@property CMTimebaseRef timebase;
+// One set by the test, or a stopped one at observedTime. There is none while
+// that isn't numeric, as before ReadyToPlay.
+@property(nonatomic) CMTimebaseRef timebase;
 @property CMTime observedTime;
 @property int seeks;
 - (CMTime)currentTime;
 - (void)seekToTime:(CMTime)time completionHandler:(void (^)(BOOL))completion;
 @end
-@implementation TestItem
+@implementation TestItem {
+    CMTimebaseRef _stopped;
+}
 - (CMTime)currentTime {
     return self.observedTime;
+}
+- (CMTimebaseRef)timebase {
+    if (_timebase || !CMTIME_IS_NUMERIC(self.observedTime))
+        return _timebase;
+    if (!_stopped)
+        assert(CMTimebaseCreateWithSourceClock(NULL, CMClockGetHostTimeClock(), &_stopped) == noErr);
+    assert(CMTimebaseSetTime(_stopped, self.observedTime) == noErr);
+    return _stopped;
 }
 - (void)seekToTime:(CMTime)time completionHandler:(void (^)(BOOL))completion {
     (void)time;
@@ -38,6 +51,8 @@
     self.seeks++;
 }
 - (void)dealloc {
+    if (_stopped)
+        CFRelease(_stopped);
     [_error release];
     [super dealloc];
 }
@@ -82,6 +97,9 @@ struct priv {
     bool avp_bounded_length, avp_eof_response;
     int64_t es_served_until, es_head;
     int64_t avp_eof_parked_since, avp_eof_parked_position, avp_eof_parked_end;
+    struct avf_scheduled_start start;
+    bool start_waiting, start_is_restart, restart_result;
+    int restarts;
 };
 struct ao {
     struct priv *priv;
@@ -89,6 +107,7 @@ struct ao {
     int fallback_requests, stopped_clocks;
     int samplerate;
     int64_t last_delay;
+    double last_rate;
     bool last_playing;
     bool device_clock, drain_before_gapless;
 };
@@ -99,11 +118,35 @@ static void ao_request_pcm_fallback(struct ao *ao) { ao->fallback_requests++; }
 static void ao_update_streaming_clock(struct ao *ao, int64_t delay, double rate, bool playing) {
     assert(delay >= 0 && rate >= 0);
     ao->last_delay = delay;
+    ao->last_rate = rate;
     ao->last_playing = playing;
     if (!playing)
         ao->stopped_clocks++;
 }
+// The production one reads the item's own time off the queue (AVPPositionProbe).
+static bool avp_probe_lead(struct ao *ao, int64_t *lead);
+// The restart itself (more data and setRate:time:atHostTime:) needs a real
+// player. What is checked here is when the watchdog asks for it.
+static bool avp_restart_on_timeline(struct ao *ao, const char *why);
 #include "policy.h"
+
+static bool avp_probe_lead(struct ao *ao, int64_t *lead) {
+    TestItem *item = ao->priv->item;
+    if (!item.timebase || !CMTIME_IS_NUMERIC(item.currentTime))
+        return false;
+    *lead = CMTimeGetNanoseconds(item.currentTime) - CMTimeGetNanoseconds(CMTimebaseGetTime(item.timebase));
+    return true;
+}
+static bool avp_restart_on_timeline(struct ao *ao, const char *why) {
+    (void)why;
+    struct priv *p = ao->priv;
+    p->restarts++;
+    if (p->restart_result) {
+        p->start_is_restart = p->avp_start_seeked = true;
+        p->avp_start_deadline = now + AVP_START_GRACE_NS;
+    }
+    return p->restart_result;
+}
 
 static struct priv state(void) {
     TestItem *item = [[[TestItem alloc] init] autorelease];
@@ -262,6 +305,33 @@ static void test_parked_start(void) {
     p.es_pts += AVP_START_MIN_NS;
     avp_update_transport(&a, p.es_pts);
     assert(p.item.seeks == 1 && a.fallback_requests == 1);
+}
+
+static void test_host_start_watchdog(void) {
+    for (int restartable = 0; restartable < 2; restartable++) {
+        struct priv p = state();
+        struct ao a = {.priv = &p, .gain = 1};
+        now = MP_TIME_S_TO_NS(1);
+        p.avp_playing = p.start_waiting = true;
+        p.es_pts = MP_TIME_S_TO_NS(10);
+        p.restart_result = restartable;
+        // A ready player waits for its time: it isn't parked before that.
+        const int64_t at = now + MP_TIME_S_TO_NS(1);
+        p.start = (struct avf_scheduled_start){.at_ns = at};
+        p.player.timeControlStatus = AVPlayerTimeControlStatusPlaying;
+        avp_update_transport(&a, p.es_pts);
+        for (now += AVP_TICK_NS; now < at + AVP_PARK_GRACE_NS; now += AVP_TICK_NS)
+            avp_update_transport(&a, p.es_pts);
+        assert(!p.restarts && !p.item.seeks);
+        now = at + AVP_PARK_GRACE_NS;
+        avp_update_transport(&a, p.es_pts);
+        assert(p.restarts == 1 && !p.start_waiting && !a.fallback_requests);
+        // One that can't go on where the start would be by now begins again.
+        assert(p.item.seeks == !restartable);
+        now += AVP_START_GRACE_NS;
+        avp_update_transport(&a, p.es_pts);
+        assert(p.restarts == 1 && p.item.seeks == !restartable && a.fallback_requests == 1);
+    }
 }
 
 static void test_independent_start_clocks(void) {
@@ -512,6 +582,53 @@ static void test_hdmi_compressed_clock(void) {
     TestAudioSession.sharedInstance.portType = nil;
 }
 
+static void test_scheduled_start_clock(void) {
+    struct priv p = state();
+    struct ao a = {.priv = &p, .samplerate = 48000};
+    now = MP_TIME_S_TO_NS(100);
+    p.avp_playing = true;
+    p.pulled_samples = 2 * a.samplerate;
+    p.es_pts = MP_TIME_S_TO_NS(2);
+    p.start = (struct avf_scheduled_start){.at_ns = now + MP_TIME_MS_TO_NS(400)};
+    // The timebase runs from earlier, and the sound comes after the wait.
+    p.item.observedTime = CMTimeMake(-4, 10);
+    assert(avp_publish_clock(&a) && a.last_playing);
+    assert(a.last_delay == MP_TIME_MS_TO_NS(2400) && a.last_rate == 1);
+    now += MP_TIME_MS_TO_NS(300);
+    p.item.observedTime = CMTimeMake(-1, 10);
+    assert(avp_publish_clock(&a) && a.last_delay == MP_TIME_MS_TO_NS(2100));
+    now += MP_TIME_MS_TO_NS(200);
+    p.item.observedTime = CMTimeMake(1, 10);
+    assert(avp_publish_clock(&a) && a.last_delay == MP_TIME_MS_TO_NS(1900));
+}
+
+static void test_end_runs_out(void) {
+    struct priv p = state();
+    struct ao a = {.priv = &p, .samplerate = 48000};
+    now = MP_TIME_S_TO_NS(100);
+    p.avp_playing = p.avp_bounded_length = p.avp_eof = p.avp_eof_response = true;
+    p.avp_start_deadline = -1;
+    p.avp_last_position = MP_TIME_S_TO_NS(1);
+    p.item.observedTime = CMTimeMake(1, 1);
+    p.es_pts = MP_TIME_MS_TO_NS(1098);
+    p.pulled_samples = 52704; // the same in samples
+    p.es_len = p.es_served_until = 1000;
+    // The player stopped 98 ms short of the end. The last frames are timed by
+    // this delay, so it goes on to zero and the output stays until it settles.
+    for (int ms = 0; ms < 250; ms += 50, now += AVP_TICK_NS) {
+        assert(avp_publish_clock(&a) && a.last_playing);
+        assert(a.last_delay == MP_TIME_MS_TO_NS(MPMAX(98 - ms, 0)));
+        assert(a.last_rate == 1);
+    }
+    assert(!avp_publish_clock(&a) && !a.last_playing && p.timer_idle);
+
+    // While there is more to come, a clock that stands still doesn't run out.
+    p.avp_eof = false;
+    p.avp_eof_parked_since = 0;
+    for (int i = 0; i < 3; i++, now += AVP_TICK_NS)
+        assert(avp_publish_clock(&a) && a.last_delay == MP_TIME_MS_TO_NS(98) && a.last_rate == 0);
+}
+
 static void test_volume(void) {
     struct priv p = state(), q = state();
     struct ao a = {.priv = &p, .gain = 0.5}, b = {.priv = &q, .gain = 1};
@@ -581,6 +698,7 @@ int main(void) {
         test_clock,
         test_startup,
         test_parked_start,
+        test_host_start_watchdog,
         test_independent_start_clocks,
         test_negative_preroll,
         test_stalls,
@@ -592,6 +710,8 @@ int main(void) {
         test_volume,
         test_volume_transport,
         test_hdmi_compressed_clock,
+        test_scheduled_start_clock,
+        test_end_runs_out,
     };
     size_t count = sizeof(checks) / sizeof(checks[0]);
     @autoreleasepool {

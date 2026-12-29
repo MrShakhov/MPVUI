@@ -4,12 +4,14 @@
 #include <math.h>
 #include <stdatomic.h>
 #import "TestAudioSession.h"
+#include "audio/out/ao_avfoundation_start.h"
 
 #define MP_TIME_MS_TO_NS(x) ((int64_t)(x) * 1000000LL)
 #define MPMAX(a, b) ((a) > (b) ? (a) : (b))
 #define MPMIN(a, b) ((a) < (b) ? (a) : (b))
 #define MPCLAMP(x, low, high) MPMIN(MPMAX(x, low), high)
-#define MP_VERBOSE(...) ((void)0)
+#define CONTROL_TRUE 1
+#define MP_VERBOSE(ao, ...) ((void)snprintf(NULL, 0, __VA_ARGS__))
 #define MP_WARN(...) ((void)0)
 #define MP_ERR(...) ((void)0)
 #define MP_FATAL(...) ((void)0)
@@ -37,10 +39,11 @@ typedef enum { RouteDefault, RouteSharedAudio, RouteIndependent, RouteSharedVide
 @interface TestPCMSynchronizer : NSObject
 @property CMTime observedTime;
 @property(nonatomic) float rate;
-@property int starts;
+@property int starts, scheduledStarts;
 @property int64_t pauseLatency;
 @property CMTime anchor;
 - (void)setRate:(float)rate time:(CMTime)time;
+- (void)setRate:(float)rate time:(CMTime)time atHostTime:(CMTime)host;
 - (CMTime)currentTime;
 @end
 @implementation TestPCMSynchronizer
@@ -52,6 +55,14 @@ typedef enum { RouteDefault, RouteSharedAudio, RouteIndependent, RouteSharedVide
     assert((rate == 0 || rate == 1) && CMTIME_IS_NUMERIC(time));
     self.anchor = time;
     self.rate = rate;
+}
+- (void)setRate:(float)rate time:(CMTime)time atHostTime:(CMTime)host {
+    assert(CMTIME_IS_NUMERIC(host));
+    [self setRate:rate time:time];
+    // As AVSampleBufferRenderSynchronizer: until the host time it reads as
+    // having run from earlier, so that it reaches `time` at `host`.
+    self.observedTime = CMTimeSubtract(time, CMTimeSubtract(host, CMTimeMake(now, 1000000000)));
+    self.scheduledStarts++;
 }
 - (void)setRate:(float)rate {
     assert(dispatch_get_specific(&avfoundation_queue_key));
@@ -81,6 +92,9 @@ static float source_sample(int64_t frame, int channel) {
 @property int buffers;
 @property int64_t samples;
 @property CMTime lastEnd;
+// Samples with which it has enough to start.
+@property int64_t sufficient;
+@property(readonly) BOOL hasSufficientMediaDataForReliablePlaybackStart;
 @property BOOL verifySignal;
 @property int64_t nextFrameAfterFlush;
 - (void)requestMediaDataWhenReadyOnQueue:(dispatch_queue_t)queue usingBlock:(dispatch_block_t)callback;
@@ -89,6 +103,9 @@ static float source_sample(int64_t frame, int channel) {
 - (void)flush;
 @end
 @implementation TestPCMRenderer
+- (BOOL)hasSufficientMediaDataForReliablePlaybackStart {
+    return self.samples >= self.sufficient;
+}
 - (void)requestMediaDataWhenReadyOnQueue:(dispatch_queue_t)queue usingBlock:(dispatch_block_t)callback {
     (void)queue;
     assert(dispatch_get_specific(&avfoundation_queue_key));
@@ -196,6 +213,11 @@ struct priv {
     int64_t pcm_video_sample_ns;
     int64_t pcm_unconfirmed_position;
     double opt_max_lookahead;
+    bool pcm_holds, pcm_priming;
+    int64_t pcm_paused_position;
+    struct avf_scheduled_start start;
+    uint64_t start_generation;
+    bool start_waiting, start_is_restart;
 };
 struct ao {
     struct priv *priv;
@@ -212,6 +234,8 @@ struct ao {
     int64_t read_samples, deadline, renderer_delay_ns, clock_update_ns;
     int64_t video_sample_ns;
     double clock_rate;
+    int64_t scheduled_start_ns, paused_at_ns;
+    int primed;
 };
 static int ao_read_data(struct ao *ao, void **data, int count, int64_t deadline, bool *eof, bool pad, bool blocking) {
     assert(!pad && blocking && count > 0);
@@ -255,6 +279,13 @@ static void ao_add_events(struct ao *ao, int events) {
     ao->wait_changes++;
 }
 static void ao_request_pcm_recovery(struct ao *ao) { ao->reloads++; }
+static void ao_prime_done(struct ao *ao, bool at_host_time) { ao->primed += at_host_time; }
+static CMTime host_time_for_mp_time(int64_t t) { return CMTimeMake(t, 1000000000); }
+// Records a start. The production one also arms the check of it.
+static void begin_scheduled_start(struct ao *ao, int64_t at, int64_t media, const char *kind) {
+    (void)kind;
+    ao->priv->start = (struct avf_scheduled_start){.at_ns = at, .media_ns = media};
+}
 
 #define dispatch_source_create test_timer_create
 #define dispatch_source_set_event_handler test_timer_handler
@@ -307,6 +338,20 @@ static void teardown(struct ao *ao) {
     CFRelease(p->format_description);
     dispatch_release(p->queue);
     assert(!live_timers);
+}
+
+// The core pauses at `at`. The output learns of it by now.
+static void pause_at(struct ao *ao, int64_t at) {
+    ao->paused_at_ns = at;
+    pcm_set_pause(ao, true);
+}
+
+static int prime(struct ao *ao) {
+    __block int result = 0;
+    dispatch_sync(ao->priv->queue, ^{
+      result = pcm_prime(ao);
+    });
+    return result;
 }
 
 // Deliver callbacks as aggressively as an always-ready renderer can request.
@@ -387,7 +432,7 @@ static void test_hdmi_video_preroll(void) {
         assert(a.renderer_delay_ns == p.end_time_av);
         tick(&a, PCM_HEARTBEAT_NS, CMTimeMake(1, 20));
         assert(a.renderer_delay_ns == MP_TIME_MS_TO_NS(450 + lead));
-        pcm_set_pause(&a, true);
+        pause_at(&a, now);
         pcm_set_pause(&a, false);
         pump(&a);
         assert(p.end_time_av == MP_TIME_MS_TO_NS(500 + lead));
@@ -410,22 +455,24 @@ static void test_pcm_video_clock_observations(void) {
         pcm_start(&a);
         assert(atomic_load(&a.initial_pcm_video_sync) == (TEST_TV && !wireless));
         pump(&a);
-        assert(!a.video_sample_ns);
+        // The clock was given its position for this moment, unless it starts by
+        // itself once the renderer has the first samples.
+        assert(a.video_sample_ns == (wireless || p.pcm_buffered_start ? 0 : now));
 
         // A timer and the next readiness callback can read the same sample.
         // Neither the configured rate nor a stationary clock proves progress.
         tick(&a, PCM_HEARTBEAT_NS, CMTimeMake(1, 20));
-        assert(a.video_sample_ns == (TEST_TV && !wireless ? now : 0));
+        assert(a.video_sample_ns == (wireless ? 0 : now));
         assert(a.clock_rate == 0 && a.renderer_delay_ns == MP_TIME_MS_TO_NS(1950));
         tick(&a, PCM_HEARTBEAT_NS, CMTimeMake(1, 20));
         assert(!a.video_sample_ns && a.renderer_delay_ns == MP_TIME_MS_TO_NS(1950));
         tick(&a, PCM_HEARTBEAT_NS, CMTimeMake(1, 10));
-        assert(a.video_sample_ns == (TEST_TV && !wireless ? now : 0));
-        pcm_set_pause(&a, true);
+        assert(a.video_sample_ns == (wireless ? 0 : now));
+        pause_at(&a, now);
         assert(!p.pcm_video_sample_ns);
         pcm_set_pause(&a, false);
         pump(&a);
-        assert(!a.video_sample_ns);
+        assert(a.video_sample_ns == (wireless ? 0 : now));
         teardown(&a);
     }
 }
@@ -570,7 +617,7 @@ static void test_pause_seek_and_teardown(void) {
     pcm_start(&a);
     pump(&a);
     int64_t samples = a.read_samples, end = p.end_time_av;
-    pcm_set_pause(&a, true);
+    pause_at(&a, now);
     assert(!p.feed_enabled && !p.synchronizer.rate && timer_state(p.feed_timer)->delay == -1);
     now += MP_TIME_MS_TO_NS(60000);
     // Even if the platform clock jumps while paused, a late callback and a
@@ -611,7 +658,7 @@ static void test_early_pause_with_reanchored_airplay_clock(void) {
     pump(&a);
     const int64_t held = MP_TIME_MS_TO_NS(416);
     tick(&a, held, CMTimeMake(416, 1000));
-    pcm_set_pause(&a, true);
+    pause_at(&a, now);
     now += MP_TIME_MS_TO_NS(500);
     // ao_set_paused holds the core delay across the pause and rebases its
     // wall-clock sample time when the user resumes.
@@ -646,7 +693,7 @@ static void test_pause_and_gapless_during_preroll(void) {
 
     // Pause after all source samples have been submitted. No amount of
     // elapsed host time can consume a paused renderer's tail.
-    pcm_set_pause(&a, true);
+    pause_at(&a, now);
     now += MP_TIME_MS_TO_NS(5000);
     dispatch_sync(p.queue, ^{
       feed(&a);
@@ -769,6 +816,7 @@ static void test_invalid_clock_and_remaining_capacity(void) {
     setup(&a, &p, 2, 2, 48000);
     p.synchronizer.observedTime = kCMTimeInvalid;
     pcm_start(&a);
+    p.synchronizer.observedTime = kCMTimeInvalid; // it takes a while to start
     pump(&a);
     assert(a.reads == 1 && timer_state(p.feed_timer)->delay == PCM_RETRY_NS);
     assert(p.synchronizer.starts == 1 && p.pcm_observed_position == 0);
@@ -931,7 +979,7 @@ static void test_resume_rejects_old_read_head(void) {
     pcm_start(&a);
     pump(&a);
     tick(&a, MP_TIME_MS_TO_NS(400), CMTimeMake(2, 5));
-    pcm_set_pause(&a, true);
+    pause_at(&a, now);
     int64_t held = p.pcm_observed_position;
     int64_t old_end = p.end_time_av;
     now += MP_TIME_MS_TO_NS(500);
@@ -989,7 +1037,7 @@ static void test_slow_wireless_pause_replays_only_unheard_frames(void) {
     int64_t oldEnd = p.end_time_av;
     p.renderer.nextFrameAfterFlush = 21600;
     p.synchronizer.pauseLatency = MP_TIME_MS_TO_NS(4500);
-    pcm_set_pause(&a, true);
+    pause_at(&a, now);
     // The fake renderer checks every stereo frame, including the first
     // partially played buffer. Restoration never reads the source twice.
     assert(p.renderer.flushes == 1 && !p.synchronizer.rate && p.pcm_resume_anchor);
@@ -1001,7 +1049,7 @@ static void test_slow_wireless_pause_replays_only_unheard_frames(void) {
     tick(&a, PCM_HEARTBEAT_NS, CMTimeFromNanoseconds(oldEnd + PCM_HEARTBEAT_NS));
     assert(p.pcm_observed_position == oldEnd + PCM_HEARTBEAT_NS && !a.reloads);
     p.renderer.nextFrameAfterFlush = 24000;
-    pcm_set_pause(&a, true);
+    pause_at(&a, now);
     assert(p.renderer.flushes == 2 && p.renderer.samples == a.read_samples);
     teardown(&a);
 }
@@ -1052,10 +1100,12 @@ static void test_empty_eof(void) {
         struct ao a;
         struct priv p;
         setup(&a, &p, 2, 2, 48000);
-        p.synchronizer.observedTime = valid ? kCMTimeZero : kCMTimeInvalid;
+        CMTime time = valid ? kCMTimeZero : kCMTimeInvalid;
+        p.synchronizer.observedTime = time;
         a.available = 0;
         a.eof = true;
         pcm_start(&a);
+        p.synchronizer.observedTime = time;
         pump(&a);
         assert(a.stops == 1 && !p.feed_enabled && !ao_pcm_waiting(&a));
         assert(!p.renderer.buffers && !a.reloads);
@@ -1130,7 +1180,7 @@ static void test_waiting_for_renderer(void) {
     assert(!ao_pcm_waiting(&a) && a.wait_changes == 2);
     fire_timer(&a, PCM_WAIT_NS, CMTimeMake(1, 10));
     assert(ao_pcm_waiting(&a));
-    pcm_set_pause(&a, true);
+    pause_at(&a, now);
     assert(!ao_pcm_waiting(&a));
     pcm_set_pause(&a, false);
     tick(&a, PCM_WAIT_NS, CMTimeMake(1, 10));
@@ -1146,7 +1196,7 @@ static void test_pause_excludes_stall_timeout(void) {
     setup(&a, &p, 2, 2, 48000);
     pcm_start(&a);
     pump(&a);
-    pcm_set_pause(&a, true);
+    pause_at(&a, now);
     now += PCM_STALL_NS * 3;
     dispatch_sync(p.queue, ^{
       timer_state(p.feed_timer)->handler();
@@ -1155,6 +1205,261 @@ static void test_pause_excludes_stall_timeout(void) {
     pcm_set_pause(&a, false);
     fire_timer(&a, PCM_HEARTBEAT_NS, kCMTimeZero);
     assert(!a.reloads && p.feed_enabled);
+    teardown(&a);
+}
+
+static void test_scheduled_start(void) {
+    __block struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 2, 48000);
+    p.pcm_buffered_start = false;
+    p.synchronizer.observedTime = CMTimeMake(30, 1);
+    int64_t at = now + MP_TIME_MS_TO_NS(400);
+    a.scheduled_start_ns = at;
+    pcm_start(&a);
+    assert(p.synchronizer.scheduledStarts == 1 && p.synchronizer.rate == 1);
+    assert(p.start.at_ns == at && p.start.media_ns == MP_TIME_MS_TO_NS(30000));
+    // It reads 400 ms earlier now, yet the queue begins at the start position
+    // and the sound is that much further away.
+    assert(CMTimeGetNanoseconds(p.synchronizer.observedTime) == MP_TIME_MS_TO_NS(29600));
+    pump(&a);
+    assert(p.end_time_av == MP_TIME_MS_TO_NS(30000) + p.pcm_lookahead_ns);
+    assert(a.renderer_delay_ns == p.pcm_lookahead_ns + MP_TIME_MS_TO_NS(400));
+    // A clock that waits for its time isn't stuck.
+    tick(&a, MP_TIME_MS_TO_NS(350), CMTimeMake(2995, 100));
+    assert(!ao_pcm_waiting(&a) && a.renderer_delay_ns == p.pcm_lookahead_ns + MP_TIME_MS_TO_NS(50));
+    // The picture that is timed by the wait counts on from here.
+    assert(a.video_sample_ns == now);
+
+    // A pause before the start takes it back to where the queue begins.
+    pause_at(&a, now);
+    assert(!p.synchronizer.rate && !p.start.at_ns);
+    assert(CMTimeGetNanoseconds(p.synchronizer.anchor) == MP_TIME_MS_TO_NS(30000));
+    assert(a.renderer_delay_ns == p.pcm_lookahead_ns);
+    a.scheduled_start_ns = 0;
+    pcm_set_pause(&a, false);
+    assert(!p.start.at_ns && p.synchronizer.rate == 1);
+    assert(CMTimeGetNanoseconds(p.synchronizer.observedTime) == MP_TIME_MS_TO_NS(30000));
+
+    // A resume at a host time goes on from the pause.
+    tick(&a, MP_TIME_MS_TO_NS(1000), CMTimeMake(31, 1));
+    pause_at(&a, now);
+    a.scheduled_start_ns = now + MP_TIME_MS_TO_NS(300);
+    pcm_set_pause(&a, false);
+    assert(p.start.at_ns == a.scheduled_start_ns && p.start.media_ns == MP_TIME_MS_TO_NS(31000));
+    assert(a.renderer_delay_ns == p.end_time_av - MP_TIME_MS_TO_NS(30700));
+    assert(!p.renderer.flushes && !a.stops && !a.reloads);
+    teardown(&a);
+}
+
+static void test_prime(void) {
+    for (int buffered = 0; buffered <= 1; buffered++) {
+        for (int scheduled = 0; scheduled <= 1; scheduled++) {
+            __block struct ao a;
+            struct priv p;
+            setup(&a, &p, 2, 2, 48000);
+            p.pcm_buffered_start = buffered;
+            p.synchronizer.observedTime = CMTimeMake(30, 1);
+            p.renderer.readyForMoreMediaData = YES;
+            p.renderer.sufficient = 24000;
+            assert(prime(&a) == CONTROL_TRUE);
+            pump(&a);
+            // Three reads of 200 ms, with the clock stopped.
+            assert(a.primed == 1 && a.read_samples == 28800 && !p.synchronizer.rate);
+            assert(!p.feed_enabled && !a.stops && !ao_pcm_waiting(&a));
+
+            // The start may come much later. It keeps what is queued, runs the
+            // clock from the first sample and feeds on after the last one.
+            now += MP_TIME_MS_TO_NS(20000);
+            int64_t wait = scheduled ? MP_TIME_MS_TO_NS(400) : 0;
+            a.scheduled_start_ns = scheduled ? now + wait : 0;
+            pcm_start(&a);
+            assert(p.synchronizer.scheduledStarts == 1 && p.synchronizer.rate == 1);
+            assert(CMTimeGetNanoseconds(p.synchronizer.anchor) == MP_TIME_MS_TO_NS(30000));
+            assert(p.start.at_ns == a.scheduled_start_ns);
+            // The next frame is timed by this, so it can't wait for a read.
+            assert(a.renderer_delay_ns == MP_TIME_MS_TO_NS(600) + wait);
+            assert(p.end_time_av == MP_TIME_MS_TO_NS(30600) && !p.renderer.flushes);
+            pump(&a);
+            assert(p.end_time_av == MP_TIME_MS_TO_NS(30000) + p.pcm_lookahead_ns && a.primed == 1);
+            teardown(&a);
+        }
+    }
+}
+
+static void test_prime_ends(void) {
+    __block struct ao a;
+    struct priv p;
+    // Without "enough" from the renderer, when it takes no more...
+    setup(&a, &p, 2, 2, 48000);
+    p.renderer.sufficient = INT64_MAX;
+    assert(prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    assert(a.primed == 1 && a.read_samples == 9600);
+    teardown(&a);
+
+    // ...at the read-ahead limit...
+    setup(&a, &p, 2, 2, 48000);
+    p.renderer.sufficient = INT64_MAX;
+    p.renderer.readyForMoreMediaData = YES;
+    assert(prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    assert(a.primed == 1 && p.end_time_av == p.pcm_lookahead_ns);
+    teardown(&a);
+
+    // ...or at the end of the stream. A source that has nothing yet doesn't end
+    // it: the start waits for this, so it is asked again soon.
+    setup(&a, &p, 2, 2, 48000);
+    p.renderer.sufficient = INT64_MAX;
+    p.renderer.readyForMoreMediaData = YES;
+    a.available = 1200;
+    assert(prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    assert(!a.primed && a.read_samples == 1200);
+    a.available = 24000;
+    tick(&a, PCM_RETRY_NS, kCMTimeZero);
+    assert(!a.primed && a.read_samples == 25200 && timer_state(p.feed_timer)->delay == PCM_RETRY_NS);
+    a.eof = true;
+    tick(&a, PCM_RETRY_NS, kCMTimeZero);
+    assert(a.primed == 1 && !a.stops);
+    // What was read before the end still plays.
+    pcm_start(&a);
+    pump(&a);
+    assert(p.pcm_source_eof && !a.stops && a.renderer_delay_ns == MP_TIME_MS_TO_NS(525));
+    tick(&a, MP_TIME_MS_TO_NS(525), CMTimeMake(525, 1000));
+    assert(a.stops == 1 && !a.reloads);
+    teardown(&a);
+
+    // A seek drops what was queued, and the next start is cold.
+    setup(&a, &p, 2, 2, 48000);
+    p.renderer.sufficient = 24000;
+    p.renderer.readyForMoreMediaData = YES;
+    assert(prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    dispatch_sync(p.queue, ^{
+      pcm_stop(&a);
+    });
+    assert(!p.pcm_holds && !p.pcm_priming && p.renderer.flushes == 1);
+    p.synchronizer.observedTime = CMTimeMake(60, 1);
+    pcm_start(&a);
+    pump(&a);
+    assert(p.end_time_av == MP_TIME_MS_TO_NS(60000) + p.pcm_lookahead_ns);
+    teardown(&a);
+}
+
+static void test_prime_with_display_latency(void) {
+    __block struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 0.3, 48000);
+    p.pcm_buffered_start = false;
+    p.renderer.sufficient = 24000;
+    p.renderer.readyForMoreMediaData = YES;
+    atomic_store(&a.pcm_timed_video, true);
+    atomic_store(&a.shared_display_latency_ns, MP_TIME_MS_TO_NS(300));
+    assert(prime(&a) == CONTROL_TRUE);
+    pump(&a);
+    // Frames go to the display before the start, timed as if the sound came
+    // with them, so all of the latency is ahead of the sound.
+    int64_t queued = MP_TIME_MS_TO_NS(600) + (TEST_TV ? MP_TIME_MS_TO_NS(300) : 0);
+    assert(a.primed == 1 && a.read_samples == 28800 && p.end_time_av == queued);
+    pcm_start(&a);
+    assert(a.renderer_delay_ns == queued);
+    assert(atomic_load(&a.initial_pcm_video_sync) == TEST_TV);
+    teardown(&a);
+}
+
+static void test_unpause_while_priming(void) {
+    for (int finished = 0; finished <= 1; finished++) {
+        __block struct ao a;
+        struct priv p;
+        setup(&a, &p, 2, 2, 48000);
+        p.renderer.readyForMoreMediaData = YES;
+        pcm_start(&a);
+        pump(&a);
+        int64_t end = p.end_time_av;
+        // The queue has run dry, and playback pauses to fill it.
+        p.synchronizer.observedTime = CMTimeMake(end, 1000000000);
+        pause_at(&a, now);
+        p.renderer.sufficient = p.renderer.samples + 24000;
+        a.available = finished ? 48000 : 1200;
+        assert(prime(&a) == CONTROL_TRUE);
+        pump(&a);
+        assert(a.primed == finished);
+        pcm_set_pause(&a, false);
+        assert(!p.pcm_holds && !p.pcm_priming && p.feed_enabled && p.synchronizer.rate == 1);
+        assert(CMTimeGetNanoseconds(p.synchronizer.anchor) == end);
+        a.available = INT_MAX;
+        pump(&a);
+        assert(p.feed_enabled && a.primed == finished);
+        // Full, up to less than a whole read.
+        assert(p.end_time_av <= end + p.pcm_lookahead_ns);
+        assert(p.end_time_av > end + p.pcm_lookahead_ns - p.pcm_chunk_ns);
+        teardown(&a);
+    }
+}
+
+static void test_repeated_pauses(void) {
+    struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 0, 48000);
+    p.pcm_buffered_start = false;
+    pcm_start(&a);
+    pump(&a);
+    int64_t initial = a.read_samples, played = 0;
+    for (int i = 0; i < 20; i++) {
+        // The pause comes before the next read.
+        now += MP_TIME_MS_TO_NS(600);
+        played += MP_TIME_MS_TO_NS(600);
+        p.synchronizer.observedTime = CMTimeMake(played, 1000000000);
+        pause_at(&a, now);
+        now += MP_TIME_MS_TO_NS(200);
+        if (i % 2)
+            pause_at(&a, now); // pressed twice
+        now += MP_TIME_MS_TO_NS(1000);
+        pcm_set_pause(&a, false);
+        assert(CMTimeGetNanoseconds(p.synchronizer.observedTime) == played);
+        // The 1% allowance is all that may be read on top of what played.
+        int64_t lead = p.end_time_av - played;
+        assert(lead + p.pcm_credit_ns <= p.pcm_lookahead_ns + played / 100);
+        pump(&a);
+        assert(p.end_time_av == played + p.pcm_lookahead_ns);
+        assert(a.read_samples == initial + played * a.samplerate / 1000000000);
+    }
+    teardown(&a);
+}
+
+static void test_sound_resumes_where_the_picture_stopped(void) {
+    struct ao a;
+    struct priv p;
+    setup(&a, &p, 2, 2, 48000);
+    pcm_start(&a);
+    pump(&a);
+    // Before the first sample there is no such place: the clock is parked.
+    now += MP_TIME_MS_TO_NS(5);
+    pause_at(&a, now - MP_TIME_MS_TO_NS(5));
+    assert(p.pcm_paused_position < 0 && !p.pcm_observed_position);
+    pcm_set_pause(&a, false);
+    pump(&a);
+    tick(&a, MP_TIME_MS_TO_NS(400), CMTimeMake(400, 1000));
+
+    // The output learns of the pause 7 ms late, and its clock stops later yet.
+    now += MP_TIME_MS_TO_NS(40);
+    p.synchronizer.observedTime = CMTimeMake(440, 1000);
+    int64_t samples = a.read_samples, stop = MP_TIME_MS_TO_NS(433);
+    pause_at(&a, now - MP_TIME_MS_TO_NS(7));
+    p.synchronizer.observedTime = CMTimeMake(446, 1000);
+    assert(!p.synchronizer.rate && p.pcm_observed_position == stop);
+    assert(a.renderer_delay_ns == p.end_time_av - stop);
+    now += MP_TIME_MS_TO_NS(2000);
+    pcm_set_pause(&a, false);
+    assert(CMTimeGetNanoseconds(p.synchronizer.anchor) == stop);
+    assert(CMTimeGetNanoseconds(p.synchronizer.observedTime) == stop);
+    assert(a.renderer_delay_ns == p.end_time_av - stop && a.read_samples == samples);
+    pump(&a);
+    tick(&a, PCM_HEARTBEAT_NS, CMTimeMake(483, 1000));
+    assert(p.pcm_observed_position == MP_TIME_MS_TO_NS(483));
+    assert(a.renderer_delay_ns == p.end_time_av - MP_TIME_MS_TO_NS(483));
+    assert(!p.renderer.flushes && !a.stops && !a.reloads);
     teardown(&a);
 }
 
@@ -1195,6 +1500,13 @@ int main(void) {
         test_small_queue_playback,
 #endif
         test_waiting_for_renderer,
+        test_scheduled_start,
+        test_prime,
+        test_prime_ends,
+        test_prime_with_display_latency,
+        test_unpause_while_priming,
+        test_repeated_pauses,
+        test_sound_resumes_where_the_picture_stopped,
     };
     size_t count = sizeof(checks) / sizeof(checks[0]);
     @autoreleasepool {

@@ -25,6 +25,8 @@ class VOPauseClockTests(unittest.TestCase):
             for patch in [
                 "0053-avfoundation-pause-clock.patch",
                 "0055-pause-stops-at-once.patch",
+                "0059-avfoundation-seek-opens-a-stretch.patch",
+                "0064-start-when-the-layer-is-full.patch",
             ]:
                 self.run_checked(
                     ["git", "apply", "--include=video/out/vo_pause_clock.h", str(ROOT / "Build/Patches/mpv" / patch)],
@@ -48,7 +50,7 @@ class VOPauseClockTests(unittest.TestCase):
                 ],
             )
             result = self.run_checked([str(binary)])
-            self.assertIn("seek while paused, pause before reset and scheduled resume passed", result.stdout)
+            self.assertIn("frames before a start and seek stretches passed", result.stdout)
 
 
 if __name__ == "__main__":

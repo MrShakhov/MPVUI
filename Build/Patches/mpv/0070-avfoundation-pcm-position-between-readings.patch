@@ -1,0 +1,158 @@
+Subject: [PATCH] avfoundation: know the PCM position between clock readings
+
+The renderer's clock is read about every 50 ms, and the position stood still in
+between. audio-pts was a staircase of up to 27 ms either way, which a group of
+devices measures its offset by, and which picture that is timed from the position
+steps with. On tvOS video already counts on from the last reading. Take readings
+for that on every platform, and count on for the position too. Wireless routes
+keep to their readings, since their clock can jump.
+
+A start gives the clock its position for a known moment, so the count begins
+there. Until the next reading, the frames after a resume came up to 50 ms late.
+The wait for a start at a host time runs down in the same way.
+
+Before a start at a host time the delay holds the wait for it. The position took
+that for sound still to play and stood seconds early, where a new output then
+went on from. It now stands where the sound will start.
+
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -109,6 +109,8 @@ bool ao_needs_drain_before_gapless(struct ao *ao, bool has_next);
+ int ao_control(struct ao *ao, enum aocontrol cmd, void *arg);
+ void ao_set_gain(struct ao *ao, float gain);
+ double ao_get_delay(struct ao *ao);
++// Queue delay at this moment, also between two readings of the PCM clock.
++double ao_get_delay_for_position(struct ao *ao);
+ // Queue delay used to schedule video on a shared output route.
+ double ao_get_delay_for_video(struct ao *ao);
+ void ao_reset(struct ao *ao);
+@@ -136,7 +138,7 @@ bool ao_uses_device_clock(struct ao *ao);
+ void ao_update_streaming_clock(struct ao *ao, int64_t delay_ns,
+                                double clock_rate, bool playing);
+ // Publish measured PCM delay. A nonzero sample time allows bounded
+-// interpolation for video scheduling only.
++// interpolation for video scheduling and the position.
+ void ao_update_pcm_clock(struct ao *ao, int64_t delay_ns, int64_t sample_ns);
+ bool ao_prime(struct ao *ao, bool eof, bool at_host_time);
+ void ao_prime_again(struct ao *ao);
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -1408,7 +1408,9 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+         p->pcm_credit_time_ns = mp_time_ns();
+         p->pcm_last_progress = p->pcm_last_clock_read = p->pcm_credit_time_ns;
+         p->pcm_unconfirmed_position = 0;
+-        p->pcm_video_sample_ns = 0;
++        // A start has just set it.
++        if (!enabled)
++            p->pcm_video_sample_ns = 0;
+         p->feed_enabled = enabled;
+         p->pcm_waiting_for_start = enabled && p->pcm_history && !p->pcm_priming;
+         pcm_cancel_pending_feed(p);
+@@ -1470,12 +1472,10 @@ static int64_t pcm_remaining(struct priv *p, CMTime time)
+     if (CMTIME_IS_NUMERIC(time)) {
+         int64_t played = MPMIN(CMTimeGetNanoseconds(time), p->end_time_av);
+         if (played > p->pcm_observed_position) {
+-#if TARGET_OS_TV
+             // A local PCM sample advances at the device rate, including when
+             // mpv resamples for playback speed. Wireless clocks may reanchor.
+             if (!p->pcm_history)
+                 p->pcm_video_sample_ns = p->pcm_last_clock_read;
+-#endif
+             p->pcm_observed_position = played;
+             p->pcm_last_progress = mp_time_ns();
+             p->pcm_waiting_for_start = false;
+@@ -1500,7 +1500,9 @@ static int64_t pcm_start_wait(struct priv *p)
+ static void pcm_publish_clock(struct ao *ao, int64_t remaining)
+ {
+     struct priv *p = ao->priv;
+-    ao_update_pcm_clock(ao, remaining + pcm_start_wait(p), p->pcm_video_sample_ns);
++    int64_t wait = pcm_start_wait(p);
++    // The wait for a scheduled start runs down by itself.
++    ao_update_pcm_clock(ao, remaining + wait, wait ? mp_time_ns() : p->pcm_video_sample_ns);
+ }
+ 
+ static void pcm_check_renderer(struct ao *ao)
+@@ -1816,7 +1818,10 @@ static void pcm_run(struct ao *ao, int64_t start_at, int64_t from, const char *k
+                   atHostTime:host_time_for_mp_time(start_at ? start_at : now)];
+     if (start_at > now)
+         begin_scheduled_start(ao, start_at, from, kind);
+-    // At once: the next frame can be timed before the renderer asks again.
++    // At once: the next frame can be timed before the renderer asks again. The
++    // clock was given a time for this position, which is as good as a reading.
++    if (!p->pcm_history)
++        p->pcm_video_sample_ns = start_at ? MPMIN(start_at, now) : now;
+     if (p->end_time_av >= 0)
+         pcm_publish_clock(ao, MPMAX(0, p->end_time_av - p->pcm_observed_position));
+ }
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -408,7 +408,9 @@ int ao_control(struct ao *ao, enum aocontrol cmd, void *arg)
+     return r;
+ }
+ 
+-static double get_delay(struct ao *ao, bool for_video)
++// at_now: count what played since the PCM clock was read. for_video: leave out
++// the latency that the display shares.
++static double get_delay(struct ao *ao, bool at_now, bool for_video)
+ {
+     struct buffer_state *p = ao->buffer_state;
+ 
+@@ -426,7 +428,7 @@ static double get_delay(struct ao *ao, bool for_video)
+     } else if (ao->device_clock) {
+         int64_t now = mp_time_ns();
+         int64_t delay = device_clock_delay(p, now);
+-        if (for_video) {
++        if (at_now) {
+             // The PCM renderer reports progress less often than a video frame.
+             // Bridge at most one 50 ms heartbeat plus its 10% timer leeway.
+             // Drain, recovery and paused playback keep the observed clock.
+@@ -434,6 +436,14 @@ static double get_delay(struct ao *ao, bool for_video)
+                 int64_t age = MPMAX(0, now - p->pcm_video_sample_ns);
+                 delay = MPMAX(0, delay - MPMIN(age, MP_TIME_MS_TO_NS(55)));
+             }
++        }
++        // What is heard stands until a scheduled start, whose wait is part of
++        // the delay since the clock was set.
++        if (at_now && !for_video && p->start_at_ns > now) {
++            delay = MPMAX(0, p->device_delay_ns -
++                             MPMAX(0, p->start_at_ns - p->device_clock_time_ns));
++        }
++        if (for_video) {
+             int64_t shared = atomic_load_explicit(&ao->shared_display_latency_ns,
+                                                   memory_order_relaxed);
+             delay = MPMAX(delay - shared, 0);
+@@ -457,12 +467,17 @@ static double get_delay(struct ao *ao, bool for_video)
+ 
+ double ao_get_delay(struct ao *ao)
+ {
+-    return get_delay(ao, false);
++    return get_delay(ao, false, false);
++}
++
++double ao_get_delay_for_position(struct ao *ao)
++{
++    return get_delay(ao, true, false);
+ }
+ 
+ double ao_get_delay_for_video(struct ao *ao)
+ {
+-    return get_delay(ao, true);
++    return get_delay(ao, true, true);
+ }
+ 
+ // Fully stop playback; clear buffers, including queue.
+diff --git a/player/audio.c b/player/audio.c
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -737,7 +737,7 @@ double playing_audio_pts(struct MPContext *mpctx)
+     double pts = written_audio_pts(mpctx);
+     if (pts == MP_NOPTS_VALUE || !mpctx->ao)
+         return pts;
+-    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);
++    return pts - mpctx->audio_speed * ao_get_delay_for_position(mpctx->ao);
+ }
+ 
+ // Keep only per-window energy, never frame references. Both metering and

@@ -21,9 +21,13 @@ struct buffer_state {
     int lock;
     bool playing, paused, hw_paused;
     int64_t device_clock_time_ns, device_delay_ns, paused_delay_ns, end_time_ns;
-    int64_t pcm_video_sample_ns;
+    int64_t pcm_video_sample_ns, start_at_ns;
     double device_clock_rate;
     int *queue, *pending;
+    bool priming;
+    int64_t primed_ns;
+    int **ahead;
+    int num_ahead, ahead_pos;
 };
 struct ao {
     struct buffer_state *buffer_state;
@@ -87,6 +91,7 @@ struct mp_decoder_wrapper {
 struct ao_chain {
     double last_out_pts;
     bool spdif_failed, spdif_passthrough;
+    double start_lag;
     bool pcm_recovery_attempted;
     double pcm_recovery_pts;
     struct {
@@ -116,7 +121,11 @@ struct MPContext {
     double total_avsync_change;
     double playback_pts, hrseek_pts;
     double queued_seek;
+    bool restart_complete, paused, start_hold;
+    double picture_time;
 };
+static bool get_internal_paused(struct MPContext *ctx) { return ctx->paused; }
+static double get_picture_time(struct MPContext *ctx) { return ctx->picture_time; }
 
 // The reload test observes the seek issued to the demuxer while the old AO
 // still has a valid clock. The remaining calls tear down the simulated AO.
@@ -211,6 +220,15 @@ static void test_video_and_audio_clocks(void) {
         update_av_diff(&ctx, 0.05);
         check_time(ctx.last_av_difference, 10.0 - 2 * video_delay - 8.0 + 0.125 + 0.05);
     }
+    // Frames after the end of the audio come at their own pace, however long
+    // the output takes to say that it has finished.
+    vo.opts->video_sync = VS_DEFAULT;
+    ctx.display_sync_active = false;
+    ctx.delay = -0.01;
+    ctx.time_frame = 0.04;
+    update_avsync_before_frame(&ctx);
+    check_time(ctx.time_frame, 0.04);
+    ctx.delay = 0.25;
     buffer.playing = false;
     assert(!has_audio_clock(&ctx));
     buffer.playing = true;
@@ -284,18 +302,20 @@ static void test_pcm_video_deadlines(void) {
     AVObserver *observer = [[AVObserver alloc] initWithAO:&ao];
 
     // A 24 fps stream needs evenly spaced deadlines even though the renderer
-    // only reports its position every 50 ms. Keep audio on measured progress.
+    // only reports its position every 50 ms, and so does the position a group
+    // compares. What tells when the sound has run out stays on measured progress.
     const int64_t start = MP_TIME_MS_TO_NS(10000);
     const int64_t heartbeat = MP_TIME_MS_TO_NS(50);
     for (int i = 0; i < 24; i++) {
         int64_t elapsed = (int64_t)i * 1000000000 / 24;
         int64_t observed = elapsed / heartbeat * heartbeat;
         now = start + elapsed;
-        buffer.pcm_video_sample_ns = TEST_TV ? start + observed : 0;
+        buffer.pcm_video_sample_ns = start + observed;
         buffer.device_delay_ns = MP_TIME_MS_TO_NS(1500) - observed;
         ctx.delay = 1.4 - MP_TIME_NS_TO_S(elapsed);
         update_avsync_before_frame(&ctx);
-        check_time(ctx.time_frame, TEST_TV ? 0.12 : 0.2 + MP_TIME_NS_TO_S(elapsed - observed));
+        check_time(ctx.time_frame, TEST_TV ? 0.12 : 0.2);
+        check_time(ao_get_delay_for_position(&ao), 1.6 - MP_TIME_NS_TO_S(elapsed));
         check_time(ao_get_delay(&ao), 1.6 - MP_TIME_NS_TO_S(observed));
     }
     close_observer(observer);
@@ -308,6 +328,7 @@ static void test_pcm_video_deadlines(void) {
     buffer.pcm_video_sample_ns = now;
     now += MP_TIME_MS_TO_NS(200);
     check_time(ao_get_delay_for_video(&ao), 0.465);
+    check_time(ao_get_delay_for_position(&ao), 0.545);
     check_time(ao_get_delay(&ao), 0.6);
     buffer.paused = true;
     check_time(ao_get_delay_for_video(&ao), 0.52);
@@ -355,6 +376,94 @@ static void test_route_reload_with_audio_delay(void) {
             double audio_pts;
             assert(get_sync_pts(&ctx, &audio_pts));
             check_time(audio_pts, opts.initial_audio_sync ? 30 : MP_NOPTS_VALUE);
+        }
+    }
+}
+
+static void test_delay_across_a_start(void) {
+    int queued = 4800, pending = 2400, first = 4800, second = 9600, third = 9600;
+    int *ahead[] = {&first, &second, &third};
+    struct buffer_state buffer = {.queue = &queued,
+                                  .pending = &pending,
+                                  .priming = true,
+                                  .primed_ns = MP_TIME_MS_TO_NS(600),
+                                  .ahead = ahead,
+                                  .num_ahead = 3,
+                                  .ahead_pos = 1};
+    struct ao ao = {.driver = &(__typeof__(*ao.driver)){}, .buffer_state = &buffer, .samplerate = 48000, .device_clock = true};
+    atomic_store(&ao.shared_display_latency_ns, MP_TIME_MS_TO_NS(300));
+    // What the output holds, the queue, and what is still to be read again.
+    check_time(ao_get_delay(&ao), 0.6 + 0.15 + 0.4);
+    check_time(ao_get_delay_for_video(&ao), 1.15);
+
+    // The output starts the sound later by the latency that the display shares.
+    // So the frames that go over before and after the start are timed alike.
+    buffer.priming = false;
+    buffer.playing = true;
+    buffer.device_delay_ns = MP_TIME_MS_TO_NS(900);
+    check_time(ao_get_delay(&ao), 1.45);
+    check_time(ao_get_delay_for_video(&ao), 1.15);
+
+    // Sound that begins after the picture adds its wait, which the output
+    // doesn't know of before the start.
+    struct ao_chain chain = {.start_lag = 0.25};
+    struct MPOpts opts = {.initial_audio_sync = true};
+    struct vo vo = {.opts = &(__typeof__(*vo.opts)){VS_DEFAULT}, .driver = &(__typeof__(*vo.driver)){}};
+    struct MPContext ctx = {.opts = &opts,
+                            .ao = &ao,
+                            .ao_chain = &chain,
+                            .video_out = &vo,
+                            .audio_status = STATUS_PLAYING,
+                            .video_status = STATUS_PLAYING,
+                            .video_speed = 1,
+                            .delay = 1};
+    update_avsync_before_frame(&ctx);
+    check_time(ctx.time_frame, 0.15);
+    ctx.time_frame = 0;
+    ctx.start_hold = true;
+    update_avsync_before_frame(&ctx);
+    check_time(ctx.time_frame, 0.4);
+}
+
+static void test_position_before_a_start_at_a_host_time(void) {
+    int queued = 0;
+    now = MP_TIME_MS_TO_NS(10000);
+    struct buffer_state buffer = {.queue = &queued,
+                                  .playing = true,
+                                  .device_clock_time_ns = now,
+                                  .device_delay_ns = MP_TIME_MS_TO_NS(600 + 2500),
+                                  .start_at_ns = now + MP_TIME_MS_TO_NS(2500)};
+    struct ao ao = {.driver = &(__typeof__(*ao.driver)){}, .buffer_state = &buffer, .samplerate = 48000, .device_clock = true};
+    struct ao_chain chain = {.last_out_pts = 2.6};
+    struct MPContext ctx = {.ao = &ao, .ao_chain = &chain, .audio_speed = 1};
+    // The wait times the picture. It isn't sound that is still to be heard.
+    for (int waited = 0; waited < 2500; waited += 100) {
+        now = buffer.device_clock_time_ns + MP_TIME_MS_TO_NS(waited);
+        check_time(playing_audio_pts(&ctx), 2);
+        check_time(ao_get_delay_for_video(&ao), 3.1);
+    }
+    now = buffer.start_at_ns;
+    buffer.device_clock_time_ns = now;
+    buffer.device_delay_ns = MP_TIME_MS_TO_NS(600);
+    check_time(playing_audio_pts(&ctx), 2);
+}
+
+static void test_audio_joins_the_picture(void) {
+    struct MPOpts opts = {.initial_audio_sync = true, .audio_delay = 0.5};
+    struct MPContext ctx = {.opts = &opts,
+                            .vo_chain = &(__typeof__(*ctx.vo_chain)){0},
+                            .video_status = STATUS_PLAYING,
+                            .video_pts = 12,
+                            .picture_time = 11.7};
+    // A stopped picture stands behind the last frame that is queued. A running
+    // one gets there while the sound is made ready.
+    double pts;
+    for (int restarted = 0; restarted <= 1; restarted++) {
+        for (int paused = 0; paused <= 1; paused++) {
+            ctx.restart_complete = restarted;
+            ctx.paused = paused;
+            assert(get_sync_pts(&ctx, &pts));
+            check_time(pts, restarted && paused ? 11.2 : 11.5);
         }
     }
 }
@@ -427,6 +536,9 @@ int main(void) {
         test_video_and_audio_clocks,
         test_pcm_video_deadlines,
         test_route_reload_with_audio_delay,
+        test_delay_across_a_start,
+        test_position_before_a_start_at_a_host_time,
+        test_audio_joins_the_picture,
         test_route_observation,
         test_renderer_recovery_limit,
         test_pcm_recovery_after_compressed_failure,
