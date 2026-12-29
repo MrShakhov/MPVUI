@@ -1629,6 +1629,14 @@
           "sha256": "1ab1ee1c8857af67098966b72d925fd4a79a71199b383df1c53f9e48781a475c"
         },
         {
+          "id": "0072-seek-with-a-decoder-change",
+          "path": "Build/Patches/mpv/0072-seek-with-a-decoder-change.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "680d5d68ea1365340904e6f4ee0d71c2b7711f8fdc8744413e37815eb1d6a0d7"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [

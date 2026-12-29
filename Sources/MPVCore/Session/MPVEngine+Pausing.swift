@@ -96,6 +96,7 @@ package extension MPVSession {
         } else {
             cancelPauses()
         }
+        returnToHardwareIfReady()
     }
 
     /// Completes the waiting pauses on a core that idles for them or for buffering.
