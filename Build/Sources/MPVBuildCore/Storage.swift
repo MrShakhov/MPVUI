@@ -371,6 +371,7 @@ struct ManagedStore {
             "bundles",
             "test-inputs",
             "test-results",
+            "publications",
             "audits",
             "thin-products.json",
             "audit.json"

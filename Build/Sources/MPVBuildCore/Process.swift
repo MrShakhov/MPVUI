@@ -8,6 +8,10 @@ enum NativeEnvironment {
 
 struct Runner: Sendable {
 
+    /// The package's binary is public. SwiftPM still looks for its credentials in the keychain, which can wait on a prompt
+    /// that nobody sees.
+    static let withoutKeychain = "--disable-keychain"
+
     let environment: [String: String]
     let logs: URL
 
@@ -58,7 +62,8 @@ struct Runner: Sendable {
         env: [String: String] = [:],
         input: Data? = nil,
         output: URL? = nil,
-        combined: Bool = false
+        combined: Bool = false,
+        timeout: TimeInterval? = nil
     ) throws -> String {
         let command = try executable(name)
         let log = logs.appendingPathComponent("\(command.lastPathComponent)-\(UUID().uuidString).log")
@@ -105,7 +110,21 @@ struct Runner: Sendable {
 
         let started = Date()
 
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
         try process.run()
+
+        var timedOut = false
+
+        if let timeout, finished.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            process.terminate()
+
+            if finished.wait(timeout: .now() + 5) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+
         process.waitUntilExit()
         try stdout.synchronize()
         try stderr.synchronize()
@@ -121,6 +140,10 @@ struct Runner: Sendable {
             log.appendingPathExtension("result.json")
         )
 
+        if let timeout, timedOut {
+            throw BuildError("\(name) did not finish in \(Int(timeout)) seconds; log: \(log.path); stdout: \(out.path)")
+        }
+
         if process.terminationStatus != 0 {
             let diagnostic = ((try? String(contentsOf: out, encoding: .utf8)) ?? "") +
                 ((try? String(contentsOf: log, encoding: .utf8)) ?? "")
@@ -134,6 +157,11 @@ struct Runner: Sendable {
         }
 
         return try output == nil ? String(decoding: Data(contentsOf: out), as: UTF8.self).trimmingCharacters(in: .newlines) : ""
+    }
+
+    @discardableResult
+    func swiftPackage(_ command: String, _ arguments: [String], timeout: TimeInterval? = nil) throws -> String {
+        try run("/usr/bin/swift", [command, Self.withoutKeychain] + arguments, timeout: timeout)
     }
 
     func apple(_ name: String) throws -> String {
