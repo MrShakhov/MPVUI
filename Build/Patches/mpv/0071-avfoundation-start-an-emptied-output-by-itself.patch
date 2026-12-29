@@ -1,0 +1,400 @@
+Subject: [PATCH] ao_avfoundation: an emptied output starts by itself, the picture
+ with it
+
+A start gave the audio clock a time, now or at once. The system starts the output
+only then, which takes a while, and leaves out what it is late by. On an iPhone 12
+that was 54-102 ms of sound after everything that empties the queue: a first play,
+a seek, a play after a seek in a pause. How long it takes depends on the route, and
+only the system knows.
+
+Without a time, the system starts the output first and the clock with it, and the
+timebase then tells when the first sample is heard, 40-55 ms ahead on that iPhone.
+So the core tells such an output to begin while the start is held, and starts the
+picture at the time it gets. A pause, a seek or a stop takes that back.
+
+Starts at a given time, resumes of a queue that is kept, wireless routes with
+AirPlay, passthrough and the Apple TV, whose first sample comes a display latency
+after the start, stay as they were.
+
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -43,6 +43,14 @@ enum aocontrol {
+     // Read ahead with the clock stopped (device clock AOs, see ao_prime());
+     // CONTROL_TRUE if the driver will call ao_prime_done().
+     AOCONTROL_PRIME,
++    // int64_t*: an output that holds samples and has played nothing since it was
++    // emptied starts by itself, if it is told now. In: how many ns before its
++    // first sample playback starts. CONTROL_FALSE while it doesn't know when that
++    // sample plays: it wakes the core up to ask again. CONTROL_TRUE: the time, as
++    // mp_time_ns(). The unpause has to give that time.
++    AOCONTROL_BEGIN_START,
++    // Take it back, before the unpause. The samples stay (no arg).
++    AOCONTROL_CANCEL_START,
+ };
+ 
+ // If set, then the queued audio data is the last. Note that after a while, new
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -53,6 +53,7 @@ - (instancetype)initWithAO:(struct ao*)_ao;
+ - (void)updateDisplayLatency:(NSNotification*)notification;
+ #endif
+ - (void)handleRestartNotification:(NSNotification*)notification;
++- (void)clockChanged:(NSNotification*)notification;
+ - (void)invalidate;
+ @end
+ 
+@@ -197,6 +198,9 @@ @implementation AVPPositionProbe
+     // AOCONTROL_PRIME: samples wait for the stopped clock to start, and more are
+     // still read ahead.
+     bool pcm_holds, pcm_priming;
++    // AOCONTROL_BEGIN_START: when the first of them plays (mp_time_ns()), -1
++    // until the system says so, or 0.
++    int64_t pcm_begun_ns;
+     int64_t pcm_paused_position; // where the clock was when a pause came, or -1
+     double opt_max_lookahead;
+ 
+@@ -1505,11 +1509,28 @@ static void pcm_publish_clock(struct ao *ao, int64_t remaining)
+     ao_update_pcm_clock(ao, remaining + wait, wait ? mp_time_ns() : p->pcm_video_sample_ns);
+ }
+ 
++// On p->queue. The system starts the clock once the output runs, a little before
++// the first sample is heard, and by then the clock tells when that is.
++static void pcm_check_begun(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    CMTimebaseRef timebase = p->synchronizer.timebase;
++    if (p->pcm_begun_ns >= 0 || CMTimebaseGetRate(timebase) <= 0)
++        return;
++    CMTime first = CMSyncConvertTime(CMTimeFromNanoseconds(p->pcm_observed_position),
++                                     timebase, CMClockGetHostTimeClock());
++    if (!CMTIME_IS_NUMERIC(first))
++        return;
++    p->pcm_begun_ns = mp_time_ns_from_raw_time(CMTimeGetNanoseconds(first));
++    ao->wakeup_cb(ao->wakeup_ctx);
++}
++
+ static void pcm_check_renderer(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     if (!p->feed_enabled)
+         return;
++    pcm_check_begun(ao);
+     CMTime time = pcm_read_clock(p);
+     int64_t remaining = pcm_remaining(p, time);
+     // A clock isn't parked before its start, nor while it is held for one.
+@@ -1796,13 +1817,16 @@ static void feed(struct ao *ao)
+ 
+ // Starts the synchronizer now or at a scheduled start, from media time `from`,
+ // or from where its clock stands (-1). Before a start it runs from earlier, so
+-// it reaches that time at the start.
++// it reaches that time at the start. One that has begun by itself runs on.
+ static void pcm_run(struct ao *ao, int64_t start_at, int64_t from, const char *kind)
+ {
+     struct priv *p = ao->priv;
+     end_scheduled_start(ao);
+     p->pcm_paused_position = -1;
+     int64_t now = mp_time_ns();
++    int64_t begun = p->pcm_begun_ns;
++    p->pcm_begun_ns = 0;
++    bool runs = begun && (!start_at || start_at == begun);
+     if (from < 0 && start_at > now) {
+         CMTime at = [p->synchronizer currentTime];
+         from = CMTIME_IS_NUMERIC(at) ? MPMAX(0, CMTimeGetNanoseconds(at))
+@@ -1814,14 +1838,19 @@ static void pcm_run(struct ao *ao, int64_t start_at, int64_t from, const char *k
+     }
+     // Without a host time the clock starts 80-130 ms later (seen on a Mac): the
+     // picture, which starts now, would run ahead and halt for it.
+-    [p->synchronizer setRate:1 time:CMTimeFromNanoseconds(from)
+-                  atHostTime:host_time_for_mp_time(start_at ? start_at : now)];
++    if (!runs)
++        [p->synchronizer setRate:1 time:CMTimeFromNanoseconds(from)
++                      atHostTime:host_time_for_mp_time(start_at ? start_at : now)];
+     if (start_at > now)
+         begin_scheduled_start(ao, start_at, from, kind);
+     // At once: the next frame can be timed before the renderer asks again. The
+     // clock was given a time for this position, which is as good as a reading.
+-    if (!p->pcm_history)
++    // One that started by itself may be past it already, and is read.
++    if (runs && start_at <= now) {
++        pcm_remaining(p, pcm_read_clock(p));
++    } else if (!p->pcm_history) {
+         p->pcm_video_sample_ns = start_at ? MPMIN(start_at, now) : now;
++    }
+     if (p->end_time_av >= 0)
+         pcm_publish_clock(ao, MPMAX(0, p->end_time_av - p->pcm_observed_position));
+ }
+@@ -1911,10 +1940,47 @@ static int pcm_prime(struct ao *ao)
+     return CONTROL_TRUE;
+ }
+ 
++// AOCONTROL_BEGIN_START. Told to start at a time that is too near, the output
++// leaves out what it is late by. How long it takes only the system knows: without
++// a time, it starts the output first and then the clock.
++static int pcm_begin_start(struct ao *ao, int64_t *at)
++{
++    struct priv *p = ao->priv;
++    // An Apple TV's first sample is far enough from the start (feed()).
++    if (TARGET_OS_TV || p->pcm_history || !p->pcm_holds)
++        return CONTROL_UNKNOWN;
++    if (p->pcm_priming)
++        return CONTROL_FALSE; // read again since (ao_prime_again())
++    if (!p->pcm_begun_ns) {
++        p->pcm_begun_ns = -1;
++        [p->synchronizer setRate:1
++                            time:CMTimeFromNanoseconds(p->pcm_observed_position - *at)];
++        // It is watched from now on: a renderer that fails, or whose clock never
++        // starts, is replaced as while it plays (pcm_check_renderer()).
++        pcm_set_feeding(ao, true);
++    }
++    pcm_check_begun(ao);
++    if (p->pcm_begun_ns < 0)
++        return CONTROL_FALSE;
++    *at = p->pcm_begun_ns;
++    return CONTROL_TRUE;
++}
++
++static void pcm_cancel_start(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    if (!p->pcm_begun_ns)
++        return;
++    p->pcm_begun_ns = 0;
++    pcm_set_feeding(ao, false);
++    [p->synchronizer setRate:0 time:CMTimeFromNanoseconds(p->pcm_observed_position)];
++}
++
+ static void pcm_stop(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     pcm_end_prime(p);
++    p->pcm_begun_ns = 0;
+     p->pcm_paused_position = -1;
+     pcm_set_feeding(ao, false);
+     end_scheduled_start(ao);
+@@ -2266,6 +2332,19 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+         return result;
+     }
+ 
++    if (cmd == AOCONTROL_BEGIN_START || cmd == AOCONTROL_CANCEL_START) {
++        __block int result = CONTROL_UNKNOWN;
++        if (!p->spdif) {
++            dispatch_sync(p->queue, ^{
++                if (cmd == AOCONTROL_BEGIN_START)
++                    result = pcm_begin_start(ao, arg);
++                else
++                    pcm_cancel_start(ao);
++            });
++        }
++        return result;
++    }
++
+     if (cmd == AOCONTROL_GET_START_NOTICE) {
+         *(int64_t *)arg = p->spdif ? AVP_START_NOTICE_NS : 0;
+         return CONTROL_OK;
+@@ -2396,6 +2475,17 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+         ao_request_reload(ao);
+     }
+ }
++- (void)clockChanged:(NSNotification*)notification {
++    @synchronized(self) {
++        if (!ao)
++            return;
++        // uninit() waits for the queue after invalidate.
++        struct ao *current = ao;
++        dispatch_async(((struct priv *)ao->priv)->queue, ^{
++            pcm_check_begun(current);
++        });
++    }
++}
+ - (void)invalidate {
+     @synchronized(self) {
+         ao = NULL;
+@@ -2722,6 +2812,7 @@ static int init(struct ao *ao)
+         [center addObserver:p->observer selector:@selector(handleRestartNotification:) name:AVSampleBufferAudioRendererOutputConfigurationDidChangeNotification object:p->renderer];
+     }
+     [center addObserver:p->observer selector:@selector(handleRestartNotification:) name:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification object:p->renderer];
++    [center addObserver:p->observer selector:@selector(clockChanged:) name:(NSString *)kCMTimebaseNotification_EffectiveRateChanged object:(id)p->synchronizer.timebase];
+ 
+     return CONTROL_OK;
+ 
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -245,6 +245,12 @@ extern const int num_ptracks[STREAM_TYPE_COUNT];
+ // Maximum of all num_ptracks[] values.
+ #define MAX_PTRACKS 2
+ 
++enum start_hold {
++    START_HOLD_NONE = 0,
++    START_HOLD_FRAMES, // until the VO has its frames
++    START_HOLD_SOUND,  // the audio output starts by itself, and hasn't said when
++};
++
+ typedef struct MPContext {
+     bool initialized;
+     bool is_cli;
+@@ -439,7 +445,7 @@ typedef struct MPContext {
+     int64_t video_pts_clock_ns;
+     // Playback is to start (first, after a seek, or on an unpause). It stays
+     // paused until the VO has its frames, see handle_start_hold().
+-    bool start_hold;
++    enum start_hold start_hold;
+     // The host time given for the last unpause (mp_time_ns()), or 0.
+     int64_t given_start_ns;
+     // Pause clock time of the picture that the current frame step starts from.
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -205,7 +205,8 @@ static bool video_waits_for_start(struct MPContext *mpctx)
+ }
+ 
+ // The time (mp_time_ns()) of a start that gives none, or 0 to start as soon as
+-// each output can. The outputs say how long before it they have to know.
++// each output can. The outputs say how long before it they have to know. -1: the
++// sound of an emptied output starts by itself, and when isn't known yet.
+ static int64_t next_start(struct MPContext *mpctx)
+ {
+     // Playback that hasn't restarted yet gets its start then.
+@@ -217,7 +218,22 @@ static int64_t next_start(struct MPContext *mpctx)
+     if (mpctx->ao && (mpctx->audio_status == STATUS_PLAYING ||
+                       mpctx->audio_status == STATUS_DRAINING))
+     {
+-        if (!ao_can_start_at_host_time(mpctx->ao)) {
++        bool can_start = ao_can_start_at_host_time(mpctx->ao);
++        int64_t lag = mpctx->ao_chain ? llround(mpctx->ao_chain->start_lag * 1e9) : 0;
++        int64_t at = lag;
++        int begun = can_start || mpctx->start_hold == START_HOLD_SOUND
++            ? ao_control(mpctx->ao, AOCONTROL_BEGIN_START, &at) : CONTROL_UNKNOWN;
++        mpctx->start_hold = START_HOLD_FRAMES;
++        if (begun == CONTROL_FALSE) {
++            mpctx->start_hold = START_HOLD_SOUND;
++            return -1;
++        }
++        if (begun == CONTROL_TRUE) {
++            MP_VERBOSE(mpctx, "starting in %.1f ms, with the sound\n",
++                       (at - lag - mp_time_ns()) / 1e6);
++            return at - lag;
++        }
++        if (!can_start) {
+             MP_VERBOSE(mpctx, "starting now: the audio output can't start later\n");
+             return 0;
+         }
+@@ -236,7 +252,8 @@ static void add_start_wait(struct MPContext *mpctx, int64_t start_at, int64_t no
+ 
+ static void handle_playback_time(struct MPContext *mpctx);
+ 
+-static void apply_pause_state(struct MPContext *mpctx)
++// start_at: when an unpause without a given time starts, see next_start().
++static void apply_pause_state(struct MPContext *mpctx, int64_t start_at)
+ {
+     struct MPOpts *opts = mpctx->opts;
+ 
+@@ -246,8 +263,9 @@ static void apply_pause_state(struct MPContext *mpctx)
+ 
+         // A given time that can't be used means now: it was to be about now.
+         bool given = opts->unpause_host_time;
+-        int64_t start_at = internal_paused || given ? 0 : next_start(mpctx);
+         int64_t now = mp_time_ns();
++        if (internal_paused)
++            start_at = 0;
+         if (!internal_paused && given)
+             start_at = take_scheduled_start(mpctx, now);
+         mpctx->given_start_ns = given ? start_at : 0;
+@@ -277,7 +295,8 @@ static void apply_pause_state(struct MPContext *mpctx)
+                     : mp_audio_lag_start(ao_c->start_lag,
+                                          start_at || ao_can_start_at_host_time(mpctx->ao));
+                 if (how == MP_AUDIO_LAG_SCHEDULED) {
+-                    ao_at = mp_audio_start_at(start_at, now, ao_c->start_lag);
++                    ao_at = mp_audio_start_at(start_at, start_at ? MPMIN(start_at, now)
++                                                       : now, ao_c->start_lag);
+                     ao_c->start_due_ns = ao_at;
+                 } else if (how == MP_AUDIO_LAG_HELD) {
+                     if (!ao_c->start_held) {
+@@ -326,6 +345,13 @@ static void apply_pause_state(struct MPContext *mpctx)
+     update_core_idle_state(mpctx);
+ }
+ 
++static void end_start_hold(struct MPContext *mpctx)
++{
++    if (mpctx->start_hold == START_HOLD_SOUND && mpctx->ao)
++        ao_control(mpctx->ao, AOCONTROL_CANCEL_START, NULL);
++    mpctx->start_hold = START_HOLD_NONE;
++}
++
+ // The value passed here is the new value for mpctx->opts->pause
+ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+ {
+@@ -334,14 +360,14 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+     opts->pause = user_pause;
+ 
+     if (opts->pause || mpctx->paused_for_cache || opts->unpause_host_time) {
+-        mpctx->start_hold = false;
++        end_start_hold(mpctx);
+     } else if (mpctx->paused && mpctx->restart_complete &&
+                mpctx->video_status == STATUS_PLAYING && video_waits_for_start(mpctx))
+     {
+-        mpctx->start_hold = true;
++        mpctx->start_hold = START_HOLD_FRAMES;
+         mp_wakeup_core(mpctx);
+     }
+-    apply_pause_state(mpctx);
++    apply_pause_state(mpctx, 0);
+ 
+     m_config_notify_change_opt_ptr(mpctx->mconfig, &opts->pause);
+ }
+@@ -421,8 +447,8 @@ void reset_playback_state(struct MPContext *mpctx)
+     mpctx->paused_for_cache = false;
+     if (mpctx->start_hold) {
+         // The restart holds again.
+-        mpctx->start_hold = false;
+-        apply_pause_state(mpctx);
++        end_start_hold(mpctx);
++        apply_pause_state(mpctx, 0);
+     }
+     mpctx->cache_buffer = 100;
+     mpctx->cache_update_pts = MP_NOPTS_VALUE;
+@@ -1338,19 +1364,26 @@ static void handle_playback_time(struct MPContext *mpctx)
+ // Every start without a given time (the first, after a seek, an unpause of the
+ // user's or after buffering) waits here, paused, until the VO has the frames it
+ // takes ahead of time, or there are no more. Then it is as far ahead as the
+-// outputs need to know of it (next_start()). The frames that a pause left with
+-// the VO count, so an unpause usually goes on at once.
++// outputs need to know of it, or at the time that the sound of an emptied output
++// starts by itself (next_start()). The frames that a pause left with the VO count,
++// so an unpause usually goes on at once.
+ static void handle_start_hold(struct MPContext *mpctx)
+ {
+     if (!mpctx->start_hold)
+         return;
+-    if (mpctx->video_status == STATUS_PLAYING && video_waits_for_start(mpctx)) {
++    // Once the sound is on its way, nothing else is waited for.
++    if (mpctx->start_hold == START_HOLD_FRAMES && mpctx->video_status == STATUS_PLAYING &&
++        video_waits_for_start(mpctx))
++    {
+         double ahead = mpctx->num_next_frames ? mpctx->time_frame : 0;
+         if (!vo_is_full(mpctx->video_out, MP_TIME_S_TO_NS(ahead)))
+             return;
+     }
+-    mpctx->start_hold = false;
+-    apply_pause_state(mpctx);
++    int64_t start_at = next_start(mpctx);
++    if (start_at < 0)
++        return;
++    mpctx->start_hold = START_HOLD_NONE;
++    apply_pause_state(mpctx, start_at);
+ }
+ 
+ // We always make sure audio and video buffers are filled before actually
+@@ -1393,8 +1426,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
+         if (mpctx->given_start_ns > now) {
+             add_start_wait(mpctx, mpctx->given_start_ns, now);
+         } else {
+-            mpctx->start_hold = true;
+-            apply_pause_state(mpctx);
++            mpctx->start_hold = START_HOLD_FRAMES;
++            apply_pause_state(mpctx, 0);
+         }
+         // The first frame's time on screen counts from the start.
+         mpctx->video_pts_clock_ns =

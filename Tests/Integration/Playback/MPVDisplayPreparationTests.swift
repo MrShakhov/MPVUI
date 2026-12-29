@@ -1,6 +1,8 @@
+import CoreMedia
 import Foundation
 @testable import MPVCore
 @testable import MPVUI
+import Observation
 import Testing
 
 @Suite(.tags(.integration), .serialized)
@@ -40,6 +42,32 @@ struct MPVDisplayPreparationTests {
         func endSwitch() {
             isModeSwitchInProgress = false
             onChange?()
+        }
+    }
+
+    /// Keeps every value of the media information that another one replaces.
+    /// The first frame may follow a hint within milliseconds, so the time of a request tells too little.
+    @MainActor
+    private final class MediaRecorder {
+
+        private(set) var values: [MPVMediaInformation] = []
+        private let player: MPVPlayer
+
+        init(_ player: MPVPlayer) {
+            self.player = player
+            observe()
+        }
+
+        private func observe() {
+            withObservationTracking { _ = player.mediaInformation } onChange: { [weak self] in
+                // Called on the main actor before the new value is set.
+                MainActor.assumeIsolated { self?.record() }
+            }
+        }
+
+        private func record() {
+            values.append(player.mediaInformation)
+            observe()
         }
     }
 
@@ -211,6 +239,120 @@ struct MPVDisplayPreparationTests {
             fixture.player.state == .playing && fixture.player.position > .milliseconds(300)
         }
         #expect(target.requests.compactMap(\.self).count == 1)
+    }
+
+    @Test(arguments: [
+        ("video-h264-long-gop.mkv", "bt.1886"),
+        ("video-h264-long-gop.mp4", "bt.1886"),
+        ("video-h264-long-gop.ts", "bt.1886"),
+        ("video-hevc-8bit.mkv", "bt.1886"),
+        ("video-av1-10bit.mkv", "bt.1886"),
+        ("color-hdr10.mkv", "pq"),
+        ("color-hlg.mkv", "hlg"),
+        ("color-hlg-h264-header.mkv", "hlg"),
+        ("color-hdr10-vp9-container.mkv", "pq"),
+        // An SEI message may replace this transfer function with HLG.
+        ("color-bt2020.mkv", nil),
+        // VP9 has no header outside its frames, and the container declares nothing.
+        ("video-vp9.mkv", nil),
+    ] as [(String, String?)])
+    func `a track declares its transfer function when the decoder opens`(file: String, expected: String?) async throws {
+        let session = try NativePlaybackSession(options: ["pause": "yes"])
+        defer { session.close() }
+        try await session.load(TestPaths.testMedia(file))
+
+        #expect(session.property("current-tracks/video/declared-gamma")?.stringValue == expected)
+    }
+
+    @Test(arguments: [
+        ("video-h264-long-gop.mkv", false),
+        ("video-hevc-8bit.mkv", false),
+        ("color-hdr10.mkv", true),
+        ("color-hlg-h264-header.mkv", true),
+        ("color-bt2020.mkv", false),
+        ("video-vp9.mkv", false),
+    ], [MPVPlayerConfiguration.VideoOutput.sampleBuffer, .metal])
+    func `an item asks for its mode once`(item: (file: String, isHDR: Bool), output: MPVPlayerConfiguration.VideoOutput) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            videoOutput: output
+        ))
+        defer { fixture.close() }
+        let target = Target()
+        target.startsSwitchOnApply = false
+        fixture.surface.edrHeadroomOverrideForTesting = (current: 2, potential: 8)
+        fixture.surface.displayMatchingTargetOverrideForTesting = target
+        try fixture.player.load(TestPaths.testMedia(item.file), playAutomatically: false)
+        try await eventually("first frame decoded") {
+            fixture.player.isPlaybackReady && fixture.player.mediaInformation.hdr.decoded != .unknown && !target.requests.isEmpty
+        }
+        let format = try #require(target.requests.compactMap(\.self).first?.makeFormatDescription())
+        let transfer = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+        let hdr = [kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG] as [CFString]
+
+        #expect(target.requests.count == 1)
+        #expect(hdr.contains { $0 as String == transfer } == item.isHDR)
+    }
+
+    /// The core answers no reads from the start of decoding until the first frames are out.
+    @Test(arguments: ["video-h264-long-gop.mkv", "color-hdr10.mkv"])
+    func `a display hint is known before the first frame`(file: String) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            videoOutput: .sampleBuffer
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        let recorder = MediaRecorder(player)
+        try player.load(TestPaths.testMedia(file), playAutomatically: true)
+        try await eventually("playing") { player.state == .playing && player.hasVideoFrame }
+
+        #expect(recorder.values.contains {
+            $0.hdr.decoded == .unknown && MPVDisplayMatchingContent.knowsDynamicRange(of: $0)
+                && MPVDisplayMatchingContent(media: $0, outputUsesHDR: true, videoOutput: .sampleBuffer) != nil
+        })
+    }
+
+    /// A video output outlives its item, and with it the last frame's rotation and size.
+    @Test
+    func `an item starts without the rotation and size of the one before`() async throws {
+        let fixture = PlaybackFixture(configuration: .init(additionalOptions: ["ao": "null"], videoOutput: .sampleBuffer))
+        defer { fixture.close() }
+        let player = fixture.player
+        try player.load(TestPaths.testMedia("codecs-avc-display-rotation.mp4"), playAutomatically: true)
+        try await eventually("rotated video plays") { player.state == .playing && player.mediaInformation.rotation == 270 }
+        let recorder = MediaRecorder(player)
+        let next = try TestPaths.testMedia("color-hdr10.mkv")
+        player.load(next, playAutomatically: true)
+        try await eventually("next item plays") { player.state == .playing && player.mediaInformation.hdr.decoded != .unknown }
+
+        let early = recorder.values.filter { $0.sourceURL == next && $0.hdr.decoded == .unknown }
+        #expect(early.contains { !$0.tracks.isEmpty })
+        #expect(early.map(\.rotation).allSatisfy { $0 == 0 })
+        #expect(early.compactMap(\.dimensions).allSatisfy { $0.width == 320 && $0.height == 180 })
+    }
+
+    /// The header declares HDR, and the frames bring parameter sets that declare nothing.
+    @Test(arguments: ["color-h264-wrong-header.mkv", "color-hevc-wrong-header.mkv"])
+    func `decoded frames replace a wrong declaration`(file: String) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            videoOutput: .sampleBuffer
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        try player.load(TestPaths.testMedia(file), playAutomatically: false)
+        try await eventually("first frame decoded") {
+            player.isPlaybackReady && player.mediaInformation.hdr.decoded != .unknown
+        }
+        let engine = try #require(player.engine)
+
+        #expect(engine.queue.sync { engine.getString("current-tracks/video/declared-gamma") } == "pq")
+        #expect(player.mediaInformation.hdr.decoded.transferFunction == .bt1886)
+        #expect(player.mediaInformation.hdr.decoded.primaries == "bt.709")
+        #expect(!player.mediaInformation.hdr.isHDRContent)
     }
 
     @Test

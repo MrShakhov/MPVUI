@@ -530,7 +530,6 @@ struct MPVPerformanceBenchmarkTests {
             options["sub-visibility"] = "yes"
             options["avfoundation-composite-osd"] = settings.nativeOSD == "composite" ? "yes" : "no"
             if let queueLead = settings.nativeQueueLeadMilliseconds {
-                options["avfoundation-frame-queue"] = "lead"
                 options["avfoundation-queue-lead-ms"] = String(queueLead)
             }
         } else {

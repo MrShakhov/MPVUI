@@ -3,6 +3,7 @@ import Foundation
 import Libmpv
 @testable import MPVCore
 @testable import MPVUI
+import Synchronization
 import Testing
 
 @Suite(.tags(.integration), .serialized)
@@ -89,12 +90,12 @@ struct MPVPlaybackRecoveryTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func `a rejected preload terminates loading and frees the client`(rejectSelection: Bool) async throws {
+    @Test(arguments: ["selection", "preload", "decoders"])
+    func `a rejected preload terminates loading and frees the client`(rejected: String) async throws {
         let engine = session()
         defer { engine.shutdownSynchronously() }
         engine.queue.sync {
-            if rejectSelection {
+            if rejected == "selection" {
                 engine.native.setProperty = { handle, key, value in
                     if let key, String(cString: key) == "vid" {
                         return MPV_ERROR_PROPERTY_ERROR.rawValue
@@ -103,7 +104,15 @@ struct MPVPlaybackRecoveryTests {
                 }
                 engine.native.command = { _, _ in MPV_ERROR_COMMAND.rawValue }
             } else {
-                engine.native.continueHook = { _, _ in MPV_ERROR_INVALID_PARAMETER.rawValue }
+                let answers = Mutex(0)
+                engine.native.continueHook = { handle, id in
+                    let answer = answers.withLock {
+                        $0 += 1
+                        return $0
+                    }
+                    let isRejected = answer == (rejected == "preload" ? 1 : 2)
+                    return isRejected ? MPV_ERROR_INVALID_PARAMETER.rawValue : mpv_hook_continue(handle, id)
+                }
             }
         }
         try engine.load(TestPaths.testMedia("audio-pcm-stereo.mka"), playAutomatically: true, startTime: nil, generation: 1)

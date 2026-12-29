@@ -1,25 +1,24 @@
 Subject: [PATCH] vo_avfoundation: hand a frame over when the layer has room
 
-The core gave the layer each frame queue-lead-ms before its time: 250, tuned on
-one Apple TV with one display. The layer has a queue of its own and tells when it
-has room, which is Apple's way to feed it (AVQueuedSampleBufferRendering). On
-that Apple TV it stays 194-315 ms ahead by itself and needs 105-150.
+The core gave the layer each frame queue-lead-ms before its time: 128. An Apple TV
+with 88 ms of display latency needs a frame 105-150 ms ahead, so some starts and
+seeks repeated and dropped a frame every few seconds. The layer has a queue of its
+own and tells when it has room, which is Apple's way to feed it
+(AVQueuedSampleBufferRendering). On that Apple TV it stays 194-315 ms ahead by
+itself, and no number of ours has to fit the display.
 
-With --avfoundation-frame-queue=layer, the default, the core asks the VO whether
-it wants a frame (wants_frame()) instead of comparing times. When both layers are
-full, the VO asks the full one to say when it has room, and wakes the core then.
-One request is under way at a time. A frame can still find the layer full, since
-it is drawn in between. It then waits for room, as before.
+The core now asks the VO whether it wants a frame (wants_frame()) instead of
+comparing times. When a layer is full, the VO asks it to say when it has room, and
+wakes the core then. One request is under way at a time. A frame can still find
+the layer full, since it is drawn in between. It then waits for room, as before.
 
-A frame goes over at most 1 s before its time. That only matters for a few frames
-a second, and time-pos looks no further ahead either. The buffer pool grows with
-the number of frames the layer took.
+queue-lead-ms becomes the most that a frame goes over before its time, 1 s by
+default. That only matters for a few frames a second, and time-pos looks no
+further ahead either. The buffer pool grows with the number of frames the layer
+took.
 
 The shift of the frame times after repeated drops (0044) isn't applied here. It
 helps when frames come late, and with a full layer they come early.
-
---avfoundation-frame-queue=lead keeps the queue lead, so that one build can
-compare the two on an Apple TV. One of them goes after that.
 
 diff --git a/player/core.h b/player/core.h
 --- a/player/core.h
@@ -235,33 +234,7 @@ diff --git a/video/out/vo.h b/video/out/vo.h
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -76,6 +76,17 @@
-     AVF_PRESENTATION_HOST = 1,
- };
- 
-+// What decides how early the layer gets its frames.
-+enum avf_frame_queue {
-+    AVF_FRAME_QUEUE_LEAD = 0,   // queue-lead-ms before each frame's time
-+    AVF_FRAME_QUEUE_LAYER = 1,  // the layer: whenever it has room
-+};
-+
-+// The layer's own queue is shorter: up to 0.42 s at 24 fps on an Apple TV. This
-+// is for a few frames a second, of which it would take many seconds. time-pos
-+// doesn't look further ahead either (mp_playback_ahead_of_picture()).
-+#define AVF_FRAMES_AHEAD_MAX_NS MP_TIME_S_TO_NS(1)
-+
- struct avfoundation_opts {
-     int native_dovi_profile7;
-     bool composite_osd;
-@@ -83,6 +94,7 @@
-     bool pip_active;
-     int64_t osd_layer;
-     int osd_display_width, osd_display_height;
-+    int frame_queue;
-     int queue_lead_ms;
-     int presentation;
-     int osd_max_height;
-@@ -239,6 +251,11 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
+@@ -239,6 +239,11 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
      // timebase under queued samples.
      bool presentation_host;
  
@@ -273,7 +246,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      struct mp_image *next_image;
      double next_pts;
      CMTimebaseRef timebase;
-@@ -365,6 +382,7 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
+@@ -365,6 +370,7 @@ - (int64_t)offsetFor:(struct vo *)vo renderer:(AVSampleBufferVideoRenderer *)ren
          CMSampleBufferRef buf;
      } queued[64];
      int num_queued;
@@ -281,7 +254,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      // The pause clock seq of the last pause the core thread applied at once
      // (pause_now): the VO thread doesn't run the timebase on for an older
      // resume it gets to later.
-@@ -638,6 +656,7 @@ static void queued_add(struct priv *p, int64_t sample_pts_ns, double pts,
+@@ -638,6 +644,7 @@ static void queued_add(struct priv *p, int64_t sample_pts_ns, double pts,
          .pts = pts,
          .buf = (CMSampleBufferRef)CFRetain(buf),
      };
@@ -289,7 +262,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  }
  
  // Whether samples wait in the layer for a time after `t`.
-@@ -931,6 +950,42 @@ static bool display_layer_needs_recovery(AVSampleBufferDisplayLayer *displayLaye
+@@ -931,6 +938,42 @@ static bool display_layer_needs_recovery(AVSampleBufferDisplayLayer *displayLaye
             sample_buffer_renderer_requires_flush(displayLayer);
  }
  
@@ -332,22 +305,21 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  static void recover_display_layer(struct vo *vo, const char *reason, bool force)
  {
      struct priv *p = vo->priv;
-@@ -1216,6 +1271,14 @@ static void avfoundation_opts_wakeup(void *ctx)
+@@ -1216,6 +1259,13 @@ static void avfoundation_opts_wakeup(void *ctx)
      vo_wakeup(ctx);
  }
  
-+// How long before its time the core can hand over a frame.
++// How long before its time the core can hand over a frame at most.
 +static int64_t frames_ahead_ns(struct vo *vo)
 +{
 +    struct priv *p = vo->priv;
-+    return vo->frames_on_demand ? AVF_FRAMES_AHEAD_MAX_NS
-+                                : MP_TIME_MS_TO_NS(p->opts->queue_lead_ms);
++    return MP_TIME_MS_TO_NS(p->opts->queue_lead_ms);
 +}
 +
  static void update_avfoundation_options(struct vo *vo)
  {
      struct priv *p = vo->priv;
-@@ -1237,7 +1300,7 @@ static void update_avfoundation_options(struct vo *vo)
+@@ -1237,7 +1287,7 @@ static void update_avfoundation_options(struct vo *vo)
          return;
  
      if (old_queue_lead_ms != p->opts->queue_lead_ms)
@@ -356,57 +328,65 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
  
      bool composite_changed =
          old_composite_osd != p->opts->composite_osd ||
-@@ -1328,7 +1391,8 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+@@ -1328,8 +1378,9 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
      }
  
      // Not-ready before deadline means backpressure. queue-lead-ms and high
 -    // playback rates can fill renderer early. Wait until near deadline to
-+    // playback rates can fill renderer early, and with frame-queue=layer it can
-+    // fill up between the core's question and this. Wait until near deadline to
-     // match drain rate (#1484).
+-    // match drain rate (#1484).
++    // playback rates can fill renderer early, and it can fill up between
++    // the core's question and this. Wait until near deadline to match drain rate
++    // (#1484).
      int64_t start = mp_time_ns();
      // Paused equal-PTS replacement displays immediately; ignore old deadline.
-@@ -1443,6 +1507,13 @@ static void report_presentation_diagnostics(struct vo *vo)
- // Keep allocation lazy and bounded even with extreme frame rates or queue leads.
+     // Flush may briefly block readiness. Bound retries so shutdown never
+@@ -1440,19 +1491,14 @@ static void report_presentation_diagnostics(struct vo *vo)
+ // Presentation pool capacity follows the scheduled queue, with three buffers for
+ // renderer retention/upload and a separate paused replacement reserve. A fixed
+ // seven-buffer pool can exhaust before queued 120 fps samples are retired.
+-// Keep allocation lazy and bounded even with extreme frame rates or queue leads.
++// Keep allocation lazy and bounded even with extreme frame rates. The layer
++// decides how many frames it queues.
  enum { AVF_POOL_MAX_BUFFERS = 32 };
  
-+// With frame-queue=layer that queue is as long as the layer makes it.
-+static int avf_layer_pool_limit(int most_queued, bool presentation_host)
-+{
+-static int avf_presentation_pool_limit(int queue_lead_ms, int64_t frame_duration_ns,
+-                                      bool presentation_host)
++static int avf_presentation_pool_limit(int most_queued, bool presentation_host)
+ {
+-    int regular = 7;
+-    if (frame_duration_ns > 0) {
+-        int64_t lead = MP_TIME_MS_TO_NS(queue_lead_ms);
+-        int64_t queued = lead / frame_duration_ns + (lead % frame_duration_ns != 0);
+-        regular = MPMAX(regular, MPMIN(queued + 3, AVF_POOL_MAX_BUFFERS - 1));
+-    }
+-    return regular + (presentation_host ? 1 : 0);
 +    return MPCLAMP(most_queued + 3, 7, AVF_POOL_MAX_BUFFERS - 1) +
 +           (presentation_host ? 1 : 0);
-+}
-+
- static int avf_presentation_pool_limit(int queue_lead_ms, int64_t frame_duration_ns,
-                                       bool presentation_host)
- {
-@@ -1506,9 +1577,11 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
+ }
+ 
+ // AVFoundation can retain queued buffers after flush until a new image arrives.
+@@ -1506,8 +1552,7 @@ static CVReturn avf_pool_get_buffer_for_frame(struct vo *vo,
  {
      struct priv *p = vo->priv;
      bool allow_reserve = replaces_paused_picture(p);
 -    int limit = avf_presentation_pool_limit(p->opts->queue_lead_ms,
 -        p->pool_frame_duration_ns,
--        p->presentation_host || p->next_queued_before_pause);
-+    bool behind_queue = p->presentation_host || p->next_queued_before_pause;
-+    int limit = vo->frames_on_demand
-+        ? avf_layer_pool_limit(p->most_queued, behind_queue)
-+        : avf_presentation_pool_limit(p->opts->queue_lead_ms,
-+              p->pool_frame_duration_ns, behind_queue);
++    int limit = avf_presentation_pool_limit(p->most_queued,
+         p->presentation_host || p->next_queued_before_pause);
      CVReturn status = avf_pool_get_buffer_with_limit(pool, limit, out);
      if (status == kCVReturnWouldExceedAllocationThreshold && allow_reserve)
-         status = avf_pool_get_reserve_buffer(pool, reserve_pool, out);
-@@ -3606,7 +3679,9 @@ static int preinit(struct vo *vo)
+@@ -3606,7 +3651,9 @@ static int preinit(struct vo *vo)
      // delegate may read it on main queue.
      p->displayLayer.controlTimebase = p->timebase;
      p->osdLayer.controlTimebase = p->timebase;
 -    vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1);
-+    vo->frames_on_demand = p->opts->frame_queue == AVF_FRAME_QUEUE_LAYER;
++    vo->frames_on_demand = true;
 +    p->room_queue = dispatch_queue_create("mpv.vo_avfoundation.room", DISPATCH_QUEUE_SERIAL);
 +    vo_set_queue_params(vo, frames_ahead_ns(vo), 1);
      update_avfoundation_geometry(vo);
      vo->hwdec_devs = hwdec_devices_create();
      p->hwctx = (struct mp_hwdec_ctx){
-@@ -4272,7 +4347,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -4272,7 +4319,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      }
  #if TARGET_OS_TV
      if (@available(tvOS 17.4, *)) {
@@ -417,7 +397,7 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
              [p->feedback release];
              p->feedback = nil;
          } else {
-@@ -4374,6 +4451,13 @@ static void uninit(struct vo *vo)
+@@ -4374,6 +4423,13 @@ static void uninit(struct vo *vo)
  
      report_osd_perf(vo);
  
@@ -431,31 +411,28 @@ diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
      mp_image_unrefp(&p->next_image);
      p->reset_flush_pending = false;
      queued_clear(p);
-@@ -4562,6 +4646,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -4562,6 +4618,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
      {"osd-layer", OPT_INT64(osd_layer)},
      {"osd-display-width", OPT_INT(osd_display_width), M_RANGE(0, 16384)},
      {"osd-display-height", OPT_INT(osd_display_height), M_RANGE(0, 16384)},
-+    // Read when the output opens.
-+    {"frame-queue", OPT_CHOICE(frame_queue,
-+        {"lead", AVF_FRAME_QUEUE_LEAD},
-+        {"layer", AVF_FRAME_QUEUE_LAYER})},
-+    // For frame-queue=lead only.
++    // The most: the layer takes a frame when it has room.
      {"queue-lead-ms", OPT_INT(queue_lead_ms), M_RANGE(0, 1000)},
      {"presentation", OPT_CHOICE(presentation,
          {"media", AVF_PRESENTATION_MEDIA},
-@@ -4589,7 +4678,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
-         // 24 Hz, and about 20 ms go by on the way to the layer. On that one
-         // over HDMI AVAudioSession.outputLatency tells the latency, but whether
-         // it does on other displays, or with Bluetooth or AirPlay, isn't known.
--        // A layer fed for as long as it takes frames wouldn't need the number.
-+        // A layer that is fed for as long as it takes frames has them that early
-+        // without the number, whatever the display. The lead is still here to be
-+        // compared with that on an Apple TV, and one of the two goes then.
-+        .frame_queue = AVF_FRAME_QUEUE_LAYER,
-         .queue_lead_ms = 250,
+@@ -4584,7 +4641,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         .composite_osd = false,
+         .osd_max_height = 1080,
+         .pip_composite_osd = true,
+-        .queue_lead_ms = 128,
++        // The layer's own queue is shorter: up to 0.42 s at 24 fps on an Apple
++        // TV. This is for a few frames a second, of which it would take many
++        // seconds. time-pos doesn't look further ahead either
++        // (mp_playback_ahead_of_picture()).
++        .queue_lead_ms = 1000,
          .subtitle_luminance = 203,
          // tvOS has no PiP. Use host timebase to avoid accumulated drift
-@@ -4609,6 +4701,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         // against mpv's audio-slaved schedule (plezy#1776).
+@@ -4603,6 +4664,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
      .draw_frame = draw_frame,
      .flip_page = flip_page,
      .pause_now = pause_now,

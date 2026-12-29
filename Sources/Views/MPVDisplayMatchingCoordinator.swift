@@ -413,9 +413,9 @@ final class MPVDisplayMatchingCoordinator {
             videoOutput: input.videoOutput,
             dolbyVisionStatus: input.dolbyVisionStatus
         )
-        // Geometry can arrive before color metadata. An empty hint now could
-        // switch the display twice. Untagged video still matches after restart.
-        if !input.isPlaybackReady, candidate?.signal == .unknown {
+        // A hint with the wrong dynamic range switches the display twice.
+        // Untagged video still matches after restart.
+        if !input.isPlaybackReady, !MPVDisplayMatchingContent.knowsDynamicRange(of: input.media) {
             candidate = nil
         }
         let hasUnsupportedCadence = input.media.framesPerSecond != nil

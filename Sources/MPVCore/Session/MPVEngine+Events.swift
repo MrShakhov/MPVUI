@@ -13,6 +13,8 @@ package extension MPVSession {
         case media
     }
 
+    static let decodersOpenedHook = "on_decoders_opened"
+
     static let observedProperties = [
         "pause",
         "core-idle",
@@ -183,6 +185,17 @@ package extension MPVSession {
             }
 
             let hook = data.assumingMemoryBound(to: mpv_event_hook.self).pointee
+
+            if String(cString: hook.name) == Self.decodersOpenedHook {
+                let isActive = isRequestedPlaylistEntryActive
+                // The core decodes once it continues and answers no reads until the first frames are out.
+                // Display matching needs what the file declares before that.
+                if isActive, videoOutput == .sampleBuffer {
+                    refreshMediaInformation()
+                }
+                continuePreload(hook.id, on: handle, startingPlayback: isActive)
+                return
+            }
 
             if isRequestedPlaylistEntryActive, getFlag("playback-abort") != true {
                 pendingPreloadHookID = hook.id

@@ -11,6 +11,8 @@
 #define MPMIN(a, b) ((a) < (b) ? (a) : (b))
 #define MPCLAMP(x, low, high) MPMIN(MPMAX(x, low), high)
 #define CONTROL_TRUE 1
+#define CONTROL_FALSE 0
+#define CONTROL_UNKNOWN -1
 #define MP_VERBOSE(ao, ...) ((void)snprintf(NULL, 0, __VA_ARGS__))
 #define MP_WARN(...) ((void)0)
 #define MP_ERR(...) ((void)0)
@@ -42,11 +44,22 @@ typedef enum { RouteDefault, RouteSharedAudio, RouteIndependent, RouteSharedVide
 @property int starts, scheduledStarts;
 @property int64_t pauseLatency;
 @property CMTime anchor;
+// Without a host time it starts once the output runs, see output_runs().
+@property(readonly) CMTimebaseRef timebase;
 - (void)setRate:(float)rate time:(CMTime)time;
 - (void)setRate:(float)rate time:(CMTime)time atHostTime:(CMTime)host;
 - (CMTime)currentTime;
 @end
 @implementation TestPCMSynchronizer
+- (instancetype)init {
+    if ((self = [super init]))
+        assert(CMTimebaseCreateWithSourceClock(NULL, CMClockGetHostTimeClock(), &_timebase) == noErr);
+    return self;
+}
+- (void)dealloc {
+    CFRelease(_timebase);
+    [super dealloc];
+}
 - (CMTime)currentTime {
     assert(dispatch_get_specific(&avfoundation_queue_key));
     return self.observedTime;
@@ -55,6 +68,7 @@ typedef enum { RouteDefault, RouteSharedAudio, RouteIndependent, RouteSharedVide
     assert((rate == 0 || rate == 1) && CMTIME_IS_NUMERIC(time));
     self.anchor = time;
     self.rate = rate;
+    CMTimebaseSetRate(_timebase, 0);
 }
 - (void)setRate:(float)rate time:(CMTime)time atHostTime:(CMTime)host {
     assert(CMTIME_IS_NUMERIC(host));
@@ -214,6 +228,7 @@ struct priv {
     int64_t pcm_unconfirmed_position;
     double opt_max_lookahead;
     bool pcm_holds, pcm_priming;
+    int64_t pcm_begun_ns;
     int64_t pcm_paused_position;
     struct avf_scheduled_start start;
     uint64_t start_generation;
@@ -235,8 +250,11 @@ struct ao {
     int64_t video_sample_ns;
     double clock_rate;
     int64_t scheduled_start_ns, paused_at_ns;
-    int primed;
+    int primed, wakeups;
+    void (*wakeup_cb)(void *ctx);
+    void *wakeup_ctx;
 };
+static void count_wakeup(void *ctx) { ((struct ao *)ctx)->wakeups++; }
 static int ao_read_data(struct ao *ao, void **data, int count, int64_t deadline, bool *eof, bool pad, bool blocking) {
     assert(!pad && blocking && count > 0);
     int actual = MPMIN(count, ao->available);
@@ -281,6 +299,7 @@ static void ao_add_events(struct ao *ao, int events) {
 static void ao_request_pcm_recovery(struct ao *ao) { ao->reloads++; }
 static void ao_prime_done(struct ao *ao, bool at_host_time) { ao->primed += at_host_time; }
 static CMTime host_time_for_mp_time(int64_t t) { return CMTimeMake(t, 1000000000); }
+static int64_t mp_time_ns_from_raw_time(int64_t t) { return t; }
 // Records a start. The production one also arms the check of it.
 static void begin_scheduled_start(struct ao *ao, int64_t at, int64_t media, const char *kind) {
     (void)kind;
@@ -304,7 +323,13 @@ static void begin_scheduled_start(struct ao *ao, int64_t at, int64_t media, cons
 static void setup(struct ao *ao, struct priv *p, double lookahead, double latency, int samplerate) {
     now = MP_TIME_MS_TO_NS(10000);
     *p = (struct priv){.opt_max_lookahead = lookahead, .pcm_buffered_start = !TEST_MOBILE};
-    *ao = (struct ao){.priv = p, .samplerate = samplerate, .sstride = 8, .def_buffer = 0.2, .available = INT_MAX};
+    *ao = (struct ao){.priv = p,
+                      .samplerate = samplerate,
+                      .sstride = 8,
+                      .def_buffer = 0.2,
+                      .available = INT_MAX,
+                      .wakeup_cb = count_wakeup,
+                      .wakeup_ctx = ao};
     TestAudioSession.sharedInstance.outputLatency = latency;
     p->queue = dispatch_queue_create("pcm-regression", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_set_specific(p->queue, &avfoundation_queue_key, p, NULL);
@@ -1347,6 +1372,114 @@ static void test_prime_ends(void) {
     teardown(&a);
 }
 
+static int begin(struct ao *ao, int64_t *at) {
+    __block int result = 0;
+    dispatch_sync(ao->priv->queue, ^{
+      result = pcm_begin_start(ao, at);
+    });
+    return result;
+}
+
+// The system has started the output, and plays the clock's anchor at the host time `at`.
+static void output_runs(struct priv *p, int64_t at) {
+    CMTimebaseRef timebase = p->synchronizer.timebase;
+    assert(CMTimebaseSetRateAndAnchorTime(timebase, 1, p->synchronizer.anchor, CMTimeMake(at, 1000000000)) == noErr);
+}
+
+static bool about(int64_t a, int64_t b) { return llabs(a - b) < 1000; }
+
+static void test_start_by_itself(void) {
+    const int64_t lag = MP_TIME_MS_TO_NS(40);
+    for (int end = 0; end < 5; end++) {
+        __block struct ao a;
+        struct priv p;
+        setup(&a, &p, 2, 2, 48000);
+        p.synchronizer.observedTime = CMTimeMake(30, 1);
+        p.renderer.readyForMoreMediaData = YES;
+        p.renderer.sufficient = 24000;
+        int64_t at = lag;
+        assert(begin(&a, &at) == CONTROL_UNKNOWN); // nothing queued yet
+        assert(prime(&a) == CONTROL_TRUE);
+        if (TEST_TV || p.pcm_history) {
+            pump(&a);
+            assert(begin(&a, &at) == CONTROL_UNKNOWN && !p.synchronizer.rate);
+            teardown(&a);
+            continue;
+        }
+        assert(begin(&a, &at) == CONTROL_FALSE && !p.synchronizer.rate);
+        pump(&a);
+        int64_t queued = p.end_time_av;
+
+        // Told once, from as much before the first sample as playback starts.
+        for (int i = 0; i < 2; i++) {
+            at = lag;
+            assert(begin(&a, &at) == CONTROL_FALSE);
+        }
+        assert(p.synchronizer.starts == 1 && !p.synchronizer.scheduledStarts && p.feed_enabled);
+        assert(CMTimeGetNanoseconds(p.synchronizer.anchor) == MP_TIME_MS_TO_NS(30000) - lag);
+
+        if (end == 3) {
+            // It is watched meanwhile, and a clock that never runs isn't waited for.
+            p.synchronizer.observedTime = p.synchronizer.anchor;
+            for (int i = 0; i < 2000 && !a.reloads; i++) {
+                now += PCM_HEARTBEAT_NS;
+                dispatch_sync(p.queue, ^{
+                  pcm_check_renderer(&a);
+                });
+            }
+            assert(a.reloads == 1 && !a.wakeups);
+            teardown(&a);
+            continue;
+        }
+
+        int64_t start = CMTimeGetNanoseconds(CMClockGetTime(CMClockGetHostTimeClock())) + MP_TIME_MS_TO_NS(10);
+        output_runs(&p, start);
+        // The system's word may be lost, so the renderer's check looks too.
+        fire_timer(&a, MP_TIME_MS_TO_NS(20), p.synchronizer.anchor);
+        assert(a.wakeups == 1);
+        at = lag;
+        assert(begin(&a, &at) == CONTROL_TRUE && about(at, start + lag));
+
+        if (end == 0) {
+            // The unpause gives that time, and the output runs on.
+            now = at - MP_TIME_MS_TO_NS(30);
+            a.scheduled_start_ns = at;
+            pcm_start(&a);
+            assert(p.synchronizer.starts == 1 && !p.synchronizer.scheduledStarts && !p.pcm_holds);
+            assert(p.start.at_ns == at && p.start.media_ns == MP_TIME_MS_TO_NS(30000));
+        } else if (end == 1) {
+            // Another time was given meanwhile.
+            now = at;
+            a.scheduled_start_ns = at + MP_TIME_MS_TO_NS(400);
+            pcm_start(&a);
+            assert(p.synchronizer.scheduledStarts == 1 && p.start.at_ns == a.scheduled_start_ns);
+        } else if (end == 4) {
+            // The core comes late: the sound is heard, and its position was read meanwhile.
+            now = at;
+            fire_timer(&a, MP_TIME_MS_TO_NS(50), CMTimeMake(30050, 1000));
+            now += MP_TIME_MS_TO_NS(30);
+            p.synchronizer.observedTime = CMTimeMake(30080, 1000);
+            p.renderer.readyForMoreMediaData = NO;
+            a.scheduled_start_ns = at;
+            pcm_start(&a);
+            assert(p.synchronizer.starts == 1 && !p.synchronizer.scheduledStarts && !p.start.at_ns);
+            assert(a.renderer_delay_ns == p.end_time_av - MP_TIME_MS_TO_NS(30080) && a.video_sample_ns == now);
+        } else {
+            // Taken back: the samples stay, and the next start does the same.
+            dispatch_sync(p.queue, ^{
+              pcm_cancel_start(&a);
+            });
+            assert(!p.synchronizer.rate && !p.feed_enabled && p.pcm_holds);
+            assert(CMTimeGetNanoseconds(p.synchronizer.anchor) == MP_TIME_MS_TO_NS(30000));
+            assert(!p.renderer.flushes && p.end_time_av >= queued);
+            at = 0;
+            assert(begin(&a, &at) == CONTROL_FALSE && p.synchronizer.starts == 2);
+        }
+        teardown(&a);
+        assert(!p.pcm_begun_ns);
+    }
+}
+
 static void test_prime_with_display_latency(void) {
     __block struct ao a;
     struct priv p;
@@ -1503,6 +1636,7 @@ int main(void) {
         test_scheduled_start,
         test_prime,
         test_prime_ends,
+        test_start_by_itself,
         test_prime_with_display_latency,
         test_unpause_while_priming,
         test_repeated_pauses,

@@ -187,6 +187,7 @@ package extension MPVSession {
 
             try check(mpv_initialize(newHandle), context: "Initialize mpv")
             try check(mpv_hook_add(newHandle, 0, "on_preloaded", 0), context: "Observe available tracks")
+            try check(mpv_hook_add(newHandle, 0, Self.decodersOpenedHook, 0), context: "Observe opened decoders")
             try observeProperties()
         } catch {
             mpv_destroy(newHandle)

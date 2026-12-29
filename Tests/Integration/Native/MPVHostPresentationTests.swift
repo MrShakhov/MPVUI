@@ -65,7 +65,6 @@ struct MPVHostPresentationTests {
             "sid": "2",
             "sub-visibility": isStart ? "no" : "yes",
             "start": "\(edge - 0.6)",
-            "avfoundation-frame-queue": "lead",
             "avfoundation-queue-lead-ms": "500",
         ])
         defer { session.close() }
@@ -613,7 +612,6 @@ struct MPVHostPresentationTests {
         defer { screen.close() }
         let session = try screen.session(options: [
             "aid": "1",
-            "avfoundation-frame-queue": "lead",
             "avfoundation-queue-lead-ms": "500",
         ])
         defer { session.close() }
