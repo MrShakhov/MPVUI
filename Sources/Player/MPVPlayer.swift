@@ -91,6 +91,10 @@ public final class MPVPlayer {
     public private(set) var isTextSubtitleInterceptionEnabled = false
     @ObservationIgnored
     private(set) var engine: MPVSession?
+    #if canImport(UIKit)
+    @ObservationIgnored
+    private var backgroundObserver: MPVBackgroundObserver?
+    #endif
     private var hasPlaybackFrame = false
     @ObservationIgnored
     private var tracksByType: [MPVTrackType: [MPVMediaTrack]] = [:]
@@ -225,6 +229,12 @@ public final class MPVPlayer {
         engine = MPVSession(configuration: configuration) { [weak self] emission in
             self?.apply(emission)
         }
+
+        #if canImport(UIKit)
+        backgroundObserver = MPVBackgroundObserver { [weak self] isInBackground in
+            self?.engine?.setInBackground(isInBackground)
+        }
+        #endif
     }
 
     /// Creates a player and loads the URL. Video waits for an attached view.

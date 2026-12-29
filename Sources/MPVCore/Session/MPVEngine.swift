@@ -141,6 +141,10 @@ public final class MPVSession: @unchecked Sendable {
     package var colorUpdateLayerAddress: Int64?
     package var colorUpdateHasNativeFence = false
     package var videoToolboxSessionUsesHardware: Bool?
+    package var isInBackground = false
+    package var canDecodeInHardware = false
+    /// Set from a return to the app until the file is known to be in hardware: where the picture was read up to.
+    package var hardwareReturn: Double?
     var pendingContainerSnapshot = false
 
     var pendingAudioSnapshot = false

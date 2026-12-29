@@ -90,6 +90,32 @@ struct MPVDemuxCacheTests {
         #expect(prior == [first, second])
     }
 
+    @Test
+    func `the picture's read position comes from its own stream`() {
+        func withStream(_ type: String, _ position: Double?, _ read: (mpv_node) -> Void) {
+            type.withCString { name in
+                var node = mpv_node()
+                node.format = MPV_FORMAT_STRING
+                node.u.string = UnsafeMutablePointer(mutating: name)
+                withList([node, double(position ?? 0)], keys: ["type", position == nil ? nil : "reader-pts"], read)
+            }
+        }
+        func expect(_ expected: Double?, video: Double?) {
+            withStream("audio", 1) { audio in
+                withStream("video", video) { video in
+                    withList([audio, video]) { streams in
+                        withList([streams], keys: ["ts-per-stream"]) { node in
+                            #expect(MPVDemuxCache.videoReadPosition(in: node) == expected)
+                        }
+                    }
+                }
+            }
+        }
+        expect(2.5, video: 2.5)
+        expect(nil, video: nil)
+        withCache([(1, 2)]) { #expect(MPVDemuxCache.videoReadPosition(in: $0) == nil) }
+    }
+
     private func double(_ value: Double) -> mpv_node {
         var node = mpv_node()
         node.format = MPV_FORMAT_DOUBLE

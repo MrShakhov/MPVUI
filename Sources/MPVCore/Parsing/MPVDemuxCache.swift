@@ -26,6 +26,13 @@ package struct MPVDemuxCache {
     package static func contains(_ target: Duration, in node: mpv_node) -> Bool {
         node.rangeNodes.contains { $0.seekableRange?.contains(target) == true }
     }
+
+    package static func videoReadPosition(in node: mpv_node) -> Double? {
+        let video = node.field("ts-per-stream")?.borrowedArray?.first { stream in
+            stream.field("type")?.borrowedString.map { String(cString: $0) } == "video"
+        }
+        return video?.field("reader-pts")?.scalar.doubleValue
+    }
 }
 
 private extension mpv_node {

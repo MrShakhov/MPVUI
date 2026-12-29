@@ -1,0 +1,77 @@
+Subject: [PATCH] command: seek with a change of the hardware decoder
+
+A change of hwdec makes a new decoder and queues an exact seek, so that decoding
+starts from a keyframe. The seek ran at the end of the next playloop iteration.
+During playback the new decoder had got packets before that. It has none of their
+references, VideoToolbox failed three times, and the file fell back to software
+before the seek.
+
+The seek goes to the picture on screen. It went to the last frame handed to the VO,
+which can be some frames ahead: a paused file jumped forward by them.
+
+diff --git a/player/command.c b/player/command.c
+--- a/player/command.c
++++ b/player/command.c
+@@ -8279,9 +8279,14 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+             // filter chain might not change (which normally triggers this), but
+             // hwdec will.
+             mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
+-            double last_pts = mpctx->video_pts;
+-            if (last_pts != MP_NOPTS_VALUE)
++            // Not video_pts: the VO can hold frames that a pause left unshown.
++            double last_pts = get_shown_frame_pts(mpctx, get_picture_time(mpctx));
++            if (last_pts != MP_NOPTS_VALUE) {
+                 queue_seek(mpctx, MPSEEK_ABSOLUTE, last_pts, MPSEEK_EXACT, 0);
++                // Now: the new decoder must not get the packets in between. A
++                // hardware decoder fails on them and falls back for good.
++                execute_queued_seek(mpctx);
++            }
+         }
+     }
+ 
+diff --git a/player/core.h b/player/core.h
+--- a/player/core.h
++++ b/player/core.h
+@@ -646,6 +646,7 @@ double get_relative_time(struct MPContext *mpctx);
+ void reset_playback_state(struct MPContext *mpctx);
+ void set_pause_state(struct MPContext *mpctx, bool user_pause);
+ double get_picture_time(struct MPContext *mpctx);
++double get_shown_frame_pts(struct MPContext *mpctx, double current_time);
+ void update_internal_pause_state(struct MPContext *mpctx);
+ void update_core_idle_state(struct MPContext *mpctx);
+ void add_step_frame(struct MPContext *mpctx, int dir, bool use_seek);
+diff --git a/player/playloop.c b/player/playloop.c
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -459,18 +459,23 @@ void reset_playback_state(struct MPContext *mpctx)
+     update_core_idle_state(mpctx);
+ }
+ 
+-static double calculate_framestep_pts(MPContext *mpctx, double current_time,
+-                                      int step_frames)
++// The start of the frame that is on screen at this time. A pause can stop the
++// clock inside it, with later ones waiting.
++double get_shown_frame_pts(struct MPContext *mpctx, double current_time)
+ {
+-    // Steps count from the start of the frame on screen. A pause can stop the
+-    // clock inside it, with later ones waiting.
+     for (int n = 0; n < mpctx->num_past_frames; n++) {
+         double pts = mpctx->past_frames[n].pts * mpctx->play_dir;
+-        if ((current_time - pts) * mpctx->play_dir > -1e-6) {
+-            current_time = pts;
+-            break;
+-        }
++        if ((current_time - pts) * mpctx->play_dir > -1e-6)
++            return pts;
+     }
++    return current_time;
++}
++
++static double calculate_framestep_pts(MPContext *mpctx, double current_time,
++                                      int step_frames)
++{
++    // Steps count from the start of the frame on screen.
++    current_time = get_shown_frame_pts(mpctx, current_time);
+     // The frame before this time gets shown (hrseek_backstep).
+     if (step_frames == -1)
+         return current_time;

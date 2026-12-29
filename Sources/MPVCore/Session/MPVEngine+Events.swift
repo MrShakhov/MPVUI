@@ -392,6 +392,7 @@ package extension MPVSession {
                     completePendingSeek(at: lastPosition)
                 }
             }
+            returnToHardwareIfReady()
 
         case MPV_EVENT_VIDEO_RECONFIG, MPV_EVENT_AUDIO_RECONFIG:
             guard isRequestedPlaylistEntryActive else {
@@ -519,6 +520,8 @@ package extension MPVSession {
         seeks.retireNative()
         seekUptime = nil
         videoToolboxSessionUsesHardware = nil
+        canDecodeInHardware = isInBackground
+        hardwareReturn = nil
         lastContainerFramesPerSecond = nil
         lastEstimatedFramesPerSecond = nil
         seekOffsetAfterStartup = nil
@@ -600,6 +603,7 @@ package extension MPVSession {
         case "pause":
             refreshPauseState()
             refreshState()
+            returnToHardwareIfReady()
 
         case "core-idle", "idle-active":
             isIdle = (getFlag("idle-active") ?? getFlag("core-idle")) ?? isIdle
@@ -639,6 +643,7 @@ package extension MPVSession {
             }
 
             publishTiming()
+            returnToHardwareIfReady(pictureMoved: true)
 
         case "seekable":
             lastSeekable = copiedNode?.boolValue ?? getFlag(name) ?? lastSeekable
@@ -684,6 +689,7 @@ package extension MPVSession {
                 videoToolboxSessionUsesHardware = nil
             }
 
+            canDecodeInHardware = canDecodeInHardware || selectedDecoder.map { $0 != "no" } == true
             refreshDecoderDiagnostics(hardwareDecoder: selectedDecoder)
             refreshPropertySnapshot(.tracks)
 
