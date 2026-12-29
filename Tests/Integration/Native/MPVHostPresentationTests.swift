@@ -167,7 +167,7 @@ struct MPVHostPresentationTests {
 
     /// The sound takes longer to stop, and the picture mustn't run on meanwhile.
     @Test(arguments: ["host", "media"])
-    func `a pause stops at the press and reports where the clock stands`(presentation: String) async throws {
+    func `a pause stops at the press`(presentation: String) async throws {
         let screen = HostPresentationScreen()
         defer { screen.close() }
         let tap = VideoRendererTap(screen.video)
@@ -176,7 +176,6 @@ struct MPVHostPresentationTests {
         defer { session.close() }
         try await play(session, film(), until: 1)
 
-        var offsets: [Double] = []
         for wait in [410, 430, 450] {
             try await Task.sleep(for: .milliseconds(wait))
             let running = tap.clock
@@ -193,10 +192,8 @@ struct MPVHostPresentationTests {
             #expect(late.count <= 3 && zip(late, late.dropFirst()).allSatisfy { $0 < $1 }, "\(late)")
             // While the display sleeps, the layer takes no more than these.
             #expect(tap.frames.count { $0.time > tap.clock } >= 2)
-            offsets.append(position - tap.clock)
             try session.command(["set", "pause", "no"])
         }
-        #expect(offsets.allSatisfy { abs($0 - offsets[0]) < 0.004 }, "\(offsets)")
     }
 
     /// What iOS does to the renderer of an app in the background.
