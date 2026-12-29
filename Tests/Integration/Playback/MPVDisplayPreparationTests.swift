@@ -318,8 +318,8 @@ struct MPVDisplayPreparationTests {
         })
     }
 
-    /// Decoding goes on only once the hook is answered. A busy main thread queues the preparation behind the hint.
-    @Test(arguments: ["paused", "automatic"], [false, true])
+    /// Decoding goes on only once the hook is answered. A group prepares the display only when its player is ready.
+    @Test(arguments: ["paused", "group", "automatic"], [false, true])
     func `decoding waits for the display request`(start: String, mainThreadIsBusy: Bool) async throws {
         let fixture = PlaybackFixture(configuration: .init(
             additionalOptions: ["ao": "null"],
@@ -342,13 +342,16 @@ struct MPVDisplayPreparationTests {
             }
         }
 
-        let url = try TestPaths.testMedia("color-hdr10.mkv")
+        // A player's own load matches a display on tvOS only.
+        try engine.load(
+            TestPaths.testMedia("color-hdr10.mkv"),
+            playAutomatically: start == "automatic",
+            startTime: nil,
+            generation: player.generation,
+            waitForDisplayMatching: true
+        )
         if start == "paused" {
-            player.load(url, playAutomatically: false)
             Task { await player.prepareDisplayMatching() }
-        } else {
-            // The player waits like this on tvOS only.
-            engine.load(url, playAutomatically: true, startTime: nil, generation: player.generation, waitForDisplayMatching: true)
         }
         if mainThreadIsBusy {
             // Lets the task above start its preparation first, as an application's would.
@@ -356,8 +359,65 @@ struct MPVDisplayPreparationTests {
             usleep(300_000)
         }
         try await eventually("frame ready") { player.hasVideoFrame && answers.withLock { $0.count } == 2 }
+        if start == "group" {
+            try await eventually("ready") { player.isPlaybackReady }
+            await player.prepareDisplayMatching()
+        }
 
         #expect(answers.withLock { $0 } == [0, 1])
+        #expect(target.requests.count == 1)
+    }
+
+    /// Without its view a file plays its sound on. One that has none must open again when the view is back.
+    @Test(arguments: ["selects its tracks", "waits for the display request"])
+    func `a file without sound keeps its picture when its view leaves while it`(moment: String) async throws {
+        let fixture = PlaybackFixture(configuration: .init(
+            additionalOptions: ["ao": "null"],
+            automaticallyPlays: false,
+            videoOutput: .sampleBuffer
+        ))
+        defer { fixture.close() }
+        let player = fixture.player
+        let engine = try #require(player.engine)
+        let answers = Mutex(0)
+        if moment == "selects its tracks" {
+            engine.queue.sync {
+                engine.native.continueHook = { handle, id in
+                    answers.withLock { $0 += 1 }
+                    // The view leaves meanwhile. The session hears of it right after its answer.
+                    usleep(50000)
+                    return mpv_hook_continue(handle, id)
+                }
+            }
+        }
+
+        try engine.load(
+            TestPaths.testMedia("color-hdr10.mkv"),
+            playAutomatically: false,
+            startTime: nil,
+            generation: player.generation,
+            waitForDisplayMatching: true
+        )
+        // The main thread stays busy, so the hook of the opened decoders waits for its answer.
+        let deadline = ContinuousClock.now + .seconds(5)
+        var isReached = false
+        while ContinuousClock.now < deadline, !isReached {
+            usleep(200)
+            isReached = moment == "selects its tracks"
+                ? answers.withLock { $0 } == 1
+                : engine.queue.sync { engine.pendingDecodersHookID != nil }
+        }
+        #expect(isReached)
+        fixture.surface.removeFromSuperview()
+        try await Task.sleep(for: .milliseconds(200))
+        #if os(macOS)
+        fixture.window.contentView = fixture.surface
+        #else
+        fixture.window.addSubview(fixture.surface)
+        #endif
+        fixture.surface.activateRenderingSurface()
+
+        try await eventually("the picture is back") { player.hasVideoFrame && player.state == .paused }
     }
 
     /// A video output outlives its item, and with it the last frame's rotation and size.

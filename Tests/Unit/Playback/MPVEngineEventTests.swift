@@ -32,17 +32,13 @@ struct MPVEngineEventTests {
     }
 
     /// mpv waits for the answer without a limit.
-    @Test(arguments: ["playing", "replaced", "stopped", "metal", "paused", "held", "replaced later", "no presentation"])
+    @Test(arguments: ["no display", "replaced", "stopped", "metal", "held", "replaced later", "no presentation"])
     func `every hook of opened decoders is answered`(_ item: String) async throws {
-        let configuration = MPVPlayerConfiguration(
-            automaticallyPlays: item != "paused",
-            videoOutput: item == "metal" ? .metal : .sampleBuffer
-        )
-        let engine = MPVSession(configuration: configuration) { _ in }
+        let engine = MPVSession(configuration: .init(videoOutput: item == "metal" ? .metal : .sampleBuffer)) { _ in }
         let handle = try #require(mpv_create())
         defer { mpv_destroy(handle) }
         let answers = Mutex<[UInt64]>([])
-        let waitsForDisplay = ["paused", "held", "replaced later"].contains(item)
+        let waitsForDisplay = ["held", "replaced later", "no presentation"].contains(item)
         let snapshots = ["replaced", "stopped", "metal"].contains(item) ? 0 : 1
         engine.queue.sync {
             engine.handle = handle
@@ -50,7 +46,7 @@ struct MPVEngineEventTests {
                 engine.updateDelivery = .observersOnly
             }
             engine.playbackRequestIsActive = item != "stopped"
-            engine.isWaitingForDisplayPreparation = !["playing", "paused"].contains(item)
+            engine.matchesDisplay = item != "no display"
             engine.requestedPlaylistEntryID = 2
             engine.activePlaylistEntryID = item == "replaced" ? 1 : 2
             engine.native.continueHook = { _, id in

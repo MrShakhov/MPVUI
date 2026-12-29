@@ -64,6 +64,7 @@ public final class MPVSession: @unchecked Sendable {
     package var shouldAutoPlay: Bool
     package var isDisplaySwitchInProgress = false
     package var isWaitingForDisplayPreparation = false
+    package var matchesDisplay = false
     package var securityScopedURL: URL?
     package var externalTracks: [ExternalTrack] = []
     package var externalTrackRequests: [ExternalTrackRequest] = []

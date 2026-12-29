@@ -92,7 +92,7 @@ struct MPVDisplayMatchingLifecycleTests {
             maxContentLightLevel: 1000,
             maxFrameAverageLightLevel: 400
         )
-        update(coordinator, endpoint: endpoint, state: .paused, signal: declared, ready: false, codec: codec)
+        update(coordinator, endpoint: endpoint, state: .loading, signal: declared, ready: false, codec: codec)
 
         #expect(endpoint.requests.count == 1)
         #expect(coordinator.content?.signal.transferFunction == transfer)
@@ -101,10 +101,10 @@ struct MPVDisplayMatchingLifecycleTests {
         update(coordinator, endpoint: endpoint, signal: declared, codec: codec, decoded: decoded)
 
         #expect(endpoint.requests.count == 1, "The decoded signal and a seek keep the mode.")
-        update(coordinator, endpoint: endpoint, state: .paused, generation: 2, signal: declared, ready: false, codec: "vp9")
+        update(coordinator, endpoint: endpoint, state: .loading, generation: 2, signal: declared, ready: false, codec: "vp9")
 
         #expect(endpoint.requests.count == 1, "The next item in the same range and rate keeps the mode.")
-        update(coordinator, endpoint: endpoint, fps: 25, state: .paused, generation: 3, signal: declared, ready: false)
+        update(coordinator, endpoint: endpoint, fps: 25, state: .loading, generation: 3, signal: declared, ready: false)
 
         #expect(endpoint.requests.count == 2)
         #expect(coordinator.content?.refreshRate == 25)

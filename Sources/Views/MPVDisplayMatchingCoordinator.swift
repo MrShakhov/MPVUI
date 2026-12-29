@@ -29,7 +29,8 @@ struct MPVDisplayMatchingState {
         modeSwitchInProgress: Bool,
         hasUnsupportedCadence: Bool = false,
         hasNoVideo: Bool = false,
-        isPreparing: Bool = false
+        isPreparing: Bool = false,
+        isDeclared: Bool = false
     ) -> Action {
         // The criteria never change during a reported mode switch, not even to
         // release them. See `MPVDisplayMatchingCoordinator.release(_:matchingState:)`.
@@ -49,7 +50,7 @@ struct MPVDisplayMatchingState {
 
         // The display can be blank for seconds. Do not momentarily restore
         // the UI mode for seeks or next-item loading.
-        guard isPreparing || playbackState != .loading,
+        guard isPreparing || isDeclared || playbackState != .loading,
               playbackState != .seeking,
               isPreparing || playbackState != .buffering
         else {
@@ -437,7 +438,9 @@ final class MPVDisplayMatchingCoordinator {
             modeSwitchInProgress: isDisplayModeSwitchInProgress,
             hasUnsupportedCadence: hasUnsupportedCadence,
             hasNoVideo: hasNoVideo,
-            isPreparing: preparation != nil
+            isPreparing: preparation != nil,
+            // Before the first frame a candidate is what the file declares.
+            isDeclared: candidate != nil && !input.isPlaybackReady
         )
 
         switch action {

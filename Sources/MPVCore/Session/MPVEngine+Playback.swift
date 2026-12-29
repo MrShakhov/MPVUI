@@ -69,6 +69,11 @@ package extension MPVSession {
         }
     }
 
+    static func hasOnlyVideo(tracks: MPVNodeValue?) -> Bool {
+        let types = (tracks?.arrayValue ?? []).compactMap { $0.mapValue?["type"]?.stringValue }
+        return types.contains("video") && !types.contains("audio")
+    }
+
     static func preciseSeekDemuxerOffset(for format: String?, startingAt start: Duration = .zero) -> Double {
         // HLS can contain transport-stream segments, even without a .ts URL.
         let formats = (format ?? "").lowercased().split(separator: ",")
@@ -173,6 +178,7 @@ package extension MPVSession {
 
             self.needsSourceLoad = true
             self.shouldAutoPlay = playAutomatically ?? self.configuration.automaticallyPlays
+            self.matchesDisplay = waitForDisplayMatching
             self.isWaitingForDisplayPreparation = waitForDisplayMatching && self.shouldAutoPlay
             self.isPaused = !self.shouldAutoPlay
             self.didReachEnd = false
@@ -580,15 +586,12 @@ package extension MPVSession {
         pendingDecodersHookID = hook
         publish(.displayHintAvailable)
         DispatchQueue.main.async { [weak self] in
-            // An automatic preparation starts in a task that a busy main thread may have queued just now.
-            Task { @MainActor in
-                self?.queue.async {
-                    // A client created since then has other hooks.
-                    guard let self, let handle = self.handle, self.pendingDecodersHookID == hook else { return }
+            self?.queue.async {
+                // A client created since then has other hooks.
+                guard let self, let handle = self.handle, self.pendingDecodersHookID == hook else { return }
 
-                    self.pendingDecodersHookID = nil
-                    self.continuePreload(hook, on: handle, startingPlayback: self.isRequestedPlaylistEntryActive)
-                }
+                self.pendingDecodersHookID = nil
+                self.continuePreload(hook, on: handle, startingPlayback: self.isRequestedPlaylistEntryActive)
             }
         }
     }

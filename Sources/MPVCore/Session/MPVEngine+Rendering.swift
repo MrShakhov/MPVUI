@@ -433,7 +433,8 @@ package extension MPVSession {
             outputHeadroom = 1
         }
 
-        if isFileLoaded, getInt64("current-tracks/audio/id") == nil {
+        // Without video, a file that has no sound ends. While it opens, only its track list tells.
+        if isFileLoaded ? getInt64("current-tracks/audio/id") == nil : Self.hasOnlyVideo(tracks: getNode("track-list")) {
             // Preserve the position until a view attaches.
             destroyHandle(preservePlayback: true)
 
