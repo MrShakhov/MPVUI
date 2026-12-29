@@ -112,6 +112,7 @@ def main():
             "static int64_t pcm_remaining(",
             "static int64_t pcm_start_wait(",
             "static void pcm_publish_clock(",
+            "static void pcm_check_begun(",
             "static void pcm_check_renderer(",
             "static bool pcm_init_feeding(",
             "static void pcm_uninit_feeding(",
@@ -126,6 +127,8 @@ def main():
             "static void pcm_start(",
             "static int pcm_prime(",
             "static void pcm_stop(struct ao *ao)\n{",
+            "static int pcm_begin_start(",
+            "static void pcm_cancel_start(",
             "static void pcm_restore_paused_tail(",
             "static void pcm_set_pause(",
         ]

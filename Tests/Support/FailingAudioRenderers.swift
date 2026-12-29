@@ -11,6 +11,7 @@ final class FailingAudioRenderers: @unchecked Sendable {
 
     private let lock = NSLock()
     private var remaining = 0
+    private var latest: AVSampleBufferAudioRenderer?
     // Kept alive, so that no new renderer gets a failed one's address.
     private var failed: [AVSampleBufferAudioRenderer] = []
     private var restore: [() -> Void] = []
@@ -27,6 +28,7 @@ final class FailingAudioRenderers: @unchecked Sendable {
                     renderer.willChangeValue(forKey: "status")
                     renderer.didChangeValue(forKey: "status")
                 } else if !hasFailed(renderer) {
+                    lock.withLock { latest = renderer }
                     enqueue(renderer, Selector(("enqueueSampleBuffer:")), samples)
                 }
             }
@@ -43,6 +45,11 @@ final class FailingAudioRenderers: @unchecked Sendable {
 
     func failNext(_ count: Int) {
         lock.withLock { remaining = count }
+    }
+
+    /// The one that got samples last fails now.
+    func failLatest() {
+        lock.withLock { latest.map { failed.append($0) } }
     }
 
     func remove() {

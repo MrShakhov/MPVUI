@@ -51,6 +51,7 @@
 | [0068-join-audio-at-the-picture](Patches/mpv/0068-join-audio-at-the-picture.patch)                                                       | Apple          | Start an audio track that joins a running picture where the picture is, so that the picture doesn't stand.                                                                                                                    |
 | [0069-count-the-gap-before-late-audio](Patches/mpv/0069-count-the-gap-before-late-audio.patch)                                           | Apple          | Count the gap before audio that begins after the picture at a start, so that the picture keeps its times, also after a pause in it.                                                                                           |
 | [0070-avfoundation-pcm-position-between-readings](Patches/mpv/0070-avfoundation-pcm-position-between-readings.patch)                     | Apple          | Position between two readings of the PCM clock, and before a start at a host time                                                                                                                                             |
+| [0071-avfoundation-start-an-emptied-output-by-itself](Patches/mpv/0071-avfoundation-start-an-emptied-output-by-itself.patch)             | Apple          | Let the system start a PCM output that was emptied, by a load or a seek, and start the picture at the time it tells. A given time that is too near cuts the first sound.                                                      |
 
 ## FFmpeg
 

@@ -29,7 +29,11 @@ struct buffer_state {
     int **ahead;
     int num_ahead, ahead_pos;
 };
+struct priv {
+    dispatch_queue_t queue;
+};
 struct ao {
+    struct priv *priv;
     struct buffer_state *buffer_state;
     struct {
         bool write;
@@ -56,6 +60,11 @@ static void get_dev_state(struct ao *ao, struct mp_pcm_state *state) {
 static bool ao_untimed(struct ao *ao) {
     (void)ao;
     return false;
+}
+static int begun_checks;
+static void pcm_check_begun(struct ao *ao) {
+    dispatch_assert_queue(ao->priv->queue);
+    begun_checks++;
 }
 static bool ao_uses_device_clock(struct ao *ao) { return ao->device_clock; }
 static void ao_request_reload(struct ao *ao) { (void)ao; }
@@ -485,6 +494,27 @@ static void test_route_observation(void) {
     close_observer(observer);
 }
 
+// The system tells it on any thread, even one that holds the queue.
+static void test_clock_observation(void) {
+    struct priv p = {.queue = dispatch_queue_create("clock", DISPATCH_QUEUE_SERIAL)};
+    struct ao ao = {.priv = &p};
+    AVObserver *observer = [[AVObserver alloc] initWithAO:&ao];
+    dispatch_sync(p.queue, ^{
+      [observer clockChanged:nil];
+      assert(!begun_checks);
+    });
+    dispatch_sync(p.queue, ^{
+    });
+    assert(begun_checks == 1);
+    [observer invalidate];
+    [observer clockChanged:nil];
+    dispatch_sync(p.queue, ^{
+    });
+    assert(begun_checks == 1);
+    close_observer(observer);
+    dispatch_release(p.queue);
+}
+
 static void test_renderer_recovery_limit(void) {
     struct ao_chain chain = {0};
     assert(retry_pcm_output(&chain, 12.5));
@@ -540,6 +570,7 @@ int main(void) {
         test_position_before_a_start_at_a_host_time,
         test_audio_joins_the_picture,
         test_route_observation,
+        test_clock_observation,
         test_renderer_recovery_limit,
         test_pcm_recovery_after_compressed_failure,
     };

@@ -55,6 +55,11 @@ final class AudioRendererTap: @unchecked Sendable {
         }
     }
 
+    /// Whether the clock of the newest output stands and isn't told to run.
+    var isStopped: Bool {
+        lock.withLock { synchronizer }.map { $0.rate == 0 && $0.timebase.rate == 0 } ?? true
+    }
+
     init() {
         replace("enqueueSampleBuffer:") { original in
             let enqueue = unsafeBitCast(original, to: Enqueue.self)
@@ -125,6 +130,14 @@ final class AudioRendererTap: @unchecked Sendable {
     /// The clock of the newest output stands from now on, as when it has failed. The output isn't told.
     func stopClock() {
         lock.withLock { synchronizer }?.rate = 0
+    }
+
+    /// The system says that it has dropped what the output held, as after a change of the route.
+    func reportFlush() {
+        NotificationCenter.default.post(
+            name: .AVSampleBufferAudioRendererWasFlushedAutomatically,
+            object: lock.withLock { latest }
+        )
     }
 
     func remove() {

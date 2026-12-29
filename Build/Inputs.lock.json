@@ -1621,6 +1621,14 @@
           "sha256": "5a7974b8cff556a59f4ff3b7688ee0c73b257a6e35639a6d39b02ac0a044de20"
         },
         {
+          "id": "0071-avfoundation-start-an-emptied-output-by-itself",
+          "path": "Build/Patches/mpv/0071-avfoundation-start-an-emptied-output-by-itself.patch",
+          "platforms": [
+            "apple"
+          ],
+          "sha256": "e44fccb7719f4e1bde16d4bc99f012292f8f55f5ece699a7723ebeeb795669f2"
+        },
+        {
           "id": "0012-display-untimed-bitmap-subtitles",
           "path": "Build/Android/Patches/0012-display-untimed-bitmap-subtitles.patch",
           "platforms": [
