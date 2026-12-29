@@ -404,7 +404,7 @@ struct MPVHostPresentationTests {
         let later = Array(frames.drop { $0.time - first.time < 0.001 })
         let next = try #require(later.first)
         #expect(next.clock >= first.time - 0.05, "\(frames)")
-        // The clock of a new output runs until it is held, right after the first frame, and the next one can be faster.
+        // A new layer can say after one or two frames that it takes no more, so a first start may come before it is full.
         #expect(start == "load" || next.notice == nil, "The start waits for the layer")
         #expect(later.allSatisfy { ($0.notice ?? 1) > 0.05 }, "\(frames.map(\.notice))")
         let steps = zip(later, later.dropFirst()).map { $1.time - $0.time }
