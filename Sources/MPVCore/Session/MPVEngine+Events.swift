@@ -286,6 +286,7 @@ package extension MPVSession {
                 return
             }
 
+            cancelPauses()
             restoreSeekOffsetAfterStartup()
             clearTextSubtitleSnapshot()
             isWaitingForAudioOutput = false
@@ -411,6 +412,10 @@ package extension MPVSession {
                 observeAudioClock(MPVNodeValue(copying: property)?.doubleValue)
                 return
             }
+            if event.reply_userdata == Self.pauseObservationID {
+                handlePauseConfirmation(isSeeking: MPVNodeValue(copying: property)?.boolValue)
+                return
+            }
             let propertyName: String
 
             if event.reply_userdata > 0, event.reply_userdata <= UInt64(Self.observedProperties.count) {
@@ -453,6 +458,7 @@ package extension MPVSession {
             handleLogMessage(event)
 
         case MPV_EVENT_QUEUE_OVERFLOW:
+            cancelPauses()
             // A property refresh cannot reconstruct START_FILE, FILE_LOADED or
             // the first PLAYBACK_RESTART. Never wait forever or invent readiness.
             if playbackRequestIsActive, !hasPlaybackStarted, isLoading || isFileLoaded {
@@ -585,6 +591,7 @@ package extension MPVSession {
         case "core-idle", "idle-active":
             isIdle = (getFlag("idle-active") ?? getFlag("core-idle")) ?? isIdle
             refreshState()
+            confirmPauses()
 
         case "seeking":
             isSeeking = getFlag(name) ?? isSeeking
@@ -691,6 +698,7 @@ package extension MPVSession {
     }
 
     private func handleEndFile(_ event: mpv_event) {
+        cancelPauses()
         guard playbackRequestIsActive else {
             return
         }

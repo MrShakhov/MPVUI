@@ -427,7 +427,8 @@ struct MPVDisplayMatchingCoordinatorTests {
         var state = MPVDisplayMatchingState()
 
         #expect(update(&state, content) == .apply(content))
-        #expect(update(&state, content, active: false, switching: true) == .clear)
+        #expect(update(&state, content, active: false, switching: true) == .keep)
+        #expect(update(&state, content, active: false) == .clear)
     }
 
     @Test

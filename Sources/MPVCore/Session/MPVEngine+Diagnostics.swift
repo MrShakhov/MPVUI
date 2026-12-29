@@ -46,6 +46,7 @@ package extension MPVSession {
         guard status >= 0 else { return }
 
         recordPersistentCommandMutation(command)
+        confirmPauses()
 
         switch command.name {
         case "loadfile":
