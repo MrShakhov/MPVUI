@@ -451,7 +451,13 @@ package extension MPVSession {
         // Never merge stages: a filter can tone-map PQ to SDR, while native
         // display conversion and physical presentation may remain unobservable.
         let track = list == nil ? getNode("current-tracks/video") : video
-        let source = MPVVideoSignalParser.parse(getNode("video-dec-params"), track: track)
+        // GPU output rebuilds its surface for HDR content. Before the first
+        // frame, that would drop the frame, and a paused player shows nothing.
+        let source = MPVVideoSignalParser.parse(
+            getNode("video-dec-params"),
+            track: track,
+            usesDeclaration: videoOutput == .sampleBuffer
+        )
         let videoParameters = getNode("video-params")
         let videoOutputParameters = getNode("video-out-params")
         let decoded = MPVVideoSignalParser.parse(videoParameters)

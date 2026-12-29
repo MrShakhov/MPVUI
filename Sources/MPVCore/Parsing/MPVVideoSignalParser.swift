@@ -15,7 +15,12 @@ package enum MPVVideoSignalParser {
     private static let sceneKeys = ["scene-max-r", "scene-max-g", "scene-max-b", "scene-avg"]
     private static let whitespace = CharacterSet.whitespacesAndNewlines
 
-    package static func parse(_ node: MPVNodeValue?, track: MPVNodeValue? = nil) -> MPVVideoSignal {
+    /// `usesDeclaration` takes the transfer function the file declares until a frame decodes. It may be wrong.
+    package static func parse(
+        _ node: MPVNodeValue?,
+        track: MPVNodeValue? = nil,
+        usesDeclaration: Bool = false
+    ) -> MPVVideoSignal {
         let values = node?.mapValue ?? [:]
         let track = track?.mapValue ?? [:]
         guard !values.isEmpty || !track.isEmpty else { return .unknown }
@@ -29,9 +34,9 @@ package enum MPVVideoSignalParser {
 
         return MPVVideoSignal(
             primaries: string(values["primaries"]),
-            // The file's declaration may be wrong, so it only stands in until a frame decodes.
             transferFunction: MPVTransferFunction(
-                mpvValue: string(values["gamma"]) ?? (values.isEmpty ? string(track["declared-gamma"]) : nil)
+                mpvValue: string(values["gamma"])
+                    ?? (usesDeclaration && values.isEmpty ? string(track["declared-gamma"]) : nil)
             ),
             matrix: string(values["colormatrix"]),
             range: string(values["colorlevels"]),

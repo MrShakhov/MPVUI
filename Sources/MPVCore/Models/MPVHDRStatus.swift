@@ -3,7 +3,8 @@ public struct MPVHDRStatus: Equatable, Sendable {
 
     /// Raw decoder metadata before mpv applies overrides or guesses. This is
     /// the closest source-signal description exposed by mpv, not bitstream proof.
-    /// Until a frame decodes, the transfer function is the one the file declares.
+    /// With sample buffer output, the transfer function is the one the file
+    /// declares until a frame decodes.
     public let source: MPVVideoSignal
 
     /// Decoded signal after mpv's corrections, before video filters.

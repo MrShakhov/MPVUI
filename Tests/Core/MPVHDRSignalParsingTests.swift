@@ -149,11 +149,16 @@ struct MPVHDRSignalParsingTests {
     @Test
     func `a track's declared transfer function stands in until a frame decodes`() {
         let track = MPVNodeValue.map(["declared-gamma": .string("hlg")])
-        #expect(MPVVideoSignalParser.parse(nil, track: track) == .init(transferFunction: .hlg))
-        #expect(MPVVideoSignalParser.parse(.map(["gamma": .string("pq")]), track: track).transferFunction == .pq)
-        #expect(MPVVideoSignalParser.parse(nil, track: .map([:])).transferFunction == .unknown)
+        func parse(_ values: [String: MPVNodeValue]?, track: MPVNodeValue) -> MPVVideoSignal {
+            MPVVideoSignalParser.parse(values.map { .map($0) }, track: track, usesDeclaration: true)
+        }
+        #expect(parse(nil, track: track) == .init(transferFunction: .hlg))
+        #expect(parse(["gamma": .string("pq")], track: track).transferFunction == .pq)
+        #expect(parse(nil, track: .map([:])).transferFunction == .unknown)
         // A decoded frame that declares none.
-        #expect(MPVVideoSignalParser.parse(.map(["gamma": .string("auto")]), track: track).transferFunction == .unknown)
+        #expect(parse(["gamma": .string("auto")], track: track).transferFunction == .unknown)
+        // An output that has to wait for the frame.
+        #expect(MPVVideoSignalParser.parse(nil, track: track).transferFunction == .unknown)
     }
 
     @Test
